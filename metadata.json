@@ -1,0 +1,6 @@
+{
+  "name": "DARUL QURAN ACADEMY",
+  "description": "Complete Online Islamic Madrasa Management & Learning System (دار القرآن أكاديمي) featuring Student, Teacher, Parent, and Admin Portals with Cloud Firestore, Zoom Live Classes, Audio Sabak, and Razorpay Fee Management.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

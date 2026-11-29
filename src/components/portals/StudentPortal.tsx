@@ -1,0 +1,1854 @@
+import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { User } from 'firebase/auth';
+import {
+  AlertCircle,
+  Award,
+  Bell,
+  BookMarked,
+  BookOpen,
+  Calendar,
+  CheckCircle2,
+  ClipboardList,
+  CreditCard,
+  Download,
+  FileText,
+  Film,
+  GraduationCap,
+  Headphones,
+  HelpCircle,
+  LayoutDashboard,
+  Mic,
+  RefreshCw,
+  Settings,
+  TrendingUp,
+  User as UserIcon,
+  Users,
+  Video,
+} from 'lucide-react';
+import { doc, onSnapshot, serverTimestamp, setDoc } from 'firebase/firestore';
+import { db } from '../../firebase';
+import {
+  recordLoginActivity,
+  recordStudentSessionJoin,
+  sendInAppNotification,
+  submitAudioRecitation,
+  submitHomeworkWork,
+  subscribeWhere,
+  syncZoomSessionRecordings,
+  uploadAcademyFile,
+  uploadAudioBlob,
+} from '../../services/madrasaService';
+import {
+  AttendanceRecord,
+  AudioLesson,
+  AudioSubmission,
+  CertificateRecord,
+  ExamResult,
+  FeeRecord,
+  HomeworkAssignment,
+  HomeworkSubmission,
+  INITIAL_LIBRARY_RESOURCES,
+  LibraryResource,
+  LoginActivityEntry,
+  MadrasaAnnouncement,
+  MadrasaBatch,
+  MadrasaCourse,
+  MadrasaExam,
+  MadrasaLiveSession,
+  MadrasaNotification,
+  MadrasaUser,
+  QURAN_SURAHS,
+  QuranReadingLog,
+  RecordedLesson,
+  StudentProgressRecord,
+  SupportMessage,
+  TeacherRemark,
+  TimetableEntry,
+  WatchProgress,
+  getFeeStatusLabel,
+  isFeeSettledStatus,
+} from '../../types/madrasa';
+import { AudioPlayer, AudioRecorder } from '../AudioPlayer';
+import { BookReaderModal } from '../BookReaderModal';
+import { PWAInstallBanner } from '../PWAInstallBanner';
+import { NavGroup, PortalShell } from '../PortalShell';
+import { PrintableDocumentModal, PrintableDocPayload } from '../PrintableDocumentModal';
+import { RazorpayFeeModal } from '../RazorpayFeeModal';
+import { NotificationsPanel, ProfileSettingsPanel, SupportDeskPanel } from '../SharedAccountPanels';
+import { ZoomLiveClassroom } from '../ZoomLiveClassroom';
+
+interface StudentPortalProps {
+  student: MadrasaUser;
+  firebaseUser: User;
+  courses: MadrasaCourse[];
+  onSignOut: () => void;
+}
+
+export function StudentPortal({ student, firebaseUser, courses, onSignOut }: StudentPortalProps) {
+  const [activeTab, setActiveTab] = useState('dashboard');
+
+  const [batches, setBatches] = useState<MadrasaBatch[]>([]);
+  const [timetables, setTimetables] = useState<TimetableEntry[]>([]);
+  const [liveSessions, setLiveSessions] = useState<MadrasaLiveSession[]>([]);
+  const [attendance, setAttendance] = useState<AttendanceRecord[]>([]);
+  const [audioLessons, setAudioLessons] = useState<AudioLesson[]>([]);
+  const [audioSubmissions, setAudioSubmissions] = useState<AudioSubmission[]>([]);
+  const [recordedLessons, setRecordedLessons] = useState<RecordedLesson[]>([]);
+  const [watchProgress, setWatchProgress] = useState<WatchProgress[]>([]);
+  const [homework, setHomework] = useState<HomeworkAssignment[]>([]);
+  const [hwSubmissions, setHwSubmissions] = useState<HomeworkSubmission[]>([]);
+  const [exams, setExams] = useState<MadrasaExam[]>([]);
+  const [examResults, setExamResults] = useState<ExamResult[]>([]);
+  const [progressRecords, setProgressRecords] = useState<StudentProgressRecord[]>([]);
+  const [remarks, setRemarks] = useState<TeacherRemark[]>([]);
+  const [feeRecords, setFeeRecords] = useState<FeeRecord[]>([]);
+  const [notifications, setNotifications] = useState<MadrasaNotification[]>([]);
+  const [announcements, setAnnouncements] = useState<MadrasaAnnouncement[]>([]);
+  const [library, setLibrary] = useState<LibraryResource[]>([]);
+  const [certificates, setCertificates] = useState<CertificateRecord[]>([]);
+  const [tickets, setTickets] = useState<SupportMessage[]>([]);
+  const [loginActivity, setLoginActivity] = useState<LoginActivityEntry[]>([]);
+
+  // Quran Reading State
+  const [quranLog, setQuranLog] = useState<QuranReadingLog>({
+    uid: student.uid,
+    currentSurahNumber: 1,
+    currentSurahName: 'Al-Fatihah',
+    currentAyah: 1,
+    completedJuz: 0,
+    dailyGoalPages: 2,
+    tajweedFocusRule: 'Makharij & Ghunnah',
+    notes: '',
+  });
+  const [quranSavedMsg, setQuranSavedMsg] = useState('');
+
+  // Audio Submission Form
+  const [selectedAudioBatchId, setSelectedAudioBatchId] = useState('');
+  const [audioTitle, setAudioTitle] = useState('');
+  const [audioSurah, setAudioSurah] = useState('Surah Al-Fatihah (1:1-7)');
+  const [recordedBlob, setRecordedBlob] = useState<{ blob: Blob; duration: number } | null>(null);
+  const [submittingAudio, setSubmittingAudio] = useState(false);
+  const [audioSuccessMsg, setAudioSuccessMsg] = useState('');
+  const [audioError, setAudioError] = useState('');
+
+  // Video & Library Filters
+  const [videoSearch, setVideoSearch] = useState('');
+  const [activeVideo, setActiveVideo] = useState<RecordedLesson | null>(null);
+  const [libSearch, setLibSearch] = useState('');
+  const [readingBook, setReadingBook] = useState<LibraryResource | null>(null);
+
+  // Homework submission state
+  const [hwNotesMap, setHwNotesMap] = useState<Record<string, string>>({});
+  const [hwFileMap, setHwFileMap] = useState<Record<string, File | null>>({});
+  const [submittingHwId, setSubmittingHwId] = useState<string | null>(null);
+  const [hwErrorMap, setHwErrorMap] = useState<Record<string, string>>({});
+
+  // Modals & Live Recording Sync
+  const [selectedSession, setSelectedSession] = useState<MadrasaLiveSession | null>(null);
+  const [recordingSyncId, setRecordingSyncId] = useState<string | null>(null);
+  const [recordingSyncNotice, setRecordingSyncNotice] = useState('');
+  const [syncedRecordingMap, setSyncedRecordingMap] = useState<
+    Record<string, { recordingStatus: string; recordingUrl: string; recordingFiles: NonNullable<MadrasaLiveSession['recordingFiles']> }>
+  >({});
+  const [checkoutFee, setCheckoutFee] = useState<FeeRecord | null>(null);
+  const [printableDoc, setPrintableDoc] = useState<PrintableDocPayload | null>(null);
+
+  useEffect(() => {
+    void recordLoginActivity(student);
+    const unsubs = [
+      subscribeWhere<MadrasaBatch>('batches', 'studentUids', 'array-contains', student.uid, setBatches),
+      subscribeWhere<TimetableEntry>('timetables', 'dayOfWeek', 'in', ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'], setTimetables),
+      subscribeWhere<MadrasaLiveSession>('live_sessions', 'allowedStudentUids', 'array-contains', student.uid, setLiveSessions),
+      subscribeWhere<AttendanceRecord>('attendance', 'studentUid', '==', student.uid, setAttendance),
+      subscribeWhere<AudioSubmission>('audio_submissions', 'studentUid', '==', student.uid, setAudioSubmissions),
+      subscribeWhere<RecordedLesson>('recorded_lessons', 'isPublished', '==', true, setRecordedLessons),
+      subscribeWhere<WatchProgress>('watch_progress', 'studentUid', '==', student.uid, setWatchProgress),
+      subscribeWhere<HomeworkSubmission>('homework_submissions', 'studentUid', '==', student.uid, setHwSubmissions),
+      subscribeWhere<ExamResult>('exam_results', 'studentUid', '==', student.uid, setExamResults),
+      subscribeWhere<StudentProgressRecord>('student_progress', 'studentUid', '==', student.uid, setProgressRecords),
+      subscribeWhere<TeacherRemark>('teacher_remarks', 'studentUid', '==', student.uid, setRemarks),
+      subscribeWhere<FeeRecord>('fee_records', 'studentUid', '==', student.uid, setFeeRecords),
+      subscribeWhere<MadrasaNotification>('notifications', 'targetUid', '==', student.uid, setNotifications),
+      subscribeWhere<MadrasaAnnouncement>('announcements', 'targetAudience', 'in', ['all', 'students', 'teachers', 'parents'], setAnnouncements),
+      subscribeWhere<CertificateRecord>('certificates', 'studentUid', '==', student.uid, setCertificates),
+      subscribeWhere<SupportMessage>('support_tickets', 'senderUid', '==', student.uid, setTickets),
+      subscribeWhere<LoginActivityEntry>('login_activity', 'uid', '==', student.uid, setLoginActivity),
+      onSnapshot(doc(db, 'quran_progress', student.uid), (snap) => {
+        if (snap.exists()) setQuranLog(snap.data() as QuranReadingLog);
+      }),
+    ];
+    return () => unsubs.forEach((u) => u());
+  }, [student.uid]);
+
+  const myBatchIds = useMemo(() => {
+    const ids = new Set(batches.map((b) => b.id));
+    for (const bId of student.assignedBatchIds || []) {
+      if (bId) ids.add(bId);
+    }
+    return ids;
+  }, [batches, student.assignedBatchIds]);
+  const myCourseIds = useMemo(() => {
+    const ids = new Set(batches.map((b) => b.courseId));
+    if (student.currentCourseId) ids.add(student.currentCourseId);
+    return ids;
+  }, [batches, student.currentCourseId]);
+
+  const queryCourseIds = useMemo(() => {
+    const ids = Array.from(myCourseIds);
+    if (ids.length > 0) return ids.slice(0, 10);
+    return courses.slice(0, 10).map((c) => c.id);
+  }, [myCourseIds, courses]);
+
+  const queryCourseIdsKey = queryCourseIds.join(',');
+
+  useEffect(() => {
+    if (queryCourseIds.length === 0) return;
+    const unsubs = [
+      subscribeWhere<AudioLesson>('audio_lessons', 'courseId', 'in', queryCourseIds, setAudioLessons),
+      subscribeWhere<HomeworkAssignment>('homework', 'courseId', 'in', queryCourseIds, setHomework),
+      subscribeWhere<MadrasaExam>('exams', 'courseId', 'in', queryCourseIds, setExams),
+      subscribeWhere<LibraryResource>('library_resources', 'courseId', 'in', queryCourseIds, setLibrary),
+    ];
+    return () => unsubs.forEach((u) => u());
+  }, [queryCourseIdsKey]);
+
+  const primaryBatch = batches[0] || null;
+  const currentCourse =
+    courses.find((c) => c.id === (primaryBatch?.courseId || student.currentCourseId)) || courses[0];
+
+  const mySessions = useMemo(
+    () =>
+      liveSessions
+        .filter((s) => {
+          if (s.status === 'cancelled') return false;
+          if (s.targetStudentUids && s.targetStudentUids.length > 0) {
+            return s.targetStudentUids.includes(student.uid);
+          }
+          return (
+            myBatchIds.has(s.batchId) ||
+            Boolean(s.allowedStudentUids?.includes(student.uid))
+          );
+        })
+        .sort((a, b) => {
+          const rank = (st: MadrasaLiveSession['status']) =>
+            st === 'live' ? 0 : st === 'scheduled' ? 1 : 2;
+          return rank(a.status) - rank(b.status);
+        }),
+    [liveSessions, myBatchIds, student.uid]
+  );
+
+  const activeLiveSession = useMemo(
+    () => mySessions.find((s) => s.status === 'live') || null,
+    [mySessions]
+  );
+
+  const myAudioLessons = useMemo(
+    () =>
+      audioLessons.filter(
+        (a) =>
+          myBatchIds.has(a.batchId) ||
+          (Boolean(student.assignedTeacherUid) && a.teacherUid === student.assignedTeacherUid) ||
+          myCourseIds.has(a.courseId) ||
+          myBatchIds.size === 0
+      ),
+    [audioLessons, myBatchIds, myCourseIds, student.assignedTeacherUid]
+  );
+
+  const selectedAudioBatch = useMemo(
+    () => batches.find((b) => b.id === selectedAudioBatchId) || primaryBatch,
+    [batches, selectedAudioBatchId, primaryBatch]
+  );
+
+  const resolvedTeacherUid = useMemo(() => {
+    const candidates = [
+      selectedAudioBatch?.teacherUid,
+      student.assignedTeacherUid,
+      mySessions.find((s) => Boolean(s.teacherUid))?.teacherUid,
+      myAudioLessons.find((a) => Boolean(a.teacherUid))?.teacherUid,
+      progressRecords.find((p) => Boolean(p.teacherUid) && p.teacherUid !== student.uid)?.teacherUid,
+    ];
+    return candidates.find((id): id is string => Boolean(id && id !== student.uid)) || '';
+  }, [selectedAudioBatch, student.assignedTeacherUid, student.uid, mySessions, myAudioLessons, progressRecords]);
+
+  const resolvedTeacherName = useMemo(() => {
+    if (selectedAudioBatch?.teacherName) return selectedAudioBatch.teacherName;
+    const fromSess = mySessions.find((s) => s.teacherUid === resolvedTeacherUid)?.teacherName;
+    if (fromSess) return fromSess;
+    const fromAudio = myAudioLessons.find((a) => a.teacherUid === resolvedTeacherUid)?.teacherName;
+    if (fromAudio) return fromAudio;
+    return resolvedTeacherUid ? 'Assigned Ustadh / Ustadha' : '';
+  }, [selectedAudioBatch, mySessions, myAudioLessons, resolvedTeacherUid]);
+  const myVideos = useMemo(
+    () =>
+      recordedLessons.filter(
+        (v) =>
+          v.isPublished &&
+          (myCourseIds.has(v.courseId) || myCourseIds.size === 0) &&
+          (v.title.toLowerCase().includes(videoSearch.toLowerCase()) ||
+            v.chapterName.toLowerCase().includes(videoSearch.toLowerCase()))
+      ),
+    [recordedLessons, myCourseIds, videoSearch]
+  );
+  const myHomework = useMemo(
+    () => homework.filter((h) => myBatchIds.has(h.batchId) || myCourseIds.has(h.courseId)),
+    [homework, myBatchIds, myCourseIds]
+  );
+  const effectiveLibrary = useMemo(() => {
+    const byId = new Map<string, LibraryResource>();
+    for (const b of INITIAL_LIBRARY_RESOURCES) byId.set(b.id, { ...b, uploadedByUid: 'academy-catalog' });
+    for (const b of library) byId.set(b.id, b);
+    return Array.from(byId.values());
+  }, [library]);
+  const submittedHwIds = useMemo(() => new Set(hwSubmissions.map((s) => s.homeworkId)), [hwSubmissions]);
+  const pendingHwCount = myHomework.filter((h) => !submittedHwIds.has(h.id)).length;
+
+  const attendancePct = useMemo(() => {
+    if (attendance.length === 0) return 100;
+    const presentCount = attendance.filter((a) => a.status === 'present' || a.status === 'late').length;
+    return Math.round((presentCount / attendance.length) * 100);
+  }, [attendance]);
+
+  const myProgress = progressRecords[0] || null;
+  const pendingFeeTotal = feeRecords
+    .filter((f) => !isFeeSettledStatus(f.status) && f.status !== 'refunded')
+    .reduce((sum, f) => sum + Math.max(0, f.totalAmountInr - (f.paidAmountInr || 0)), 0);
+
+  const navGroups: NavGroup[] = [
+    {
+      groupLabel: 'Overview',
+      items: [
+        { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
+        { id: 'profile', label: 'My Profile', icon: <UserIcon className="w-4 h-4" /> },
+        { id: 'classes', label: 'My Classes', icon: <Calendar className="w-4 h-4" /> },
+      ],
+    },
+    {
+      groupLabel: 'Quran & Learning',
+      items: [
+        { id: 'live-sabak', label: 'Live Video Sabak', icon: <Video className="w-4 h-4" /> },
+        { id: 'audio-sabak', label: 'Audio Sabak', icon: <Headphones className="w-4 h-4" /> },
+        { id: 'submit-audio', label: 'Submit Audio Sabak', icon: <Mic className="w-4 h-4" /> },
+        { id: 'recorded-lessons', label: 'Recorded Lessons', icon: <Film className="w-4 h-4" /> },
+        { id: 'quran-reading', label: 'Quran Reading / Learning', icon: <BookOpen className="w-4 h-4" /> },
+      ],
+    },
+    {
+      groupLabel: 'Academics & Assessments',
+      items: [
+        { id: 'homework', label: 'My Homework', icon: <ClipboardList className="w-4 h-4" />, badgeCount: pendingHwCount },
+        { id: 'attendance', label: 'My Attendance', icon: <CheckCircle2 className="w-4 h-4" /> },
+        { id: 'progress', label: 'My Progress', icon: <TrendingUp className="w-4 h-4" /> },
+        { id: 'exams', label: 'Exams & Results', icon: <GraduationCap className="w-4 h-4" /> },
+        { id: 'library', label: 'Books Library', icon: <BookMarked className="w-4 h-4" /> },
+        { id: 'certificates', label: 'Certificates', icon: <Award className="w-4 h-4" /> },
+        { id: 'rewards', label: 'Rewards & Achievements', icon: <Award className="w-4 h-4" /> },
+      ],
+    },
+    {
+      groupLabel: 'Account & Support',
+      items: [
+        {
+          id: 'notifications',
+          label: 'Notifications',
+          icon: <Bell className="w-4 h-4" />,
+          badgeCount: notifications.filter((n) => !n.isRead).length,
+        },
+        { id: 'fees', label: 'Fee & Receipts', icon: <CreditCard className="w-4 h-4" /> },
+        { id: 'support', label: 'Support', icon: <HelpCircle className="w-4 h-4" /> },
+        { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
+      ],
+    },
+  ];
+
+  const handleAudioSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!recordedBlob) return;
+    if (!resolvedTeacherUid) {
+      setAudioError(
+        'Your account is not assigned to an Ustadh/Ustadha or batch yet. Please ask Admin to assign your batch first.'
+      );
+      return;
+    }
+    setSubmittingAudio(true);
+    setAudioSuccessMsg('');
+    setAudioError('');
+    try {
+      const uploaded = await uploadAudioBlob(`submissions/${student.uid}`, recordedBlob.blob);
+      await submitAudioRecitation({
+        student,
+        courseId: selectedAudioBatch?.courseId || currentCourse?.id || 'noorani-qaida-foundation',
+        courseTitle: selectedAudioBatch?.courseTitle || currentCourse?.title || 'Quran Course',
+        batchId: selectedAudioBatch?.id || student.assignedBatchIds?.[0] || 'general',
+        teacherUid: resolvedTeacherUid,
+        title: audioTitle || 'Daily Audio Sabak',
+        surahOrAyah: audioSurah,
+        audioUrl: uploaded.downloadUrl,
+        storagePath: uploaded.storagePath,
+        durationSeconds: recordedBlob.duration,
+      });
+      setAudioTitle('');
+      setRecordedBlob(null);
+      setAudioSuccessMsg(
+        `Your recitation was sent to ${resolvedTeacherName || 'your Ustadh/Ustadha'} for Tajweed review.`
+      );
+    } catch (err) {
+      setAudioError(err instanceof Error ? err.message : 'Unable to upload audio recitation. Please retry.');
+    } finally {
+      setSubmittingAudio(false);
+    }
+  };
+
+  const handleSaveQuranLog = async (e: FormEvent) => {
+    e.preventDefault();
+    await setDoc(doc(db, 'quran_progress', student.uid), {
+      ...quranLog,
+      uid: student.uid,
+      updatedAt: serverTimestamp(),
+    });
+    setQuranSavedMsg('Quran reading bookmark & daily goal saved.');
+  };
+
+  const handleHomeworkSubmit = async (hw: HomeworkAssignment) => {
+    setSubmittingHwId(hw.id);
+    setHwErrorMap((p) => ({ ...p, [hw.id]: '' }));
+    try {
+      let fileUrl: string | undefined;
+      let fileName: string | undefined;
+      const f = hwFileMap[hw.id];
+      if (f) {
+        const uploaded = await uploadAcademyFile(`submissions/${student.uid}`, f);
+        fileUrl = uploaded.downloadUrl;
+        fileName = uploaded.fileName;
+      }
+      await submitHomeworkWork({
+        student,
+        homework: hw,
+        notes: hwNotesMap[hw.id] || 'Completed assignment.',
+        fileUrl,
+        fileName,
+      });
+      setHwNotesMap((prev) => ({ ...prev, [hw.id]: '' }));
+      setHwFileMap((prev) => ({ ...prev, [hw.id]: null }));
+    } catch (err) {
+      setHwErrorMap((prev) => ({
+        ...prev,
+        [hw.id]: err instanceof Error ? err.message : 'Unable to submit homework.',
+      }));
+    } finally {
+      setSubmittingHwId(null);
+    }
+  };
+
+  const handleSaveWatchProgress = async (video: RecordedLesson, seconds: number, completed: boolean) => {
+    const id = `${student.uid}_${video.id}`;
+    await setDoc(doc(db, 'watch_progress', id), {
+      id,
+      studentUid: student.uid,
+      videoId: video.id,
+      lastPositionSeconds: Math.round(seconds),
+      completed,
+      updatedAt: serverTimestamp(),
+    });
+  };
+
+  return (
+    <PortalShell
+      portal="student"
+      user={student}
+      navGroups={navGroups}
+      activeTab={activeTab}
+      onSelectTab={setActiveTab}
+      notifications={notifications}
+      onOpenNotifications={() => setActiveTab('notifications')}
+      onSignOut={onSignOut}
+    >
+      {student.displayName.endsWith(' (Preview)') && (
+        <div className="mb-5 p-3.5 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-950 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <strong>Admin Sandbox Preview Mode:</strong> You are viewing the Student Portal using your Admin account ({student.email}). Assign a test batch or switch to a real Student login to see student-specific live classes and Sabak records.
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'dashboard' && (
+        <div className="space-y-6">
+          <PWAInstallBanner compact portalLabel="Student Portal" />
+
+          {/* Welcome Banner */}
+          <div className="bg-gradient-to-r from-[#0F2547] to-[#1D4ED8] text-white rounded-xl p-6 flex flex-wrap items-center justify-between gap-6">
+            <div>
+              <div className="font-arabic text-xl text-amber-300 mb-1">
+                السَّلَامُ عَلَيْكُمْ وَرَحْمَةُ اللَّهِ، {student.displayName}
+              </div>
+              <h2 className="text-xl font-bold">Welcome to Your Madrasa Learning Desk</h2>
+              <p className="text-xs text-blue-100 mt-1">
+                Course: {currentCourse?.title || 'Pending Batch Assignment'} · Teacher:{' '}
+                {resolvedTeacherName || 'Assigned upon batch placement'}
+              </p>
+            </div>
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  if (activeLiveSession) setSelectedSession(activeLiveSession);
+                  setActiveTab('live-sabak');
+                }}
+                className="px-4 py-2 text-xs font-semibold bg-amber-400 text-[#0A1931] hover:bg-amber-300 rounded-lg cursor-pointer"
+              >
+                {activeLiveSession ? 'JOIN LIVE CLASS' : 'Open Live Sabak'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('submit-audio')}
+                className="px-4 py-2 text-xs font-medium bg-white/15 hover:bg-white/25 text-white rounded-lg cursor-pointer"
+              >
+                Record Audio Sabak
+              </button>
+            </div>
+          </div>
+
+          {(() => {
+            const spotlightSession = activeLiveSession || mySessions[0] || null;
+            const isLiveNow = spotlightSession?.status === 'live';
+            return (
+              <div
+                className={`rounded-xl p-5 flex flex-wrap items-center justify-between gap-4 border-2 ${
+                  isLiveNow
+                    ? 'bg-emerald-50 border-emerald-500'
+                    : 'bg-blue-50/70 border-blue-200'
+                }`}
+              >
+                <div className="flex items-start gap-3">
+                  <span
+                    className={`mt-1 w-3 h-3 rounded-full shrink-0 ${
+                      isLiveNow ? 'bg-red-600 animate-pulse' : 'bg-[#0F2547]'
+                    }`}
+                  />
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`text-xs font-bold uppercase tracking-wide ${
+                          isLiveNow ? 'text-red-700' : 'text-[#0F2547]'
+                        }`}
+                      >
+                        LIVE CLASS NOW
+                      </span>
+                      <span className="px-2 py-0.5 text-[10px] font-mono font-bold uppercase rounded bg-white border border-slate-200 text-slate-700">
+                        {isLiveNow
+                          ? 'In Progress'
+                          : spotlightSession
+                            ? `Scheduled ${spotlightSession.scheduledDate} ${spotlightSession.scheduledTime}`
+                            : 'Waiting For Teacher'}
+                      </span>
+                    </div>
+                    <div className="text-sm font-bold text-slate-900">
+                      {spotlightSession
+                        ? `${spotlightSession.title}`
+                        : currentCourse?.title || 'Live Sabak Classroom'}
+                    </div>
+                    <div className="text-xs text-slate-700 flex flex-wrap gap-x-3 gap-y-1">
+                      <span>
+                        <strong>Teacher:</strong>{' '}
+                        {spotlightSession?.teacherName || resolvedTeacherName || 'Assigned Ustadh / Ustadha'}
+                      </span>
+                      <span>
+                        <strong>Group:</strong>{' '}
+                        {spotlightSession?.batchName || primaryBatch?.name || 'Pending Batch'}
+                      </span>
+                      <span>
+                        <strong>Subject:</strong>{' '}
+                        {spotlightSession?.subjectName || spotlightSession?.courseTitle || currentCourse?.title || 'Quran & Tajweed'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (spotlightSession) setSelectedSession(spotlightSession);
+                    setActiveTab('live-sabak');
+                  }}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-bold bg-[#0F2547] hover:bg-[#163668] text-white rounded-lg cursor-pointer shrink-0"
+                >
+                  <Video className="w-4 h-4" />
+                  <span>JOIN LIVE CLASS</span>
+                </button>
+              </div>
+            );
+          })()}
+
+          {/* Real KPI Row */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-xs text-slate-500">Attendance Rate</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-[#0F2547] mt-1">
+                {attendancePct}%
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-xs text-slate-500">Completed Lessons</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
+                {myProgress?.completedLessonsCount || 0} / {myProgress?.totalLessonsCount || 30}
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-xs text-slate-500">Pending Homework</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-amber-700 mt-1">
+                {pendingHwCount}
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4">
+              <div className="text-xs text-slate-500">Fee Balance Due</div>
+              <div className="text-2xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                ₹{pendingFeeTotal.toLocaleString('en-IN')}
+              </div>
+            </div>
+          </div>
+
+          {/* Connected Ustadh, Batch & Parent Summary */}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
+            <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-1">
+              <div className="text-slate-500 font-medium">Assigned Ustadh / Ustadha</div>
+              <div className="text-sm font-bold text-slate-900">
+                {student.assignedTeacherName || resolvedTeacherName || 'Pending Batch Placement'}
+              </div>
+              <div className="text-slate-600">{currentCourse?.title || 'Enrolled Course'}</div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-1">
+              <div className="text-slate-500 font-medium">My Class Batch &amp; Timing</div>
+              <div className="text-sm font-bold text-slate-900">
+                {primaryBatch?.name || (batches.length > 0 ? batches[0].name : 'No Batch Assigned')}
+              </div>
+              <div className="text-slate-600">
+                {primaryBatch ? `${primaryBatch.timingLabel} · Zoom #${primaryBatch.zoomMeetingNumber}` : 'Ask Admin to enroll in a batch'}
+              </div>
+            </div>
+            <div className="bg-white border border-slate-200 rounded-xl p-4 space-y-1">
+              <div className="text-slate-500 font-medium flex items-center gap-1.5">
+                <Users className="w-3.5 h-3.5 text-[#0F2547]" />
+                <span>Linked Parent / Guardian</span>
+              </div>
+              <div className="text-sm font-bold text-slate-900">
+                {student.linkedParentNames && student.linkedParentNames.length > 0
+                  ? student.linkedParentNames.join(', ')
+                  : student.linkedParentUids && student.linkedParentUids.length > 0
+                    ? `${student.linkedParentUids.length} Linked Parent Account(s)`
+                    : 'Not Linked Yet'}
+              </div>
+              <div className="text-slate-600">
+                Attendance, Sabak reviews &amp; fee updates sync automatically.
+              </div>
+            </div>
+          </div>
+
+          {/* Upcoming Classes + Teacher Remarks */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+                <h3 className="text-sm font-bold text-slate-900">Today &amp; Upcoming Live Classes</h3>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('live-sabak')}
+                  className="text-xs font-medium text-[#1D4ED8] hover:underline cursor-pointer"
+                >
+                  Open Classroom →
+                </button>
+              </div>
+              {mySessions.length === 0 ? (
+                <div className="p-6 text-xs text-slate-500">
+                  No live Zoom sessions scheduled for your batch yet.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200">
+                  {mySessions.slice(0, 4).map((s) => (
+                    <div key={s.id} className="p-4 flex items-center justify-between gap-3 text-xs">
+                      <div>
+                        <div className="font-semibold text-slate-900">{s.title}</div>
+                        <div className="text-slate-500">
+                          {s.scheduledDate} · {s.scheduledTime} · {s.teacherName}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedSession(s);
+                          setActiveTab('live-sabak');
+                        }}
+                        className="px-3 py-1.5 bg-[#0F2547] text-white rounded-lg cursor-pointer shrink-0"
+                      >
+                        {s.status === 'live' ? 'Join Live' : 'Open'}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-5 py-4 border-b border-slate-200">
+                <h3 className="text-sm font-bold text-slate-900">Teacher Remarks &amp; Announcements</h3>
+              </div>
+              <div className="divide-y divide-slate-200">
+                {remarks.length === 0 && announcements.length === 0 ? (
+                  <div className="p-6 text-xs text-slate-500">No teacher remarks or announcements yet.</div>
+                ) : (
+                  <>
+                    {remarks.slice(0, 3).map((r) => (
+                      <div key={r.id} className="p-4 text-xs">
+                        <div className="font-semibold text-slate-900">
+                          [{r.type.toUpperCase()}] {r.title}
+                        </div>
+                        <p className="text-slate-600 mt-0.5">{r.reason}</p>
+                        <div className="text-slate-400 mt-1">By {r.teacherName}</div>
+                      </div>
+                    ))}
+                    {announcements
+                      .filter((a) => a.targetAudience === 'all' || a.targetAudience === 'students')
+                      .slice(0, 2)
+                      .map((a) => (
+                        <div key={a.id} className="p-4 text-xs bg-amber-50/40">
+                          <div className="font-semibold text-amber-900">{a.title}</div>
+                          <p className="text-slate-700 mt-0.5">{a.body}</p>
+                        </div>
+                      ))}
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'profile' && (
+        <ProfileSettingsPanel
+          userProfile={student}
+          firebaseUser={firebaseUser}
+          loginActivity={loginActivity}
+          mode="profile"
+        />
+      )}
+
+      {activeTab === 'settings' && (
+        <ProfileSettingsPanel
+          userProfile={student}
+          firebaseUser={firebaseUser}
+          loginActivity={loginActivity}
+          mode="settings"
+        />
+      )}
+
+      {activeTab === 'classes' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-6">
+            <h2 className="text-base font-bold text-slate-900 mb-4">My Assigned Batches</h2>
+            {batches.length === 0 ? (
+              <p className="text-xs text-slate-500">
+                You are not assigned to a batch yet. Administration will assign your batch shortly.
+              </p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {batches.map((b) => (
+                  <div key={b.id} className="border border-slate-200 rounded-lg p-4 space-y-1 text-xs">
+                    <div className="font-bold text-slate-900 text-sm">{b.name}</div>
+                    <div className="text-slate-600">Course: {b.courseTitle}</div>
+                    <div className="text-slate-600">Instructor: {b.teacherName}</div>
+                    <div className="text-slate-600">Timing: {b.timingLabel} · {b.language}</div>
+                    <div className="font-mono text-slate-500">Zoom #{b.zoomMeetingNumber}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200">
+              <h3 className="text-sm font-bold text-slate-900">Weekly Class Timetable</h3>
+            </div>
+            <div className="divide-y divide-slate-200">
+              {timetables.filter((t) => myBatchIds.has(t.batchId)).length === 0 ? (
+                <div className="p-6 text-xs text-slate-500">No timetable entries published yet.</div>
+              ) : (
+                timetables
+                  .filter((t) => myBatchIds.has(t.batchId))
+                  .map((t) => (
+                    <div key={t.id} className="px-6 py-3 flex items-center justify-between text-xs">
+                      <div>
+                        <span className="font-bold text-[#0F2547] mr-2">{t.dayOfWeek}</span>
+                        <span className="font-medium text-slate-900">{t.subjectName}</span>
+                        <span className="text-slate-500 ml-2">({t.batchName})</span>
+                      </div>
+                      <span className="font-mono text-slate-700">
+                        {t.startTime} – {t.endTime}
+                      </span>
+                    </div>
+                  ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'live-sabak' && (() => {
+        const activeOrUpcomingSessions = mySessions.filter((s) => s.status === 'live' || s.status === 'scheduled');
+        const completedSessions = mySessions.filter((s) => s.status === 'completed');
+        const currentFocusSession = selectedSession || activeOrUpcomingSessions[0] || mySessions[0] || null;
+
+        return (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+              <div className="lg:col-span-4 bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-5 py-4 border-b border-slate-200 font-bold text-sm text-slate-900">
+                  Authorized Live Sessions ({activeOrUpcomingSessions.length})
+                </div>
+                {activeOrUpcomingSessions.length === 0 ? (
+                  <div className="p-6 text-xs text-slate-500">No active or upcoming live classes scheduled yet.</div>
+                ) : (
+                  <div className="divide-y divide-slate-200">
+                    {activeOrUpcomingSessions.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        onClick={() => setSelectedSession(s)}
+                        className={`w-full text-left p-4 text-xs cursor-pointer ${
+                          currentFocusSession?.id === s.id
+                            ? 'bg-blue-50'
+                            : 'hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900">{s.title}</span>
+                          <span className={`font-mono uppercase font-bold ${s.status === 'live' ? 'text-red-700' : 'text-[#0F2547]'}`}>
+                            {s.status}
+                          </span>
+                        </div>
+                        <div className="text-slate-500 mt-0.5">
+                          {s.scheduledDate} · {s.scheduledTime} · {s.teacherName}
+                        </div>
+                        {s.subjectName && (
+                          <div className="text-slate-600 mt-0.5">Subject: {s.subjectName}</div>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <div className="lg:col-span-8 space-y-4">
+                {currentFocusSession ? (
+                  <>
+                    {currentFocusSession.instructions && (
+                      <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 text-xs text-slate-800">
+                        <strong>Teacher Class Instructions:</strong> {currentFocusSession.instructions}
+                      </div>
+                    )}
+                    <ZoomLiveClassroom
+                      session={currentFocusSession}
+                      currentUser={student}
+                      canHost={false}
+                      onJoined={(sess) => void recordStudentSessionJoin({ session: sess, studentUid: student.uid })}
+                    />
+                  </>
+                ) : (
+                  <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-xs text-slate-500">
+                    Your teacher will schedule live Zoom classes for your batch here.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Completed Live Classes & Cloud Recordings */}
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Completed Live Class History &amp; Zoom Cloud Recordings ({completedSessions.length})
+                  </h3>
+                  <p className="text-xs text-slate-500">
+                    Review completed live sessions and check Zoom cloud recordings synced from class
+                  </p>
+                </div>
+                {recordingSyncNotice && (
+                  <span className="text-xs font-medium text-[#0F2547]">{recordingSyncNotice}</span>
+                )}
+              </div>
+              {completedSessions.length === 0 ? (
+                <div className="p-6 text-xs text-slate-500">No completed live sessions recorded yet.</div>
+              ) : (
+                <div className="divide-y divide-slate-200">
+                  {completedSessions.map((s) => {
+                    const localSync = syncedRecordingMap[s.id];
+                    const recUrl = localSync?.recordingUrl || s.recordingUrl || '';
+                    const recFiles = localSync?.recordingFiles?.length ? localSync.recordingFiles : s.recordingFiles || [];
+                    const recStatus = localSync?.recordingStatus || s.recordingStatus || 'none';
+
+                    return (
+                      <div key={s.id} className="p-5 flex flex-wrap items-center justify-between gap-4 text-xs">
+                        <div className="space-y-1">
+                          <div className="font-bold text-slate-900 text-sm">
+                            {s.title} {s.subjectName ? `· ${s.subjectName}` : ''}
+                          </div>
+                          <div className="text-slate-600">
+                            {s.batchName} · {s.teacherName} · {s.scheduledDate} at {s.scheduledTime} ({s.completedDurationMinutes || s.durationMinutes}m)
+                          </div>
+                          <div className="font-mono text-[11px] text-slate-500">
+                            Recording: <strong className="uppercase text-slate-800">{recStatus}</strong>
+                            {s.attendeeUids?.includes(student.uid) ? ' · Joined' : ''}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {recUrl && /^https:\/\//i.test(recUrl) && (
+                            <a
+                              href={recUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-3.5 py-2 bg-emerald-700 text-white font-semibold rounded-lg hover:bg-emerald-800"
+                            >
+                              Watch Cloud Recording
+                            </a>
+                          )}
+                          {recFiles
+                            .filter((rf) => /^https:\/\//i.test(rf.playUrl || ''))
+                            .map((rf, idx) => (
+                              <a
+                                key={`${s.id}-rf-${idx}`}
+                                href={rf.playUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 font-medium"
+                              >
+                                {rf.fileType || 'Video'} #{idx + 1}
+                              </a>
+                            ))}
+                          <button
+                            type="button"
+                            disabled={recordingSyncId === s.id}
+                            onClick={async () => {
+                              setRecordingSyncId(s.id);
+                              setRecordingSyncNotice('');
+                              try {
+                                const res = await syncZoomSessionRecordings({
+                                  session: s,
+                                  canPersistToFirestore: false,
+                                });
+                                setSyncedRecordingMap((prev) => ({ ...prev, [s.id]: res }));
+                                setRecordingSyncNotice(
+                                  res.recordingUrl
+                                    ? `Cloud recording ready for "${s.title}".`
+                                    : `Recording status for "${s.title}": ${res.recordingStatus}.`
+                                );
+                              } catch (err) {
+                                setRecordingSyncNotice(
+                                  err instanceof Error ? err.message : 'Unable to check Zoom cloud recording.'
+                                );
+                              } finally {
+                                setRecordingSyncId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 font-medium cursor-pointer disabled:opacity-50"
+                          >
+                            <RefreshCw className={`w-3.5 h-3.5 ${recordingSyncId === s.id ? 'animate-spin' : ''}`} />
+                            <span>{recordingSyncId === s.id ? 'Checking...' : 'Check Recording'}</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {activeTab === 'audio-sabak' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <h2 className="text-base font-bold text-slate-900">Teacher Audio Sabak Lessons</h2>
+            {myAudioLessons.length === 0 ? (
+              <p className="text-xs text-slate-500">No audio lessons uploaded for your course yet.</p>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {myAudioLessons.map((lesson) => (
+                  <div key={lesson.id} className="border border-slate-200 rounded-xl p-4 space-y-3">
+                    <div>
+                      <div className="text-xs text-slate-500">
+                        {lesson.courseTitle} · {lesson.teacherName}
+                      </div>
+                      <div className="text-sm font-bold text-slate-900">{lesson.title}</div>
+                      <div className="text-xs text-amber-800">{lesson.surahOrLesson}</div>
+                      <p className="text-xs text-slate-600 mt-1">{lesson.description}</p>
+                    </div>
+                    <AudioPlayer src={lesson.audioUrl} title={lesson.title} />
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <h3 className="text-sm font-bold text-slate-900">My Recitation History &amp; Teacher Corrections</h3>
+            {audioSubmissions.length === 0 ? (
+              <p className="text-xs text-slate-500">You have not submitted any Quran recitations yet.</p>
+            ) : (
+              <div className="space-y-4">
+                {audioSubmissions.map((sub) => (
+                  <div key={sub.id} className="border border-slate-200 rounded-xl p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div>
+                        <span className="font-bold text-slate-900 text-sm">{sub.title}</span>
+                        <span className="text-slate-500 ml-2">{sub.surahOrAyah}</span>
+                      </div>
+                      <span className="font-mono font-semibold uppercase text-amber-800">
+                        {sub.status.replace(/_/g, ' ')}
+                        {typeof sub.tajweedScore === 'number' ? ` · ${sub.tajweedScore}/100` : ''}
+                      </span>
+                    </div>
+                    <AudioPlayer src={sub.studentAudioUrl} title="Your Recitation" />
+                    {sub.teacherFeedback && (
+                      <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-xs text-emerald-950 space-y-2">
+                        <div>
+                          <strong>Teacher Feedback:</strong> {sub.teacherFeedback}
+                        </div>
+                        {sub.teacherFeedbackAudioUrl && (
+                          <AudioPlayer src={sub.teacherFeedbackAudioUrl} title="Teacher Voice Correction" />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'submit-audio' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-6 max-w-2xl space-y-5">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Record &amp; Send Quran Sabak to Ustadh</h2>
+              <p className="text-xs text-slate-500">
+                Record your recitation directly with your microphone or upload an audio file. It goes straight to your Ustadh&apos;s Teacher Portal.
+              </p>
+            </div>
+
+            {resolvedTeacherUid ? (
+              <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  Sending Sabak directly to:{' '}
+                  <strong>{resolvedTeacherName}</strong>
+                  {selectedAudioBatch ? ` · Batch: ${selectedAudioBatch.name}` : ''}
+                </div>
+                <span className="font-mono text-[11px] text-emerald-700 font-semibold">CONNECTED</span>
+              </div>
+            ) : (
+              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>
+                  Your account is not assigned to a Teacher / Batch yet. Please ask Academy Admin to assign you to a batch so your recorded Sabak reaches your Ustadh.
+                </span>
+              </div>
+            )}
+
+            <form onSubmit={(e) => void handleAudioSubmit(e)} className="space-y-4">
+              {batches.length > 1 && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Select Batch / Ustadh
+                  </label>
+                  <select
+                    value={selectedAudioBatch?.id || ''}
+                    onChange={(e) => setSelectedAudioBatchId(e.target.value)}
+                    className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+                  >
+                    {batches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} — {b.teacherName} ({b.courseTitle})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Lesson / Sabak Title</label>
+                <input
+                  type="text"
+                  required
+                  value={audioTitle}
+                  onChange={(e) => setAudioTitle(e.target.value)}
+                  placeholder="e.g., Surah Al-Mulk Ayah 1-10 Sabak"
+                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Surah / Qaida Lesson</label>
+                <input
+                  type="text"
+                  required
+                  value={audioSurah}
+                  onChange={(e) => setAudioSurah(e.target.value)}
+                  className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                />
+              </div>
+
+              <AudioRecorder
+                onAudioReady={(blob, dur) => setRecordedBlob({ blob, duration: dur })}
+              />
+
+              {audioSuccessMsg && (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">
+                  {audioSuccessMsg}
+                </div>
+              )}
+              {audioError && (
+                <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{audioError}</span>
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={!recordedBlob || submittingAudio || !resolvedTeacherUid}
+                className="px-5 py-2.5 text-xs font-semibold bg-[#0F2547] hover:bg-[#163668] disabled:opacity-50 text-white rounded-lg cursor-pointer"
+              >
+                {submittingAudio ? 'Sending Audio Sabak...' : 'Send Audio Sabak to Teacher'}
+              </button>
+            </form>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl p-6 max-w-2xl space-y-4">
+            <h3 className="text-sm font-bold text-slate-900">
+              My Sent Audio Sabaks &amp; Teacher Feedback ({audioSubmissions.length})
+            </h3>
+            {audioSubmissions.length === 0 ? (
+              <p className="text-xs text-slate-500">No recitations sent yet.</p>
+            ) : (
+              <div className="space-y-3">
+                {audioSubmissions.map((sub) => (
+                  <div key={sub.id} className="border border-slate-200 rounded-xl p-4 space-y-2.5 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="font-bold text-slate-900 text-sm">{sub.title}</div>
+                        <div className="text-slate-500">{sub.surahOrAyah}</div>
+                      </div>
+                      <span className="font-mono font-semibold uppercase text-amber-800">
+                        {sub.status.replace(/_/g, ' ')}
+                        {typeof sub.tajweedScore === 'number' ? ` · ${sub.tajweedScore}/100` : ''}
+                      </span>
+                    </div>
+                    <AudioPlayer src={sub.studentAudioUrl} title="Your Sent Recitation" />
+                    {sub.teacherFeedback && (
+                      <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-emerald-950 space-y-2">
+                        <div>
+                          <strong>Ustadh Feedback:</strong> {sub.teacherFeedback}
+                        </div>
+                        {sub.teacherFeedbackAudioUrl && (
+                          <AudioPlayer src={sub.teacherFeedbackAudioUrl} title="Ustadh Voice Correction" />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'recorded-lessons' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Recorded Video Lessons</h2>
+              <p className="text-xs text-slate-500">Course &amp; chapter-wise video library with resume tracking</p>
+            </div>
+            <input
+              type="search"
+              value={videoSearch}
+              onChange={(e) => setVideoSearch(e.target.value)}
+              placeholder="Search lesson or chapter..."
+              className="w-64 px-3 py-2 text-xs border border-slate-200 rounded-lg"
+            />
+          </div>
+
+          {activeVideo && (
+            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-slate-900">{activeVideo.title}</h3>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveWatchProgress(activeVideo, activeVideo.durationMinutes * 60, true)}
+                  className="px-3 py-1.5 text-xs font-medium bg-emerald-700 text-white rounded-lg cursor-pointer"
+                >
+                  Mark Lesson Completed
+                </button>
+              </div>
+              <video
+                src={activeVideo.videoUrl}
+                controls
+                onPause={(e) =>
+                  void handleSaveWatchProgress(activeVideo, (e.target as HTMLVideoElement).currentTime, false)
+                }
+                className="w-full max-h-[460px] rounded-lg bg-slate-950"
+              />
+              <p className="text-xs text-slate-600">{activeVideo.description}</p>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {myVideos.length === 0 ? (
+              <div className="col-span-full bg-white border border-slate-200 rounded-xl p-8 text-center text-xs text-slate-500">
+                No recorded video lessons match your filter yet.
+              </div>
+            ) : (
+              myVideos.map((v) => {
+                const wp = watchProgress.find((w) => w.videoId === v.id);
+                return (
+                  <div key={v.id} className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between gap-3">
+                    <div>
+                      <div className="text-[11px] text-slate-500">
+                        {v.courseTitle} · {v.chapterName}
+                      </div>
+                      <h3 className="text-sm font-bold text-slate-900 mt-0.5">{v.title}</h3>
+                      <p className="text-xs text-slate-600 mt-1">{v.description}</p>
+                    </div>
+                    <div className="pt-3 border-t border-slate-200 flex items-center justify-between text-xs">
+                      <span className="text-slate-500 font-mono">
+                        {v.durationMinutes}m · {wp?.completed ? 'Completed' : wp ? `Resumed @ ${wp.lastPositionSeconds}s` : 'New'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setActiveVideo(v)}
+                        className="px-3 py-1.5 bg-[#0F2547] text-white rounded-lg cursor-pointer"
+                      >
+                        Watch
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'quran-reading' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+          <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Quran Reading &amp; Tajweed Learning Tracker</h2>
+              <p className="text-xs text-slate-500">
+                Track your daily Surah, Ayah bookmark, Juz completion, and Tajweed practice focus
+              </p>
+            </div>
+            <div className="font-arabic text-2xl text-amber-800">
+              بِسْمِ اللَّهِ الرَّحْمَٰنِ الرَّحِيمِ
+            </div>
+          </div>
+
+          <form onSubmit={(e) => void handleSaveQuranLog(e)} className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Current Surah</label>
+              <select
+                value={quranLog.currentSurahNumber}
+                onChange={(e) => {
+                  const num = Number(e.target.value);
+                  const found = QURAN_SURAHS.find((s) => s.number === num);
+                  setQuranLog((prev) => ({
+                    ...prev,
+                    currentSurahNumber: num,
+                    currentSurahName: found?.name || prev.currentSurahName,
+                  }));
+                }}
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
+              >
+                {QURAN_SURAHS.map((s) => (
+                  <option key={s.number} value={s.number}>
+                    {s.number}. {s.name} ({s.arabic}) — {s.ayahs} Ayahs
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Current Ayah Bookmark</label>
+              <input
+                type="number"
+                min={1}
+                value={quranLog.currentAyah}
+                onChange={(e) => setQuranLog((p) => ({ ...p, currentAyah: Number(e.target.value) }))}
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Completed Juz (0–30)</label>
+              <input
+                type="number"
+                min={0}
+                max={30}
+                value={quranLog.completedJuz}
+                onChange={(e) => setQuranLog((p) => ({ ...p, completedJuz: Number(e.target.value) }))}
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Daily Goal (Pages)</label>
+              <input
+                type="number"
+                min={1}
+                max={40}
+                value={quranLog.dailyGoalPages}
+                onChange={(e) => setQuranLog((p) => ({ ...p, dailyGoalPages: Number(e.target.value) }))}
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg font-mono"
+              />
+            </div>
+            <div className="sm:col-span-2">
+              <label className="block text-xs font-medium text-slate-700 mb-1">Current Tajweed Rule Focus</label>
+              <input
+                type="text"
+                value={quranLog.tajweedFocusRule}
+                onChange={(e) => setQuranLog((p) => ({ ...p, tajweedFocusRule: e.target.value }))}
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <label className="block text-xs font-medium text-slate-700 mb-1">Personal Revision Notes</label>
+              <textarea
+                rows={2}
+                value={quranLog.notes}
+                onChange={(e) => setQuranLog((p) => ({ ...p, notes: e.target.value }))}
+                className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
+              />
+            </div>
+            <div className="sm:col-span-3 flex items-center justify-between">
+              <span className="text-xs text-emerald-700 font-medium">{quranSavedMsg}</span>
+              <button
+                type="submit"
+                className="px-5 py-2 text-xs font-semibold bg-[#0F2547] text-white rounded-lg cursor-pointer"
+              >
+                Save Quran Bookmark
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {activeTab === 'homework' && (
+        <div className="space-y-4">
+          {myHomework.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-10 text-center text-xs text-slate-500">
+              No homework assignments posted for your batch yet.
+            </div>
+          ) : (
+            myHomework.map((hw) => {
+              const sub = hwSubmissions.find((s) => s.homeworkId === hw.id);
+              return (
+                <div key={hw.id} className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs text-slate-500">
+                        {hw.courseTitle} · Due {hw.dueDate} · Max Marks: {hw.maxMarks}
+                      </div>
+                      <h3 className="text-sm font-bold text-slate-900">{hw.title}</h3>
+                    </div>
+                    <span className="text-xs font-mono font-semibold uppercase text-amber-800">
+                      {sub ? sub.status : 'Pending'}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600">{hw.instructions}</p>
+                  {hw.attachmentUrl && /^https:\/\//i.test(hw.attachmentUrl) && (
+                    <a
+                      href={hw.attachmentUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1D4ED8] hover:underline"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download Teacher Worksheet</span>
+                    </a>
+                  )}
+                  {hwErrorMap[hw.id] && (
+                    <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+                      {hwErrorMap[hw.id]}
+                    </div>
+                  )}
+
+                  {sub ? (
+                    <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 text-xs space-y-1">
+                      <div>
+                        <strong>Your Submission:</strong> {sub.notes}
+                      </div>
+                      {sub.status === 'reviewed' && (
+                        <div className="text-emerald-800 font-medium">
+                          Marks: {sub.marksObtained}/{hw.maxMarks} ({sub.grade}) — {sub.teacherComment}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-200">
+                      <input
+                        type="text"
+                        placeholder="Write submission notes..."
+                        value={hwNotesMap[hw.id] || ''}
+                        onChange={(e) =>
+                          setHwNotesMap((prev) => ({ ...prev, [hw.id]: e.target.value }))
+                        }
+                        className="flex-1 min-w-[200px] px-3 py-2 text-xs border border-slate-200 rounded-lg"
+                      />
+                      <input
+                        type="file"
+                        onChange={(e) =>
+                          setHwFileMap((prev) => ({
+                            ...prev,
+                            [hw.id]: e.target.files?.[0] || null,
+                          }))
+                        }
+                        className="text-xs"
+                      />
+                      <button
+                        type="button"
+                        disabled={submittingHwId === hw.id}
+                        onClick={() => void handleHomeworkSubmit(hw)}
+                        className="px-4 py-2 text-xs font-semibold bg-[#0F2547] text-white rounded-lg cursor-pointer"
+                      >
+                        {submittingHwId === hw.id ? 'Submitting...' : 'Submit Homework'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+      )}
+
+      {activeTab === 'attendance' && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+            <h2 className="text-base font-bold text-slate-900">My Attendance Record</h2>
+            <span className="font-mono font-bold text-sm text-[#0F2547]">{attendancePct}% Overall</span>
+          </div>
+          {attendance.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500">No attendance marked yet.</div>
+          ) : (
+            <table className="w-full text-left text-xs border-collapse">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                <tr>
+                  <th className="py-3 px-6">Date</th>
+                  <th className="py-3 px-6">Batch</th>
+                  <th className="py-3 px-6">Status</th>
+                  <th className="py-3 px-6">Notes</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {attendance.map((a) => (
+                  <tr key={a.id}>
+                    <td className="py-3 px-6 font-mono">{a.date}</td>
+                    <td className="py-3 px-6">{a.batchName}</td>
+                    <td className="py-3 px-6 uppercase font-semibold">{a.status}</td>
+                    <td className="py-3 px-6 text-slate-500">{a.notes || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'progress' && (
+        <div className="space-y-4">
+          {progressRecords.length === 0 ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-8 text-center text-xs text-slate-500">
+              Your structured progress report will appear once classes begin.
+            </div>
+          ) : (
+            progressRecords.map((p) => (
+              <div key={p.id} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <h3 className="text-base font-bold text-slate-900">{p.courseTitle}</h3>
+                    <p className="text-xs text-slate-500">Current Lesson: {p.currentLesson}</p>
+                  </div>
+                  <span className="text-xl font-bold font-mono text-[#0F2547]">{p.overallPct}%</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
+                  <div className="p-3 bg-slate-50 rounded-lg">
+                    <div className="text-slate-500">Lessons Completed</div>
+                    <div className="font-mono font-bold text-slate-900">
+                      {p.completedLessonsCount} / {p.totalLessonsCount}
+                    </div>
+                  </div>
+                  <div className="p-3 bg-slate-50 rounded-lg">
+                    <div className="text-slate-500">Memorization Surah</div>
+                    <div className="font-bold text-slate-900">{p.memorizationSurah}</div>
+                  </div>
+                  <div className="p-3 bg-slate-50 rounded-lg">
+                    <div className="text-slate-500">Reading Accuracy</div>
+                    <div className="font-mono font-bold text-slate-900">{p.readingAccuracyPct}%</div>
+                  </div>
+                  <div className="p-3 bg-slate-50 rounded-lg">
+                    <div className="text-slate-500">Tajweed Score</div>
+                    <div className="font-mono font-bold text-slate-900">{p.tajweedScorePct}%</div>
+                  </div>
+                </div>
+                <div className="text-xs text-slate-600">
+                  <strong>Revision Notes:</strong> {p.revisionNotes}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {activeTab === 'exams' && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+              <h2 className="text-base font-bold text-slate-900">Exams &amp; Published Results</h2>
+              {examResults.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPrintableDoc({
+                      type: 'report_card',
+                      studentName: student.displayName,
+                      results: examResults,
+                    })
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0F2547] text-white rounded-lg cursor-pointer"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  <span>Print Report Card</span>
+                </button>
+              )}
+            </div>
+
+            {examResults.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500">
+                No exam results published yet. Upcoming exams: {exams.filter((e) => myBatchIds.has(e.batchId)).length}.
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs border-collapse">
+                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <tr>
+                    <th className="py-3 px-6">Exam</th>
+                    <th className="py-3 px-6">Subject</th>
+                    <th className="py-3 px-6 text-right">Marks</th>
+                    <th className="py-3 px-6">Grade</th>
+                    <th className="py-3 px-6">Remarks</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {examResults.map((r) => (
+                    <tr key={r.id}>
+                      <td className="py-3 px-6 font-semibold">{r.examTitle}</td>
+                      <td className="py-3 px-6">{r.subjectName}</td>
+                      <td className="py-3 px-6 text-right font-mono">
+                        {r.marksObtained}/{r.maxMarks}
+                      </td>
+                      <td className="py-3 px-6 font-bold">{r.grade}</td>
+                      <td className="py-3 px-6 text-slate-600">{r.remarks}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'library' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <h2 className="text-base font-bold text-slate-900">Islamic Books &amp; Study Library</h2>
+            <input
+              type="search"
+              value={libSearch}
+              onChange={(e) => setLibSearch(e.target.value)}
+              placeholder="Filter books..."
+              className="w-60 px-3 py-2 text-xs border border-slate-200 rounded-lg"
+            />
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {effectiveLibrary
+              .filter(
+                (r) =>
+                  r.title.toLowerCase().includes(libSearch.toLowerCase()) ||
+                  r.courseTitle.toLowerCase().includes(libSearch.toLowerCase())
+              )
+              .map((res) => (
+                <div key={res.id} className="border border-slate-200 rounded-xl p-4 flex flex-col justify-between gap-3 text-xs">
+                  <div>
+                    <div className="text-[11px] font-medium text-[#1D4ED8]">{res.courseTitle}</div>
+                    <div className="font-bold text-sm text-slate-900 mt-0.5">{res.title}</div>
+                    <div className="text-slate-500 mt-0.5">{res.author}</div>
+                    {res.summary && <p className="text-slate-600 mt-1.5">{res.summary}</p>}
+                  </div>
+                  <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+                    <button
+                      type="button"
+                      onClick={() => setReadingBook(res)}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#0F2547] text-white rounded-lg cursor-pointer font-medium"
+                    >
+                      <BookOpen className="w-3.5 h-3.5" />
+                      <span>Read / Print PDF</span>
+                    </button>
+                    {/^https:\/\//i.test(res.fileUrl || '') && (
+                      <a
+                        href={res.fileUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download PDF</span>
+                      </a>
+                    )}
+                  </div>
+                </div>
+              ))}
+          </div>
+        </div>
+      )}
+
+      {activeTab === 'certificates' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <h2 className="text-base font-bold text-slate-900">My Academy Certificates</h2>
+          {certificates.length === 0 ? (
+            <p className="text-xs text-slate-500">
+              Completed course certificates issued by Administration will appear here.
+            </p>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {certificates.map((cert) => (
+                <div key={cert.id} className="border border-amber-300 bg-amber-50/30 rounded-xl p-5 flex items-center justify-between gap-4">
+                  <div className="text-xs space-y-1">
+                    <div className="font-mono font-bold text-amber-800">{cert.certificateNumber}</div>
+                    <div className="text-sm font-bold text-slate-900">{cert.courseTitle}</div>
+                    <div className="text-slate-600">
+                      Grade {cert.grade} · Completed {cert.completionDate}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPrintableDoc({ type: 'certificate', cert })}
+                    className="px-3.5 py-2 text-xs font-semibold bg-[#0F2547] text-white rounded-lg cursor-pointer shrink-0"
+                  >
+                    Download PDF
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'rewards' && (() => {
+        const approvedAudioCount = audioSubmissions.filter((s) => s.status === 'approved').length;
+        const scoredAudio = audioSubmissions.filter((s) => typeof s.tajweedScore === 'number');
+        const avgTajweed =
+          scoredAudio.length > 0
+            ? Math.round(scoredAudio.reduce((acc, s) => acc + (s.tajweedScore || 0), 0) / scoredAudio.length)
+            : myProgress?.tajweedScorePct || 0;
+        const reviewedHwCount = hwSubmissions.filter((h) => h.status === 'reviewed').length;
+        const attendedLiveCount = mySessions.filter((s) => s.attendeeUids?.includes(student.uid)).length;
+
+        const milestones = [
+          {
+            title: 'Approved Audio Sabaks',
+            metric: `${approvedAudioCount}`,
+            detail: 'Tajweed recitations approved by your Ustadh/Ustadha',
+            earned: approvedAudioCount >= 1,
+          },
+          {
+            title: 'Tajweed Excellence',
+            metric: `${avgTajweed}%`,
+            detail: 'Average Tajweed evaluation score (Target: 80%+)',
+            earned: avgTajweed >= 80 && (scoredAudio.length > 0 || (myProgress?.tajweedScorePct || 0) > 0),
+          },
+          {
+            title: 'Regular Attendance',
+            metric: `${attendancePct}%`,
+            detail: `${attendance.length} attendance records logged`,
+            earned: attendance.length > 0 && attendancePct >= 85,
+          },
+          {
+            title: 'Homework Dedication',
+            metric: `${reviewedHwCount}`,
+            detail: 'Graded homework assignments completed',
+            earned: reviewedHwCount >= 1,
+          },
+          {
+            title: 'Live Classroom Participation',
+            metric: `${attendedLiveCount}`,
+            detail: 'Live Zoom sessions joined',
+            earned: attendedLiveCount >= 1,
+          },
+          {
+            title: 'Academy Certificates',
+            metric: `${certificates.length}`,
+            detail: 'Official completion certificates awarded',
+            earned: certificates.length >= 1,
+          },
+        ];
+
+        return (
+          <div className="space-y-6">
+            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">Rewards &amp; Academic Milestones</h2>
+                <p className="text-xs text-slate-500">
+                  Real milestones computed from your approved Sabaks, live class joins, attendance, homework reviews, and certificates
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {milestones.map((m) => (
+                  <div
+                    key={m.title}
+                    className={`border rounded-xl p-4 space-y-2 text-xs ${
+                      m.earned ? 'bg-amber-50/40 border-amber-300' : 'bg-slate-50 border-slate-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-slate-900">{m.title}</span>
+                      <span
+                        className={`font-mono font-bold uppercase text-[11px] ${
+                          m.earned ? 'text-amber-800' : 'text-slate-500'
+                        }`}
+                      >
+                        {m.earned ? 'Achieved' : 'In Progress'}
+                      </span>
+                    </div>
+                    <div className="text-2xl font-bold font-mono tabular-nums text-[#0F2547]">
+                      {m.metric}
+                    </div>
+                    <div className="text-slate-600">{m.detail}</div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {activeTab === 'notifications' && <NotificationsPanel notifications={notifications} />}
+
+      {activeTab === 'fees' && (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-6 py-4 border-b border-slate-200">
+            <h2 className="text-base font-bold text-slate-900">Fee Invoices &amp; Payment Receipts</h2>
+          </div>
+          {feeRecords.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500">No fee invoices issued yet.</div>
+          ) : (
+            <table className="w-full text-left text-xs border-collapse">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                <tr>
+                  <th className="py-3 px-6">Month / Type</th>
+                  <th className="py-3 px-6">Course</th>
+                  <th className="py-3 px-6 text-right">Amount</th>
+                  <th className="py-3 px-6">Status</th>
+                  <th className="py-3 px-6 text-right">Action</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {feeRecords.map((f) => {
+                  const settled = isFeeSettledStatus(f.status);
+                  return (
+                    <tr key={f.id}>
+                      <td className="py-3 px-6 font-medium">
+                        {f.billingMonth} ({f.feeType})
+                      </td>
+                      <td className="py-3 px-6">{f.courseTitle}</td>
+                      <td className="py-3 px-6 text-right font-mono">
+                        ₹{f.totalAmountInr.toLocaleString('en-IN')}
+                      </td>
+                      <td className="py-3 px-6">
+                        <span
+                          className={`inline-block px-2 py-0.5 text-[11px] font-semibold uppercase border rounded ${
+                            settled
+                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                              : f.status === 'rejected'
+                                ? 'bg-red-50 text-red-800 border-red-200'
+                                : f.status === 'refunded'
+                                  ? 'bg-slate-100 text-slate-700 border-slate-300'
+                                  : f.status === 'payment_initiated'
+                                    ? 'bg-blue-50 text-blue-800 border-blue-200'
+                                    : 'bg-amber-50 text-amber-800 border-amber-200'
+                          }`}
+                        >
+                          {getFeeStatusLabel(f.status)}
+                        </span>
+                      </td>
+                      <td className="py-3 px-6 text-right space-x-2">
+                        {!settled && f.status !== 'refunded' ? (
+                          <button
+                            type="button"
+                            onClick={() => setCheckoutFee(f)}
+                            className="px-3 py-1.5 bg-[#0F2547] text-white rounded-lg cursor-pointer"
+                          >
+                            {f.status === 'rejected' ? 'Retry Payment' : 'Pay Online'}
+                          </button>
+                        ) : (f.paidAmountInr || 0) > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => setPrintableDoc({ type: 'receipt', fee: f })}
+                            className="px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                          >
+                            Receipt PDF
+                          </button>
+                        ) : null}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'support' && (
+        <SupportDeskPanel
+          tickets={tickets}
+          onSubmitTicket={async (input) => {
+            const id = `tkt-${Date.now()}`;
+            await setDoc(doc(db, 'support_tickets', id), {
+              id,
+              senderUid: student.uid,
+              senderName: student.displayName,
+              senderRole: student.role,
+              subject: input.subject,
+              category: 'support',
+              message: input.message,
+              status: 'open',
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            await sendInAppNotification({
+              targetUid: primaryBatch?.teacherUid || student.uid,
+              title: 'Support Inquiry Submitted',
+              message: `${student.displayName}: ${input.subject}`,
+              category: 'announcement',
+            });
+          }}
+        />
+      )}
+
+      {checkoutFee && (
+        <RazorpayFeeModal
+          fee={checkoutFee}
+          payer={student}
+          onClose={() => setCheckoutFee(null)}
+          onSuccess={() => setCheckoutFee(null)}
+        />
+      )}
+
+      {printableDoc && (
+        <PrintableDocumentModal doc={printableDoc} onClose={() => setPrintableDoc(null)} />
+      )}
+      {readingBook && (
+        <BookReaderModal book={readingBook} onClose={() => setReadingBook(null)} />
+      )}
+    </PortalShell>
+  );
+}
