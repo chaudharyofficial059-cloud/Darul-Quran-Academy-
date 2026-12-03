@@ -31,6 +31,7 @@ interface PortalShellProps {
   notifications: MadrasaNotification[];
   onSignOut: () => void;
   onOpenNotifications: () => void;
+  onMarkAllRead?: () => Promise<void> | void;
   children: ReactNode;
 }
 
@@ -93,9 +94,11 @@ export function PortalShell({
   notifications,
   onSignOut,
   onOpenNotifications,
+  onMarkAllRead,
   children,
 }: PortalShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [markingAllRead, setMarkingAllRead] = useState(false);
   const portalSwitcher = useContext(PortalSwitcherContext);
   const theme = PORTAL_THEMES[portal];
   const unreadCount = notifications.filter((n) => !n.isRead).length;
@@ -241,7 +244,7 @@ export function PortalShell({
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={onOpenNotifications}
@@ -255,6 +258,25 @@ export function PortalShell({
                 </span>
               )}
             </button>
+
+            {unreadCount > 0 && onMarkAllRead && (
+              <button
+                type="button"
+                disabled={markingAllRead}
+                onClick={async () => {
+                  setMarkingAllRead(true);
+                  try {
+                    await onMarkAllRead();
+                  } finally {
+                    setMarkingAllRead(false);
+                  }
+                }}
+                className="hidden sm:inline-flex items-center px-2.5 py-2 text-[11px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                title="Mark all notifications as read"
+              >
+                {markingAllRead ? 'Marking...' : 'Mark all read'}
+              </button>
+            )}
 
             <button
               type="button"

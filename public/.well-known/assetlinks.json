@@ -1,0 +1,12 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.darulquranacademy.parent",
+      "sha256_cert_fingerprints": [
+        "5E:99:CF:29:00:98:DC:E7:57:90:97:B2:C7:43:6F:32:D0:AF:D7:20:20:F0:BA:BC:B5:00:C8:A9:AB:24:6B:D3"
+      ]
+    }
+  }
+]

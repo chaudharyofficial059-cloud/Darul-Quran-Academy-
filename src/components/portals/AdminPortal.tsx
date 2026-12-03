@@ -10,11 +10,11 @@ import {
   CheckCircle2,
   ClipboardCheck,
   ClipboardList,
-  Copy,
   CreditCard,
   Database,
   Download,
   ExternalLink,
+  Eye,
   FileCheck,
   FileSpreadsheet,
   Film,
@@ -35,13 +35,14 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   TrendingUp,
+  Upload,
   UserCheck,
   UserPlus,
   Users,
   Video,
   Wallet,
+  X,
   XCircle,
 } from 'lucide-react';
 import {
@@ -58,43 +59,57 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { FUNCTIONS_REGION, auth, db } from '../../firebase';
+import { auth, db } from '../../firebase';
 import {
   DEFAULT_SAFEGUARDING_POLICY,
   ProvisionedAccountEntry,
   adminCreateOrProvisionAccount,
-  adminProvisionDemoEnvironment,
   adminReviewFeePayment,
   adminSendUserPasswordReset,
-  adminSimulateDemoFeePayment,
   adminUpdateUserRole,
   admitStudentDirectlyByAdmin,
+  attachSessionRecording,
   cancelLiveClassSession,
+  computeEffectiveFeeStatus,
   createCustomFeeInvoice,
+  createZoomLiveSession,
   downloadCsvReport,
   endZoomLiveSession,
   enrollStudentInBatch,
   exportFullBackupJson,
+  formatSessionDateTime,
   generateMonthlyFeesForStudents,
+  getDocTimestampMs,
+  isSafeAcademyUrl,
   issueStudentCertificate,
   linkParentAndStudentFull,
   logAuditEvent,
+  markAllNotificationsRead,
+  markNotificationRead,
+  parseZoomMeetingId,
   recordCashFeePayment,
   recordLoginActivity,
-  resolveSessionTargetRecipients,
+  registerLiveSessionForSmsReminder,
   reviewAdmissionApplication,
   sanitizeId,
+  saveAcademyFeeSettings,
   seedAcademyInitialData,
   seedFreeLibraryCatalog,
   sendInAppNotification,
+  sendManualClassSmsReminder,
   sendPendingFeeReminders,
   subscribeCollectionAll,
+  subscribeFeeSettings,
   syncApprovedAdmissionsToUsers,
+  syncOverdueFeeStatuses,
   syncZoomSessionRecordings,
+  toggleSessionRecordingPublished,
   transferStudentBatch,
   uploadAcademyFile,
+  uploadSessionRecordingBlob,
 } from '../../services/madrasaService';
 import {
+  AcademyFeeSettings,
   AdminPermissions,
   AdmissionApplication,
   AttendanceRecord,
@@ -106,8 +121,7 @@ import {
   COURSE_PROGRAMS,
   CertificateRecord,
   CourseProgramCategory,
-  DEMO_FEE_SCHEDULE,
-  DemoEnvironmentRecord,
+  DEFAULT_FEE_SETTINGS,
   ExamResult,
   ExpenseRecord,
   FeeRecord,
@@ -139,6 +153,7 @@ import { BookReaderModal } from '../BookReaderModal';
 import { PWAInstallBanner } from '../PWAInstallBanner';
 import { NavGroup, PortalShell } from '../PortalShell';
 import { PrintableDocumentModal, PrintableDocPayload } from '../PrintableDocumentModal';
+import { RecordedLecturePlayer } from '../RecordedLecturePlayer';
 import { NotificationsPanel, ProfileSettingsPanel } from '../SharedAccountPanels';
 import { ZoomLiveClassroom } from '../ZoomLiveClassroom';
 
@@ -160,21 +175,30 @@ const DEFAULT_ADMIN_PERMS: AdminPermissions = {
 };
 
 function isSafeHttpsUrl(url?: string): boolean {
-  return Boolean(url && /^https:\/\//i.test(url.trim()));
+  return isSafeAcademyUrl(url);
 }
 
 interface IntegrationStatusPayload {
   zoomConfigured: boolean;
   zoomKeyPresent: boolean;
   zoomSecretPresent: boolean;
+  missingZoomSdkVars?: string[];
   zoomApiConfigured?: boolean;
   zoomS2SAccountPresent?: boolean;
   zoomS2SClientIdPresent?: boolean;
   zoomS2SClientSecretPresent?: boolean;
+  missingZoomApiVars?: string[];
   zoomWebhookConfigured?: boolean;
+  smsConfigured?: boolean;
+  smsProvider?: string;
   razorpayConfigured: boolean;
   razorpayKeyPresent: boolean;
   razorpaySecretPresent: boolean;
+  razorpayMode?: 'live' | 'test' | 'none';
+  razorpayWebhookConfigured?: boolean;
+  adminFirestoreConfigured?: boolean;
+  missingRazorpayVars?: string[];
+  runtimeMode?: string;
 }
 
 export function AdminPortal({
@@ -220,10 +244,31 @@ export function AdminPortal({
   const lastAdmSyncSigRef = useRef('');
 
   // Admissions Review State
-  const [admFilter, setAdmFilter] = useState<'all' | 'pending' | 'approved' | 'rejected' | 'correction_requested'>('all');
+  const [admFilter, setAdmFilter] = useState<'all' | 'pending' | 'approved' | 'rejected' | 'cancelled' | 'correction_requested'>('all');
   const [admBatchSelection, setAdmBatchSelection] = useState<Record<string, string>>({});
   const [admNotesMap, setAdmNotesMap] = useState<Record<string, string>>({});
   const [reviewingAdmId, setReviewingAdmId] = useState<string | null>(null);
+  const [openedAdmission, setOpenedAdmission] = useState<AdmissionApplication | null>(null);
+
+  // Fee Settings & Dedicated Fee Management State
+  const [feeSettings, setFeeSettings] = useState<AcademyFeeSettings>(DEFAULT_FEE_SETTINGS);
+  const [feeSettingsDraft, setFeeSettingsDraft] = useState<AcademyFeeSettings>(DEFAULT_FEE_SETTINGS);
+  const [savingFeeSettings, setSavingFeeSettings] = useState(false);
+  const [includeBooksInBatch, setIncludeBooksInBatch] = useState(false);
+  const [includeAdditionalInBatch, setIncludeAdditionalInBatch] = useState(false);
+  const [syncingOverdue, setSyncingOverdue] = useState(false);
+  const [ledgerFilter, setLedgerFilter] = useState<'all' | 'paid' | 'pending' | 'overdue'>('all');
+  const [ledgerSearch, setLedgerSearch] = useState('');
+  const [ledgerModalStudent, setLedgerModalStudent] = useState<MadrasaUser | null>(null);
+  const [ledgerQuickFeeType, setLedgerQuickFeeType] = useState<FeeRecord['feeType']>('books');
+  const [ledgerQuickAmount, setLedgerQuickAmount] = useState(300);
+  const [ledgerQuickDiscount, setLedgerQuickDiscount] = useState(0);
+  const [ledgerQuickLabel, setLedgerQuickLabel] = useState(new Date().toISOString().slice(0, 7));
+  const [ledgerQuickDueDate, setLedgerQuickDueDate] = useState(
+    `${new Date().toISOString().slice(0, 7)}-05`
+  );
+  const [ledgerQuickNotes, setLedgerQuickNotes] = useState('');
+  const [ledgerQuickBusy, setLedgerQuickBusy] = useState(false);
 
   // Provision User / Link Parent-Student Forms
   const [provisionedAccounts, setProvisionedAccounts] = useState<ProvisionedAccountEntry[]>([]);
@@ -247,7 +292,7 @@ export function AdminPortal({
   const [batchStudentGroup, setBatchStudentGroup] = useState<'male' | 'female' | 'mixed'>('male');
   const [batchTiming, setBatchTiming] = useState('Mon–Fri · 6:00 PM IST');
   const [batchLang, setBatchLang] = useState('English / Urdu');
-  const [batchZoomNo, setBatchZoomNo] = useState('81234567890');
+  const [batchZoomNo, setBatchZoomNo] = useState('');
   const [enrollBatchId, setEnrollBatchId] = useState('');
   const [enrollStudentUid, setEnrollStudentUid] = useState('');
   const [txStudentUid, setTxStudentUid] = useState('');
@@ -289,17 +334,36 @@ export function AdminPortal({
   const [ttSubject, setTtSubject] = useState('Quran & Tajweed');
 
   const [sessBatchId, setSessBatchId] = useState('');
+  const [sessSubjectName, setSessSubjectName] = useState('');
   const [sessTitle, setSessTitle] = useState('');
   const [sessDate, setSessDate] = useState(new Date().toISOString().slice(0, 10));
   const [sessTime, setSessTime] = useState('18:00');
   const [sessDur, setSessDur] = useState(45);
+  const [sessMeetingUrl, setSessMeetingUrl] = useState('');
+  const [sessPasscode, setSessPasscode] = useState('');
+  const [adminReuseBatchRoom, setAdminReuseBatchRoom] = useState(false);
+  const [creatingAdminSession, setCreatingAdminSession] = useState(false);
   const [adminSessionSyncId, setAdminSessionSyncId] = useState<string | null>(null);
   const [adminSessionBusyId, setAdminSessionBusyId] = useState<string | null>(null);
+  const [adminSendingSmsId, setAdminSendingSmsId] = useState<string | null>(null);
+  const [adminPreviewRecordingSession, setAdminPreviewRecordingSession] = useState<MadrasaLiveSession | null>(null);
+  const [adminUploadingRecId, setAdminUploadingRecId] = useState<string | null>(null);
+  const [adminUploadingRecProgress, setAdminUploadingRecProgress] = useState(0);
+  const [adminTogglingRecId, setAdminTogglingRecId] = useState<string | null>(null);
+  const [adminSmsBannerDismissed, setAdminSmsBannerDismissed] = useState(() => {
+    try {
+      return localStorage.getItem('dqa_hide_admin_sms_warning') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const adminSmsSyncedSigRef = useRef<string>('');
 
-  // Monthly Fee Generation, Custom Invoice & Reminders
+  // Monthly Fee Generation, Reports Month, Custom Invoice & Reminders
   const [billingMonth, setBillingMonth] = useState(new Date().toISOString().slice(0, 7));
+  const [reportMonth, setReportMonth] = useState(new Date().toISOString().slice(0, 7));
   const [feeDueDate, setFeeDueDate] = useState(
-    new Date(Date.now() + 10 * 86400000).toISOString().slice(0, 10)
+    `${new Date().toISOString().slice(0, 7)}-05`
   );
   const [feeDiscount, setFeeDiscount] = useState(0);
   const [feeStatusFilter, setFeeStatusFilter] = useState<
@@ -317,12 +381,7 @@ export function AdminPortal({
   const [custFeeBusy, setCustFeeBusy] = useState(false);
   const [reminderBusy, setReminderBusy] = useState(false);
 
-  // Demo Test Environment, Fee Review & Password Reset States
-  const [demoEnv, setDemoEnv] = useState<DemoEnvironmentRecord | null>(null);
-  const [demoAutoApprove, setDemoAutoApprove] = useState(true);
-  const [demoBusy, setDemoBusy] = useState(false);
-  const [approvingAllDemo, setApprovingAllDemo] = useState(false);
-  const [copiedDemoField, setCopiedDemoField] = useState('');
+  // Fee Review & Password Reset States
   const [feeActionBusyId, setFeeActionBusyId] = useState<string | null>(null);
   const [feeReviewNoteMap, setFeeReviewNoteMap] = useState<Record<string, string>>({});
   const [resettingEmail, setResettingEmail] = useState<string | null>(null);
@@ -360,8 +419,12 @@ export function AdminPortal({
   // Website Content & Safeguarding Policy Form
   const [policyDraft, setPolicyDraft] = useState<SafeguardingPolicy>(policy);
 
-  // Admin Delegation Form
+  // Admin Delegation & Role Fix Form
   const [delegateUid, setDelegateUid] = useState('');
+  const [roleFixUid, setRoleFixUid] = useState('');
+  const [roleFixValue, setRoleFixValue] = useState<UserRole>('male_student');
+  const [roleFixBusy, setRoleFixBusy] = useState(false);
+  const [updatingRoleUid, setUpdatingRoleUid] = useState<string | null>(null);
 
   // Server Integration Readiness (booleans only from /api/integrations/status)
   const [integrationStatus, setIntegrationStatus] = useState<IntegrationStatusPayload | null>(null);
@@ -424,14 +487,20 @@ export function AdminPortal({
       subscribeCollectionAll<AuditLogEntry>('audit_logs', setAuditLogs),
       subscribeCollectionAll<LoginActivityEntry>('login_activity', setLoginActivity),
       subscribeCollectionAll<ProvisionedAccountEntry>('provisioned_accounts', setProvisionedAccounts),
-      onSnapshot(
-        doc(db, 'demo_test_credentials', 'default_demo'),
-        (snap) => setDemoEnv(snap.exists() ? (snap.data() as DemoEnvironmentRecord) : null),
-        () => setDemoEnv(null)
-      ),
+      subscribeFeeSettings((settings) => {
+        setFeeSettings(settings);
+        setFeeSettingsDraft(settings);
+      }),
     ];
     return () => unsubs.forEach((u) => u());
   }, [admin.uid]);
+
+  useEffect(() => {
+    const day = String(Math.min(28, Math.max(1, feeSettings.monthlyBillingDay || 5))).padStart(2, '0');
+    if (/^\d{4}-\d{2}$/.test(billingMonth)) {
+      setFeeDueDate(`${billingMonth}-${day}`);
+    }
+  }, [billingMonth, feeSettings.monthlyBillingDay]);
 
   useEffect(() => {
     if (activeTab === 'teachers') {
@@ -471,6 +540,26 @@ export function AdminPortal({
     void syncApprovedAdmissionsToUsers({ admissions, users, batches, feeRecords }).catch(() => {});
   }, [admissions, users, batches, feeRecords]);
 
+  useEffect(() => {
+    const scheduled = liveSessions.filter((s) => s.status === 'scheduled');
+    if (scheduled.length === 0 || users.length === 0) return;
+    const sig = `${scheduled.map((s) => `${s.id}:${s.scheduledDate}:${s.scheduledTime}:${s.reminderSent30Min}`).join('|')}::${users.length}`;
+    if (adminSmsSyncedSigRef.current === sig) return;
+    adminSmsSyncedSigRef.current = sig;
+    void (async () => {
+      for (const s of scheduled) {
+        const res = await registerLiveSessionForSmsReminder(s, users);
+        if (res?.reminderSent30Min && !s.reminderSent30Min) {
+          await updateDoc(doc(db, 'live_sessions', s.id), {
+            reminderSent30Min: true,
+            ...(res.reminderSentAt ? { reminderSentAt: res.reminderSentAt } : {}),
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+      }
+    })();
+  }, [liveSessions, users]);
+
   const students = useMemo(
     () => users.filter((u) => u.role === 'male_student' || u.role === 'female_student'),
     [users]
@@ -480,6 +569,40 @@ export function AdminPortal({
     [users]
   );
   const parents = useMemo(() => users.filter((u) => u.role === 'parent'), [users]);
+
+  const sortedAdmissions = useMemo(
+    () =>
+      [...admissions].sort(
+        (a, b) => getDocTimestampMs(b.createdAt, b.id) - getDocTimestampMs(a.createdAt, a.id)
+      ),
+    [admissions]
+  );
+
+  const adminNotifications = useMemo(
+    () =>
+      [...notifications]
+        .filter(
+          (n) =>
+            n.targetUid === admin.uid ||
+            n.targetUid === 'admin-admissions' ||
+            n.targetUid === 'admin-fees' ||
+            n.targetUid === 'all-admins'
+        )
+        .sort(
+          (a, b) => getDocTimestampMs(b.createdAt, b.id) - getDocTimestampMs(a.createdAt, a.id)
+        ),
+    [notifications, admin.uid]
+  );
+
+  const unreadAdminNotifications = useMemo(
+    () => adminNotifications.filter((n) => !n.isRead),
+    [adminNotifications]
+  );
+
+  const unreadAdmissionNotifications = useMemo(
+    () => unreadAdminNotifications.filter((n) => n.category === 'admission'),
+    [unreadAdminNotifications]
+  );
 
   const pendingAdmissionsCount = admissions.filter((a) => a.status === 'pending').length;
   const pendingTeachersCount = teachers.filter((t) => t.approvalStatus === 'pending').length;
@@ -555,6 +678,7 @@ export function AdminPortal({
     {
       groupLabel: 'Finance & Reports',
       items: [
+        { id: 'fee-management', label: 'Fee Management', icon: <Wallet className="w-4 h-4" /> },
         { id: 'monthly-fees', label: 'Monthly Fees', icon: <CreditCard className="w-4 h-4" /> },
         { id: 'payments', label: 'Payments', icon: <Receipt className="w-4 h-4" /> },
         { id: 'expenses', label: 'Expenses', icon: <Wallet className="w-4 h-4" /> },
@@ -568,7 +692,12 @@ export function AdminPortal({
       items: [
         { id: 'certificates', label: 'Certificates', icon: <Award className="w-4 h-4" /> },
         { id: 'library', label: 'Books Library', icon: <BookOpen className="w-4 h-4" /> },
-        { id: 'notifications', label: 'Notifications', icon: <Bell className="w-4 h-4" /> },
+        {
+          id: 'notifications',
+          label: 'Notifications',
+          icon: <Bell className="w-4 h-4" />,
+          badgeCount: unreadAdminNotifications.length,
+        },
         { id: 'announcements', label: 'Announcements', icon: <Megaphone className="w-4 h-4" /> },
         { id: 'support-tickets', label: 'Support Tickets', icon: <HelpCircle className="w-4 h-4" />, badgeCount: openTicketsCount },
         { id: 'website-content', label: 'Website Content', icon: <Globe className="w-4 h-4" /> },
@@ -600,7 +729,7 @@ export function AdminPortal({
 
   const handleReviewAdmission = async (
     adm: AdmissionApplication,
-    decision: 'approved' | 'rejected' | 'correction_requested'
+    decision: 'approved' | 'rejected' | 'cancelled' | 'correction_requested'
   ) => {
     setReviewingAdmId(adm.id);
     try {
@@ -627,8 +756,16 @@ export function AdminPortal({
       notifyToast(
         decision === 'approved'
           ? `Approved ${adm.applicationNumber}. Student ID: ${res.studentCode}`
-          : `Updated ${adm.applicationNumber} -> ${decision}`
+          : `Updated ${adm.applicationNumber} -> ${decision.replace('_', ' ')}`
       );
+      if (openedAdmission?.id === adm.id) {
+        setOpenedAdmission(null);
+      }
+      for (const n of unreadAdmissionNotifications) {
+        if (n.message.includes(adm.applicationNumber)) {
+          void markNotificationRead(n.id).catch(() => {});
+        }
+      }
     } catch (err) {
       notifyToast(err instanceof Error ? err.message : 'Unable to review application.');
     } finally {
@@ -687,49 +824,57 @@ export function AdminPortal({
   };
 
   const handleTeacherApproval = async (t: MadrasaUser, status: 'approved' | 'deactivated') => {
-    await updateDoc(doc(db, 'users', t.uid), {
-      approvalStatus: status,
-      isActive: status === 'approved',
-      updatedAt: serverTimestamp(),
-    });
-    await sendInAppNotification({
-      targetUid: t.uid,
-      title: status === 'approved' ? 'Teacher Account Approved' : 'Account Deactivated',
-      message:
-        status === 'approved'
-          ? 'Your Ustad/Ustadha Teacher Portal is now active.'
-          : 'Your account has been deactivated by Academy Administration.',
-      category: 'announcement',
-    });
-    await logAuditEvent({
-      actorUid: admin.uid,
-      actorEmail: admin.email,
-      actorRole: admin.role,
-      action: `TEACHER_${status.toUpperCase()}`,
-      targetType: 'users',
-      targetId: t.uid,
-      summary: `${t.displayName} marked ${status}`,
-    });
-    notifyToast(`Teacher ${t.displayName} marked ${status}.`);
+    try {
+      await updateDoc(doc(db, 'users', t.uid), {
+        approvalStatus: status,
+        isActive: status === 'approved',
+        updatedAt: serverTimestamp(),
+      });
+      await sendInAppNotification({
+        targetUid: t.uid,
+        title: status === 'approved' ? 'Teacher Account Approved' : 'Account Deactivated',
+        message:
+          status === 'approved'
+            ? 'Your Ustad/Ustadha Teacher Portal is now active.'
+            : 'Your account has been deactivated by Academy Administration.',
+        category: 'announcement',
+      });
+      await logAuditEvent({
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        actorRole: admin.role,
+        action: `TEACHER_${status.toUpperCase()}`,
+        targetType: 'users',
+        targetId: t.uid,
+        summary: `${t.displayName} marked ${status}`,
+      });
+      notifyToast(`Teacher ${t.displayName} marked ${status}.`);
+    } catch (err) {
+      notifyToast(err instanceof Error ? err.message : 'Unable to update teacher approval.');
+    }
   };
 
   const handleToggleUserActive = async (u: MadrasaUser) => {
     const nextActive = !u.isActive;
-    await updateDoc(doc(db, 'users', u.uid), {
-      isActive: nextActive,
-      approvalStatus: nextActive ? 'approved' : 'deactivated',
-      updatedAt: serverTimestamp(),
-    });
-    await logAuditEvent({
-      actorUid: admin.uid,
-      actorEmail: admin.email,
-      actorRole: admin.role,
-      action: nextActive ? 'USER_ACTIVATED' : 'USER_DEACTIVATED',
-      targetType: 'users',
-      targetId: u.uid,
-      summary: `${u.displayName} set active=${nextActive}`,
-    });
-    notifyToast(`${u.displayName} ${nextActive ? 'activated' : 'deactivated'}.`);
+    try {
+      await updateDoc(doc(db, 'users', u.uid), {
+        isActive: nextActive,
+        approvalStatus: nextActive ? 'approved' : 'deactivated',
+        updatedAt: serverTimestamp(),
+      });
+      await logAuditEvent({
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        actorRole: admin.role,
+        action: nextActive ? 'USER_ACTIVATED' : 'USER_DEACTIVATED',
+        targetType: 'users',
+        targetId: u.uid,
+        summary: `${u.displayName} set active=${nextActive}`,
+      });
+      notifyToast(`${u.displayName} ${nextActive ? 'activated' : 'deactivated'}.`);
+    } catch (err) {
+      notifyToast(err instanceof Error ? err.message : 'Unable to update user status.');
+    }
   };
 
   const handleCreateBatch = async (e: FormEvent) => {
@@ -740,8 +885,13 @@ export function AdminPortal({
       notifyToast('Select both a course and an approved teacher.');
       return;
     }
-    if (!MEETING_NUMBER_PATTERN.test(batchZoomNo.trim())) {
-      notifyToast('Zoom Meeting Number must be 9 to 15 digits (numbers only).');
+    const trimmedZoom = batchZoomNo.trim();
+    const parsedZoom = trimmedZoom ? parseZoomMeetingId(trimmedZoom) : '';
+    const finalZoomNo = trimmedZoom
+      ? parsedZoom
+      : String(Math.floor(80000000000 + Math.random() * 19999999999));
+    if (trimmedZoom && !MEETING_NUMBER_PATTERN.test(finalZoomNo)) {
+      notifyToast('Zoom Meeting Number must be 9 to 15 digits (or paste a Zoom link, or leave blank to auto-generate).');
       return;
     }
     if (policy.enforceGenderSeparation && batchStudentGroup !== 'mixed' && teacher.gender !== batchStudentGroup) {
@@ -750,35 +900,40 @@ export function AdminPortal({
       );
       return;
     }
-    const id = sanitizeId(`batch-${course.id.slice(0, 12)}-${Date.now()}`);
-    await setDoc(doc(db, 'batches', id), {
-      id,
-      name: batchName.trim(),
-      courseId: course.id,
-      courseTitle: course.title,
-      teacherUid: teacher.uid,
-      teacherName: teacher.displayName,
-      teacherGender: teacher.gender,
-      studentGenderGroup: batchStudentGroup,
-      timingLabel: batchTiming.trim(),
-      language: batchLang.trim(),
-      zoomMeetingNumber: batchZoomNo.trim(),
-      studentUids: [],
-      status: 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    await logAuditEvent({
-      actorUid: admin.uid,
-      actorEmail: admin.email,
-      actorRole: admin.role,
-      action: 'CREATE_BATCH',
-      targetType: 'batches',
-      targetId: id,
-      summary: `Created batch ${batchName} (${batchStudentGroup}) with ${teacher.displayName}`,
-    });
-    setBatchName('');
-    notifyToast(`Batch "${batchName}" created.`);
+    try {
+      const id = sanitizeId(`batch-${course.id.slice(0, 12)}-${Date.now()}`);
+      await setDoc(doc(db, 'batches', id), {
+        id,
+        name: batchName.trim(),
+        courseId: course.id,
+        courseTitle: course.title,
+        teacherUid: teacher.uid,
+        teacherName: teacher.displayName,
+        teacherGender: teacher.gender,
+        studentGenderGroup: batchStudentGroup,
+        timingLabel: batchTiming.trim(),
+        language: batchLang.trim(),
+        zoomMeetingNumber: finalZoomNo,
+        studentUids: [],
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await logAuditEvent({
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        actorRole: admin.role,
+        action: 'CREATE_BATCH',
+        targetType: 'batches',
+        targetId: id,
+        summary: `Created batch ${batchName} (${batchStudentGroup}) with ${teacher.displayName}`,
+      });
+      setBatchName('');
+      setBatchZoomNo('');
+      notifyToast(`Batch "${batchName}" created.`);
+    } catch (err) {
+      notifyToast(err instanceof Error ? err.message : 'Unable to create batch.');
+    }
   };
 
   const handleEnrollStudentInBatch = async (e: FormEvent) => {
@@ -800,80 +955,95 @@ export function AdminPortal({
 
   const handleCreateCourse = async (e: FormEvent) => {
     e.preventDefault();
-    const id = sanitizeId(courseTitle);
-    await setDoc(doc(db, 'courses', id), {
-      id,
-      title: courseTitle.trim(),
-      arabicTitle: courseArabic.trim(),
-      category: courseCategory,
-      description: courseDesc.trim(),
-      level: 'Structured Program',
-      durationMonths: courseMonths,
-      totalLessons: courseLessons,
-      monthlyFeeInr: courseMonthlyFee,
-      admissionFeeInr: courseAdmFee,
-      gradingCriteria: 'Tajweed & Accuracy (50%), Attendance (25%), Exam (25%)',
-      syllabusTopics: [courseCategory, 'Guided Sabak & Revision', 'Final Oral Assessment'],
-      coverImage: '/src/assets/images/course_quran_tajweed_1795889735787.jpg',
-      status: 'active',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    setCourseTitle('');
-    setCourseArabic('');
-    setCourseDesc('');
-    notifyToast(`Course "${courseTitle}" saved.`);
+    try {
+      const id = sanitizeId(courseTitle);
+      await setDoc(doc(db, 'courses', id), {
+        id,
+        title: courseTitle.trim(),
+        arabicTitle: courseArabic.trim(),
+        category: courseCategory,
+        description: courseDesc.trim(),
+        level: 'Structured Program',
+        durationMonths: courseMonths,
+        totalLessons: courseLessons,
+        monthlyFeeInr: courseMonthlyFee,
+        admissionFeeInr: courseAdmFee,
+        gradingCriteria: 'Tajweed & Accuracy (50%), Attendance (25%), Exam (25%)',
+        syllabusTopics: [courseCategory, 'Guided Sabak & Revision', 'Final Oral Assessment'],
+        coverImage: '/src/assets/images/course_quran_tajweed_1795889735787.jpg',
+        status: 'active',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setCourseTitle('');
+      setCourseArabic('');
+      setCourseDesc('');
+      notifyToast(`Course "${courseTitle}" saved.`);
+    } catch (err) {
+      notifyToast(err instanceof Error ? err.message : 'Unable to publish course.');
+    }
   };
 
   const handleSavePolicy = async (e: FormEvent) => {
     e.preventDefault();
-    await setDoc(doc(db, 'system_settings', 'safeguarding'), {
-      ...DEFAULT_SAFEGUARDING_POLICY,
-      ...policyDraft,
-      updatedAt: serverTimestamp(),
-    });
-    await logAuditEvent({
-      actorUid: admin.uid,
-      actorEmail: admin.email,
-      actorRole: admin.role,
-      action: 'UPDATE_SYSTEM_POLICY',
-      targetType: 'system_settings',
-      targetId: 'safeguarding',
-      summary: 'Updated Academy Safeguarding Policy & Website Content',
-    });
-    notifyToast('Academy Settings & Website Content saved.');
+    try {
+      await setDoc(doc(db, 'system_settings', 'safeguarding'), {
+        ...DEFAULT_SAFEGUARDING_POLICY,
+        ...policyDraft,
+        updatedAt: serverTimestamp(),
+      });
+      await logAuditEvent({
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        actorRole: admin.role,
+        action: 'UPDATE_SYSTEM_POLICY',
+        targetType: 'system_settings',
+        targetId: 'safeguarding',
+        summary: 'Updated Academy Safeguarding Policy & Website Content',
+      });
+      notifyToast('Academy Settings & Website Content saved.');
+    } catch (err) {
+      notifyToast(err instanceof Error ? err.message : 'Unable to save academy settings.');
+    }
   };
 
   const handleGrantAdminRole = async (e: FormEvent) => {
     e.preventDefault();
     const target = users.find((u) => u.uid === delegateUid);
     if (!target) return;
-    const wb = writeBatch(db);
-    wb.set(doc(db, 'admins', target.uid), {
-      uid: target.uid,
-      email: target.email,
-      role: 'admin',
-      permissions: DEFAULT_ADMIN_PERMS,
-      createdAt: serverTimestamp(),
-    });
-    wb.update(doc(db, 'users', target.uid), {
-      role: 'admin',
-      approvalStatus: 'approved',
-      isActive: true,
-      permissions: DEFAULT_ADMIN_PERMS,
-      updatedAt: serverTimestamp(),
-    });
-    await wb.commit();
-    await logAuditEvent({
-      actorUid: admin.uid,
-      actorEmail: admin.email,
-      actorRole: admin.role,
-      action: 'GRANT_ADMIN_ROLE',
-      targetType: 'admins',
-      targetId: target.uid,
-      summary: `Promoted ${target.email} to Admin`,
-    });
-    notifyToast(`${target.displayName} promoted to Admin.`);
+    try {
+      const permissionKeys = Object.entries(DEFAULT_ADMIN_PERMS)
+        .filter(([, allowed]) => allowed)
+        .map(([key]) => key);
+      const wb = writeBatch(db);
+      wb.set(doc(db, 'admins', target.uid), {
+        uid: target.uid,
+        email: target.email,
+        role: 'admin',
+        permissions: DEFAULT_ADMIN_PERMS,
+        createdAt: serverTimestamp(),
+      });
+      wb.update(doc(db, 'users', target.uid), {
+        role: 'admin',
+        approvalStatus: 'approved',
+        isActive: true,
+        permissions: permissionKeys,
+        updatedAt: serverTimestamp(),
+      });
+      await wb.commit();
+      await logAuditEvent({
+        actorUid: admin.uid,
+        actorEmail: admin.email,
+        actorRole: admin.role,
+        action: 'GRANT_ADMIN_ROLE',
+        targetType: 'admins',
+        targetId: target.uid,
+        summary: `Promoted ${target.email} to Admin`,
+      });
+      notifyToast(`${target.displayName} promoted to Admin.`);
+    } catch (err) {
+      notifyToast(err instanceof Error ? err.message : 'Unable to grant Admin role (Super Admin required).');
+    }
   };
 
   return (
@@ -883,8 +1053,11 @@ export function AdminPortal({
       navGroups={navGroups}
       activeTab={activeTab}
       onSelectTab={setActiveTab}
-      notifications={notifications}
+      notifications={adminNotifications}
       onOpenNotifications={() => setActiveTab('notifications')}
+      onMarkAllRead={async () => {
+        await markAllNotificationsRead(adminNotifications);
+      }}
       onSignOut={onSignOut}
     >
       {toast && (
@@ -919,7 +1092,11 @@ export function AdminPortal({
               {courses.length === 0 && (
                 <button
                   type="button"
-                  onClick={() => void seedAcademyInitialData(admin)}
+                  onClick={() =>
+                    void seedAcademyInitialData(admin)
+                      .then(() => notifyToast('Default courses and library seeded.'))
+                      .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to seed default courses.'))
+                  }
                   className="px-4 py-2 text-xs font-semibold bg-amber-400 text-slate-950 rounded-lg cursor-pointer"
                 >
                   Seed Default Courses
@@ -934,18 +1111,10 @@ export function AdminPortal({
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab('admissions')}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-white/15 text-white rounded-lg hover:bg-white/25 cursor-pointer"
-              >
-                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
-                <span>{demoEnv ? 'Demo Test Environment' : 'Setup Demo Environment'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('monthly-fees')}
+                onClick={() => setActiveTab('fee-management')}
                 className="px-4 py-2 text-xs font-medium bg-white/15 text-white rounded-lg hover:bg-white/25 cursor-pointer"
               >
-                Monthly Billing
+                Fee Management
               </button>
             </div>
           </div>
@@ -1053,185 +1222,11 @@ export function AdminPortal({
       )}
 
       {/* 2. ADMISSIONS OVERVIEW & 3. ADMISSION APPLICATIONS */}
-      {(activeTab === 'admissions' || activeTab === 'admission-apps') && (() => {
-        const pendingDemoAdms = admissions.filter(
-          (a) => (a.isDemo || a.id.startsWith('adm-demo-')) && a.status === 'pending'
-        );
-        return (
+      {(activeTab === 'admissions' || activeTab === 'admission-apps') && (
         <div className="space-y-6">
-          {/* DEMO TEST ENVIRONMENT (ADMIN-ONLY) */}
-          <div className="bg-gradient-to-br from-[#2E064F] via-[#3B0764] to-[#4C1D95] text-white rounded-xl p-6 space-y-4 border border-amber-400/30">
-            <div className="flex flex-wrap items-start justify-between gap-4">
-              <div className="space-y-1 max-w-2xl">
-                <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300">
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>DEMO TEST ENVIRONMENT (ADMIN ONLY)</span>
-                </div>
-                <h2 className="text-lg font-bold text-white">
-                  1 Demo Teacher + Demo Group + 5 Demo Parents + 5 Demo Students
-                </h2>
-                <p className="text-xs text-purple-100 leading-relaxed">
-                  Provisions real Firebase Auth &amp; Firestore test accounts across all portals with unique emails, Demo Batch (<span className="font-mono">Demo Quran Group A</span>), and standardized fees (Admission ₹{DEMO_FEE_SCHEDULE.admissionFeeInr.toLocaleString('en-IN')} × 5 = ₹{(DEMO_FEE_SCHEDULE.admissionFeeInr * 5).toLocaleString('en-IN')} &amp; Monthly ₹{DEMO_FEE_SCHEDULE.monthlyFeeInr.toLocaleString('en-IN')} × 5 = ₹{(DEMO_FEE_SCHEDULE.monthlyFeeInr * 5).toLocaleString('en-IN')}).
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={demoBusy}
-                  onClick={async () => {
-                    setDemoBusy(true);
-                    try {
-                      const res = await adminProvisionDemoEnvironment({
-                        admin,
-                        existingUsers: users,
-                        courses,
-                        autoApproveAdmissions: demoAutoApprove,
-                      });
-                      setDemoEnv(res.environment);
-                      notifyToast(res.summaryMessage);
-                    } catch (err) {
-                      notifyToast(err instanceof Error ? err.message : 'Unable to provision Demo Environment.');
-                    } finally {
-                      setDemoBusy(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-amber-400 text-slate-950 rounded-lg hover:bg-amber-300 disabled:opacity-60 cursor-pointer"
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                  <span>{demoBusy ? 'Provisioning Demo...' : 'Provision Demo Test Environment'}</span>
-                </button>
-                {pendingDemoAdms.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={approvingAllDemo}
-                    onClick={async () => {
-                      setApprovingAllDemo(true);
-                      try {
-                        const demoBatch =
-                          batches.find((b) => b.id === 'batch-demo-quran-group-a') || null;
-                        let count = 0;
-                        for (const adm of pendingDemoAdms) {
-                          const targetBatch = demoBatch || getSuggestedBatchForAdmission(adm);
-                          await reviewAdmissionApplication({
-                            admin,
-                            admission: adm,
-                            decision: 'approved',
-                            adminNotes: 'Batch-approved via Demo Test Environment panel.',
-                            batch: targetBatch,
-                            existingUsers: users,
-                          });
-                          count += 1;
-                        }
-                        notifyToast(`Approved ${count} pending Demo Admission(s) and synced Teacher, Parent & Student portals.`);
-                      } catch (err) {
-                        notifyToast(err instanceof Error ? err.message : 'Failed to batch approve demo admissions.');
-                      } finally {
-                        setApprovingAllDemo(false);
-                      }
-                    }}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-emerald-500 text-white rounded-lg hover:bg-emerald-400 disabled:opacity-60 cursor-pointer"
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    <span>
-                      {approvingAllDemo
-                        ? 'Approving...'
-                        : `Approve All Pending Demo Admissions (${pendingDemoAdms.length})`}
-                    </span>
-                  </button>
-                )}
-              </div>
-            </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 bg-white/10 border border-white/15 rounded-lg p-3 text-xs">
-              <label className="inline-flex items-center gap-2 cursor-pointer text-purple-50 font-medium">
-                <input
-                  type="checkbox"
-                  checked={demoAutoApprove}
-                  onChange={(e) => setDemoAutoApprove(e.target.checked)}
-                />
-                <span>
-                  Auto-approve all 5 Demo Admissions &amp; create ₹1,000 + ₹500 invoices immediately (uncheck to review them manually below)
-                </span>
-              </label>
-              <div className="font-mono text-[11px] text-amber-200">
-                Fee Breakdown: ₹{DEMO_FEE_SCHEDULE.admissionFeeInr}×5 = ₹{(DEMO_FEE_SCHEDULE.admissionFeeInr * 5).toLocaleString('en-IN')} Adm · ₹{DEMO_FEE_SCHEDULE.monthlyFeeInr}×5 = ₹{(DEMO_FEE_SCHEDULE.monthlyFeeInr * 5).toLocaleString('en-IN')} Monthly
-              </div>
-            </div>
-
-            {demoEnv && demoEnv.accounts.length > 0 && (
-              <div className="bg-white text-slate-900 rounded-xl overflow-hidden border border-purple-200">
-                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div>
-                    <span className="font-bold text-slate-900">
-                      Stored Demo Portal Credentials ({demoEnv.accounts.length} Accounts)
-                    </span>
-                    <span className="ml-2 text-slate-500">
-                      Batch: <strong className="font-mono">{demoEnv.batchName}</strong>
-                    </span>
-                  </div>
-                  <span className="text-[11px] font-medium text-purple-900 bg-purple-100 px-2 py-0.5 rounded">
-                    Admin-Only View · Sign out or use Private Window to test separate logins
-                  </span>
-                </div>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs border-collapse">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                      <tr>
-                        <th className="py-2.5 px-4">Portal</th>
-                        <th className="py-2.5 px-4">Name &amp; Code</th>
-                        <th className="py-2.5 px-4">Email</th>
-                        <th className="py-2.5 px-4">Password</th>
-                        <th className="py-2.5 px-4 text-right">Test Access</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200">
-                      {demoEnv.accounts.map((acc) => (
-                        <tr key={acc.email} className="hover:bg-slate-50">
-                          <td className="py-2 px-4 uppercase font-mono font-bold text-[#4C1D95]">
-                            /{acc.portal}
-                          </td>
-                          <td className="py-2 px-4">
-                            <div className="font-semibold text-slate-900">{acc.displayName}</div>
-                            {acc.studentCode && (
-                              <div className="font-mono text-[11px] text-slate-500">{acc.studentCode}</div>
-                            )}
-                          </td>
-                          <td className="py-2 px-4 font-mono text-slate-700">{acc.email}</td>
-                          <td className="py-2 px-4 font-mono text-slate-900">{acc.password}</td>
-                          <td className="py-2 px-4 text-right space-x-2 whitespace-nowrap">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void navigator.clipboard?.writeText(`${acc.email} / ${acc.password}`);
-                                setCopiedDemoField(acc.email);
-                                setTimeout(() => setCopiedDemoField(''), 2000);
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-200 rounded hover:bg-slate-100 cursor-pointer"
-                            >
-                              <Copy className="w-3 h-3" />
-                              <span>{copiedDemoField === acc.email ? 'Copied!' : 'Copy'}</span>
-                            </button>
-                            <a
-                              href={`/${acc.portal}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#4C1D95] text-white rounded hover:bg-[#3B0764]"
-                            >
-                              <ExternalLink className="w-3 h-3" />
-                              <span>/{acc.portal}</span>
-                            </a>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-            {(['pending', 'approved', 'correction_requested', 'rejected'] as const).map((st) => (
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
+            {(['pending', 'approved', 'correction_requested', 'rejected', 'cancelled'] as const).map((st) => (
               <button
                 key={st}
                 type="button"
@@ -1400,24 +1395,74 @@ export function AdminPortal({
             </form>
           </div>
 
+          {unreadAdmissionNotifications.length > 0 && (
+            <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 space-y-2 text-xs text-amber-950">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold text-sm">
+                  <Bell className="w-4 h-4 text-amber-700" />
+                  <span>
+                    {unreadAdmissionNotifications.length} New Admission Alert
+                    {unreadAdmissionNotifications.length > 1 ? 's' : ''}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    for (const n of unreadAdmissionNotifications) {
+                      void markNotificationRead(n.id).catch(() => {});
+                    }
+                  }}
+                  className="px-2.5 py-1 bg-white border border-amber-300 rounded-md font-medium hover:bg-amber-100 cursor-pointer"
+                >
+                  Mark Alerts Read
+                </button>
+              </div>
+              <div className="space-y-1">
+                {unreadAdmissionNotifications.slice(0, 3).map((n) => (
+                  <div key={n.id} className="flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      <strong>{n.title}:</strong> {n.message}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
-              <h2 className="text-base font-bold text-slate-900">Online Admission Applications</h2>
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Online Admission Applications (Real-Time)
+                </h2>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  Newest applications appear first. Open any application to inspect complete student
+                  and parent details or approve, reject, or request corrections.
+                </p>
+              </div>
               <button
                 type="button"
                 onClick={() => setAdmFilter('all')}
                 className="text-xs text-[#4C1D95] font-semibold cursor-pointer"
               >
-                Show All ({admissions.length})
+                Show All ({sortedAdmissions.length})
               </button>
             </div>
-            {admissions.length === 0 ? (
+            {sortedAdmissions.length === 0 ? (
               <div className="p-8 text-xs text-slate-500">No applications in this queue.</div>
             ) : (
               <div className="divide-y divide-slate-200">
-                {admissions
+                {sortedAdmissions
                   .filter((a) => admFilter === 'all' || a.status === admFilter)
-                  .map((adm) => (
+                  .map((adm) => {
+                    const linkedAdmFee = feeRecords.find(
+                      (f) => f.id === adm.admissionFeeId || (f.feeType === 'admission' && f.admissionId === adm.id)
+                    );
+                    const effectiveAdmFeeAmount = linkedAdmFee?.totalAmountInr ?? adm.admissionFeeInr ?? feeSettings.admissionFeeInr;
+                    const admFeeSettled =
+                      isFeeSettledStatus(linkedAdmFee?.status || (adm.admissionFeeStatus as FeeRecord['status']) || 'pending') ||
+                      (adm.status === 'approved' && effectiveAdmFeeAmount === 0);
+                    return (
                     <div key={adm.id} className="p-6 space-y-4 text-xs">
                       <div className="flex flex-wrap items-start justify-between gap-4">
                         <div className="flex items-start gap-4">
@@ -1438,20 +1483,33 @@ export function AdminPortal({
                             </a>
                           )}
                           <div>
-                            <div className="font-mono text-slate-500">
-                              {adm.applicationNumber} ·{' '}
+                            <div className="font-mono text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <span>{adm.applicationNumber}</span>
+                              <span>·</span>
                               <span
                                 className={`uppercase font-bold ${
                                   adm.status === 'approved'
                                     ? 'text-emerald-700'
-                                    : adm.status === 'rejected'
+                                    : adm.status === 'rejected' || adm.status === 'cancelled'
                                       ? 'text-red-700'
                                       : 'text-[#3B0764]'
                                 }`}
                               >
                                 {adm.status.replace('_', ' ')}
                               </span>
-                              {adm.assignedStudentCode ? ` · Student ID: ${adm.assignedStudentCode}` : ''}
+                              {adm.assignedStudentCode && <span>· Student ID: {adm.assignedStudentCode}</span>}
+                              {adm.status === 'approved' && (
+                                <span>
+                                  · Fee:{' '}
+                                  <strong className={admFeeSettled ? 'text-emerald-700' : 'text-amber-700'}>
+                                    {admFeeSettled ? 'PAID' : 'PENDING QR'}
+                                  </strong>{' '}
+                                  · Access:{' '}
+                                  <strong className={adm.studentActivated ? 'text-emerald-700' : 'text-slate-700'}>
+                                    {adm.studentActivated ? 'ACTIVATED' : 'LOCKED'}
+                                  </strong>
+                                </span>
+                              )}
                             </div>
                             <h3 className="text-base font-bold text-slate-900 mt-0.5">
                               {adm.studentName}{' '}
@@ -1463,18 +1521,24 @@ export function AdminPortal({
                               Gender: <strong className="capitalize">{adm.gender}</strong>
                               {adm.dateOfBirth ? ` · DOB: ${adm.dateOfBirth}` : ''} · Parent:{' '}
                               <strong>{adm.parentName}</strong> · Mobile:{' '}
-                              <span className="font-mono">{adm.mobile}</span> · Student Email: {adm.email}
+                              <span className="font-mono">{adm.mobile}</span>
+                              {adm.whatsapp && adm.whatsapp !== adm.mobile
+                                ? ` · WhatsApp: ${adm.whatsapp}`
+                                : ''}{' '}
+                              · Student Email: {adm.email}
                             </div>
                             <div className="text-slate-600 mt-0.5">
-                              Course: <strong>{adm.courseTitle}</strong> · Timing: {adm.preferredTiming} ·
-                              Language: {adm.preferredLanguage} · Teacher Pref:{' '}
+                              Course: <strong>{adm.courseTitle}</strong> (Adm Fee ₹
+                              {effectiveAdmFeeAmount.toLocaleString('en-IN')}) · Timing:{' '}
+                              {adm.preferredTiming} · Language: {adm.preferredLanguage} · Teacher Pref:{' '}
                               <span className="capitalize">{adm.teacherGenderPref}</span>
                             </div>
-                            {(adm.address || adm.previousEducation || adm.quranExperience) && (
+                            {(adm.address || adm.previousEducation || adm.quranExperience || adm.submittedByUid) && (
                               <div className="text-slate-500 mt-1">
                                 {adm.quranExperience ? `Quran Level: ${adm.quranExperience}` : ''}
                                 {adm.previousEducation ? ` · Prev Ed: ${adm.previousEducation}` : ''}
                                 {adm.address ? ` · Address: ${adm.address}` : ''}
+                                {adm.submittedByUid ? ` · Parent UID: ${adm.submittedByUid}` : ''}
                               </div>
                             )}
                             <div className="flex flex-wrap items-center gap-3 mt-2">
@@ -1507,14 +1571,29 @@ export function AdminPortal({
                           </div>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => setPrintableDoc({ type: 'admission', admission: adm })}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer shrink-0"
-                        >
-                          <Printer className="w-3.5 h-3.5" />
-                          <span>Print Form</span>
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (adm.adminNotes && admNotesMap[adm.id] === undefined) {
+                                setAdmNotesMap((p) => ({ ...p, [adm.id]: adm.adminNotes || '' }));
+                              }
+                              setOpenedAdmission(adm);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#4C1D95] text-white font-semibold rounded-lg hover:bg-[#3B0764] cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                            <span>Open Application</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPrintableDoc({ type: 'admission', admission: adm })}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>Print Form</span>
+                          </button>
+                        </div>
                       </div>
 
                       {adm.status === 'pending' || adm.status === 'correction_requested' ? (
@@ -1545,12 +1624,12 @@ export function AdminPortal({
                             </select>
                           </div>
                           <div>
-                            <label className="block font-medium text-slate-700 mb-1">Admin Remarks / Rejection Reason</label>
+                            <label className="block font-medium text-slate-700 mb-1">Admin Remarks / Rejection / Cancel Reason</label>
                             <input
                               type="text"
                               value={admNotesMap[adm.id] || ''}
                               onChange={(e) => setAdmNotesMap((p) => ({ ...p, [adm.id]: e.target.value }))}
-                              placeholder="Welcome note, correction note, or rejection reason"
+                              placeholder="Welcome note, correction note, or reason"
                               className="w-full px-2.5 py-2 border border-slate-200 rounded-lg bg-white"
                             />
                           </div>
@@ -1574,6 +1653,14 @@ export function AdminPortal({
                             <button
                               type="button"
                               disabled={reviewingAdmId === adm.id}
+                              onClick={() => void handleReviewAdmission(adm, 'cancelled')}
+                              className="px-3 py-2 font-semibold border border-red-300 text-red-700 bg-white rounded-lg hover:bg-red-50 disabled:opacity-60 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              disabled={reviewingAdmId === adm.id}
                               onClick={() => void handleReviewAdmission(adm, 'correction_requested')}
                               className="px-3 py-2 font-medium bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
                             >
@@ -1583,13 +1670,13 @@ export function AdminPortal({
                         </div>
                       ) : null}
                     </div>
-                  ))}
+                  );
+                  })}
               </div>
             )}
           </div>
         </div>
-        );
-      })()}
+      )}
 
       {/* 4. ADMISSION FEES */}
       {activeTab === 'admission-fees' && (
@@ -1616,11 +1703,6 @@ export function AdminPortal({
                   <tr key={f.id}>
                     <td className="py-3 px-6 font-semibold">
                       {f.studentName}
-                      {f.paymentMethod === 'demo_simulated' && (
-                        <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 rounded">
-                          DEMO SIMULATED
-                        </span>
-                      )}
                     </td>
                     <td className="py-3 px-6">{f.courseTitle}</td>
                     <td className="py-3 px-6 text-right font-mono">₹{f.totalAmountInr.toLocaleString('en-IN')}</td>
@@ -1630,48 +1712,31 @@ export function AdminPortal({
                     </td>
                     <td className="py-3 px-6 text-right space-x-1.5 whitespace-nowrap">
                       {!settled && f.status !== 'refunded' && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={feeActionBusyId === f.id}
-                            onClick={() => {
-                              setFeeActionBusyId(f.id);
-                              void recordCashFeePayment({
-                                admin,
-                                fee: f,
-                                amountPaidInr: f.totalAmountInr - (f.paidAmountInr || 0),
-                              })
-                                .then((r) => notifyToast(`Cash admission fee recorded (${r}).`))
-                                .finally(() => setFeeActionBusyId(null));
-                            }}
-                            className="px-2.5 py-1.5 bg-[#4C1D95] text-white rounded-lg cursor-pointer disabled:opacity-50"
-                          >
-                            Mark Cash Paid
-                          </button>
-                          {(f.isDemo || f.id.includes('-demo-')) && (
-                            <button
-                              type="button"
-                              disabled={feeActionBusyId === f.id}
-                              onClick={() => {
-                                setFeeActionBusyId(f.id);
-                                void adminSimulateDemoFeePayment({ admin, fee: f, markVerified: true })
-                                  .then((r) => notifyToast(`Simulated demo fee paid & verified (${r}).`))
-                                  .finally(() => setFeeActionBusyId(null));
-                              }}
-                              className="px-2.5 py-1.5 bg-amber-100 text-amber-950 border border-amber-300 rounded-lg font-medium cursor-pointer disabled:opacity-50"
-                            >
-                              Simulate Demo Pay
-                            </button>
-                          )}
-                        </>
-                      )}
-                      {f.status === 'paid' && (
                         <button
                           type="button"
                           disabled={feeActionBusyId === f.id}
                           onClick={() => {
                             setFeeActionBusyId(f.id);
-                            void adminReviewFeePayment({ admin, fee: f, decision: 'verified' })
+                            void recordCashFeePayment({
+                              admin,
+                              fee: f,
+                              amountPaidInr: f.totalAmountInr - (f.paidAmountInr || 0),
+                            })
+                              .then((r) => notifyToast(`Cash admission fee recorded (${r}).`))
+                              .finally(() => setFeeActionBusyId(null));
+                          }}
+                          className="px-2.5 py-1.5 bg-[#4C1D95] text-white rounded-lg cursor-pointer disabled:opacity-50"
+                        >
+                          Mark Cash Paid
+                        </button>
+                      )}
+                      {(f.status === 'paid' || f.status === 'payment_initiated') && (
+                        <button
+                          type="button"
+                          disabled={feeActionBusyId === f.id}
+                          onClick={() => {
+                            setFeeActionBusyId(f.id);
+                            void adminReviewFeePayment({ admin, fee: f, decision: 'verified', note: feeReviewNoteMap[f.id] || undefined })
                               .then(() => notifyToast(`Verified payment for ${f.studentName}.`))
                               .finally(() => setFeeActionBusyId(null));
                           }}
@@ -1845,9 +1910,9 @@ export function AdminPortal({
                     <button
                       type="button"
                       onClick={() =>
-                        void deleteDoc(doc(db, 'provisioned_accounts', pa.email)).then(() =>
-                          notifyToast(`Removed pending pre-provision entry for ${pa.email}.`)
-                        )
+                        void deleteDoc(doc(db, 'provisioned_accounts', pa.email))
+                          .then(() => notifyToast(`Removed pending pre-provision entry for ${pa.email}.`))
+                          .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to remove entry.'))
                       }
                       className="px-3 py-1.5 border border-red-200 text-red-700 bg-white hover:bg-red-50 rounded-lg cursor-pointer"
                     >
@@ -1956,14 +2021,20 @@ export function AdminPortal({
                         <td className="py-3 px-6">
                           <select
                             value={u.role}
-                            onChange={(e) =>
+                            disabled={updatingRoleUid === u.uid}
+                            onChange={(e) => {
+                              const nextRole = e.target.value as UserRole;
+                              setUpdatingRoleUid(u.uid);
                               void adminUpdateUserRole({
                                 admin,
                                 target: u,
-                                newRole: e.target.value as UserRole,
-                              }).then(() => notifyToast(`Updated ${u.displayName} role to ${e.target.value.replace('_', ' ')}.`))
-                            }
-                            className="px-2 py-1 border border-slate-200 rounded bg-white text-xs capitalize"
+                                newRole: nextRole,
+                              })
+                                .then(() => notifyToast(`Updated ${u.displayName} role to ${nextRole.replace('_', ' ')}.`))
+                                .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to update user role.'))
+                                .finally(() => setUpdatingRoleUid(null));
+                            }}
+                            className="px-2 py-1 border border-slate-200 rounded bg-white text-xs capitalize disabled:opacity-50"
                           >
                             <option value="male_student">Male Student</option>
                             <option value="female_student">Female Student</option>
@@ -2086,8 +2157,7 @@ export function AdminPortal({
               />
               <input
                 type="text"
-                required
-                placeholder="Zoom Meeting # (9-15 digits)"
+                placeholder="Zoom Meeting # or Link (blank = auto room)"
                 value={batchZoomNo}
                 onChange={(e) => setBatchZoomNo(e.target.value)}
                 className="px-3 py-2 border border-slate-200 rounded-lg font-mono"
@@ -2210,7 +2280,9 @@ export function AdminPortal({
               <div key={b.id} className="bg-white border border-slate-200 rounded-xl p-5 space-y-2 text-xs">
                 <div className="flex justify-between font-bold text-slate-900 text-sm">
                   <span>{b.name}</span>
-                  <span className="font-mono text-[#4C1D95]">{b.studentUids.length} students</span>
+                  <span className="font-mono text-[#4C1D95]">
+                    {b.studentUids.length} {b.studentUids.length === 1 ? 'student' : 'students'}
+                  </span>
                 </div>
                 <div className="text-slate-600">
                   {b.courseTitle} · Ustadh/Ustadha: <strong>{b.teacherName}</strong>
@@ -2320,19 +2392,24 @@ export function AdminPortal({
                 e.preventDefault();
                 const course = courses.find((c) => c.id === subCourseId) || courses[0];
                 if (!course) return;
-                const id = sanitizeId(`sub-${Date.now()}`);
-                await setDoc(doc(db, 'subjects', id), {
-                  id,
-                  courseId: course.id,
-                  courseTitle: course.title,
-                  name: subName.trim(),
-                  arabicName: subArabic.trim(),
-                  totalLessons: subLessons,
-                  description: `${subName} module`,
-                  createdAt: serverTimestamp(),
-                });
-                setSubName('');
-                setSubArabic('');
+                try {
+                  const id = sanitizeId(`sub-${Date.now()}`);
+                  await setDoc(doc(db, 'subjects', id), {
+                    id,
+                    courseId: course.id,
+                    courseTitle: course.title,
+                    name: subName.trim(),
+                    arabicName: subArabic.trim(),
+                    totalLessons: subLessons,
+                    description: `${subName} module`,
+                    createdAt: serverTimestamp(),
+                  });
+                  setSubName('');
+                  setSubArabic('');
+                  notifyToast('Subject added.');
+                } catch (err) {
+                  notifyToast(err instanceof Error ? err.message : 'Unable to add subject.');
+                }
               }}
               className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs"
             >
@@ -2374,7 +2451,11 @@ export function AdminPortal({
                 </div>
                 <button
                   type="button"
-                  onClick={() => void deleteDoc(doc(db, 'subjects', s.id))}
+                  onClick={() =>
+                    void deleteDoc(doc(db, 'subjects', s.id))
+                      .then(() => notifyToast(`Removed subject "${s.name}".`))
+                      .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to remove subject.'))
+                  }
                   className="text-red-600 hover:underline cursor-pointer"
                 >
                   Remove
@@ -2395,22 +2476,26 @@ export function AdminPortal({
                 e.preventDefault();
                 const b = batches.find((x) => x.id === (ttBatchId || batches[0]?.id));
                 if (!b) return;
-                const id = sanitizeId(`tt-${Date.now()}`);
-                await setDoc(doc(db, 'timetables', id), {
-                  id,
-                  batchId: b.id,
-                  batchName: b.name,
-                  courseId: b.courseId,
-                  teacherUid: b.teacherUid,
-                  teacherName: b.teacherName,
-                  dayOfWeek: ttDay,
-                  startTime: ttStart,
-                  endTime: ttEnd,
-                  subjectName: ttSubject,
-                  zoomMeetingNumber: b.zoomMeetingNumber,
-                  createdAt: serverTimestamp(),
-                });
-                notifyToast('Timetable slot added.');
+                try {
+                  const id = sanitizeId(`tt-${Date.now()}`);
+                  await setDoc(doc(db, 'timetables', id), {
+                    id,
+                    batchId: b.id,
+                    batchName: b.name,
+                    courseId: b.courseId,
+                    teacherUid: b.teacherUid,
+                    teacherName: b.teacherName,
+                    dayOfWeek: ttDay,
+                    startTime: ttStart,
+                    endTime: ttEnd,
+                    subjectName: ttSubject,
+                    zoomMeetingNumber: b.zoomMeetingNumber,
+                    createdAt: serverTimestamp(),
+                  });
+                  notifyToast('Timetable slot added.');
+                } catch (err) {
+                  notifyToast(err instanceof Error ? err.message : 'Unable to add timetable slot.');
+                }
               }}
               className="grid grid-cols-1 sm:grid-cols-5 gap-3 text-xs"
             >
@@ -2448,7 +2533,11 @@ export function AdminPortal({
                 </div>
                 <button
                   type="button"
-                  onClick={() => void deleteDoc(doc(db, 'timetables', t.id))}
+                  onClick={() =>
+                    void deleteDoc(doc(db, 'timetables', t.id))
+                      .then(() => notifyToast('Timetable slot deleted.'))
+                      .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to delete timetable slot.'))
+                  }
                   className="text-red-600 hover:underline cursor-pointer"
                 >
                   Delete
@@ -2463,100 +2552,216 @@ export function AdminPortal({
       {activeTab === 'live-classes' && (
         <div className="space-y-6">
           <div className="bg-white border border-slate-200 rounded-xl p-6">
-            <h2 className="text-base font-bold text-slate-900 mb-4">Schedule Live Zoom Session</h2>
+            <h2 className="text-base font-bold text-slate-900 mb-4">Schedule Live Zoom / Video Classroom Session</h2>
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                if (creatingAdminSession) return;
                 const b = batches.find((x) => x.id === (sessBatchId || batches[0]?.id));
-                if (!b) return;
-                const { allowedStudentUids, linkedParentUids } = resolveSessionTargetRecipients({
-                  batch: b,
-                  students,
-                });
-                const id = sanitizeId(`sess-${Date.now()}`);
-                await setDoc(doc(db, 'live_sessions', id), {
-                  id,
-                  batchId: b.id,
-                  batchName: b.name,
-                  courseId: b.courseId,
-                  courseTitle: b.courseTitle,
-                  teacherUid: b.teacherUid,
-                  teacherName: b.teacherName,
-                  title: sessTitle.trim(),
-                  scheduledDate: sessDate,
-                  scheduledTime: sessTime,
-                  durationMinutes: Math.max(10, Math.min(240, Number(sessDur) || 45)),
-                  zoomMeetingNumber: b.zoomMeetingNumber,
-                  status: 'scheduled',
-                  allowedStudentUids,
-                  linkedParentUids,
-                  attendeeUids: [],
-                  recordingStatus: 'none',
-                  createdAt: serverTimestamp(),
-                  updatedAt: serverTimestamp(),
-                });
-                await Promise.all([
-                  ...allowedStudentUids.map((uid) =>
-                    sendInAppNotification({
-                      targetUid: uid,
-                      title: 'New Live Zoom Class Scheduled',
-                      message: `"${sessTitle.trim()}" (${b.name}) scheduled on ${sessDate} at ${sessTime}.`,
-                      category: 'class',
-                      linkTab: 'live-sabak',
-                    })
-                  ),
-                  ...linkedParentUids.map((pUid) =>
-                    sendInAppNotification({
-                      targetUid: pUid,
-                      title: 'New Live Zoom Class Scheduled',
-                      message: `"${sessTitle.trim()}" (${b.name}) scheduled on ${sessDate} at ${sessTime}.`,
-                      category: 'class',
-                      linkTab: 'live-schedule',
-                    })
-                  ),
-                ]);
-                setSessTitle('');
-                notifyToast(
-                  `Live Zoom class scheduled and notified ${allowedStudentUids.length} student(s) & ${linkedParentUids.length} parent(s).`
-                );
+                if (!b) {
+                  notifyToast('Create or select a batch first.');
+                  return;
+                }
+                const assignedTeacher =
+                  teachers.find((t) => t.uid === b.teacherUid) || {
+                    ...admin,
+                    uid: b.teacherUid,
+                    displayName: b.teacherName,
+                  };
+                setCreatingAdminSession(true);
+                try {
+                  const res = await createZoomLiveSession({
+                    teacher: assignedTeacher,
+                    batch: b,
+                    students,
+                    allUsersForSms: users,
+                    title: sessTitle.trim(),
+                    subjectName: sessSubjectName.trim() || undefined,
+                    scheduledDate: sessDate,
+                    scheduledTime: sessTime,
+                    durationMinutes: Math.max(10, Math.min(240, Number(sessDur) || 45)),
+                    startNow: false,
+                    useZoomApi: Boolean(integrationStatus?.zoomApiConfigured),
+                    reuseBatchRoom: adminReuseBatchRoom,
+                    manualMeetingUrl: sessMeetingUrl.trim() || undefined,
+                    manualPasscode: sessPasscode.trim() || undefined,
+                  });
+                  setSessTitle('');
+                  setSessSubjectName('');
+                  setSessMeetingUrl('');
+                  setSessPasscode('');
+                  notifyToast(
+                    `Live Zoom class scheduled (Zoom #${res.session.zoomMeetingNumber}) and notified ${res.session.allowedStudentUids?.length || 0} student(s) & ${res.session.linkedParentUids?.length || 0} parent(s).`
+                  );
+                } catch (err) {
+                  notifyToast(err instanceof Error ? err.message : 'Unable to schedule live class.');
+                } finally {
+                  setCreatingAdminSession(false);
+                }
               }}
-              className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs"
+              className="space-y-4 text-xs"
             >
-              <select
-                value={sessBatchId || batches[0]?.id || ''}
-                onChange={(e) => setSessBatchId(e.target.value)}
-                className="px-3 py-2 border border-slate-200 rounded-lg bg-white"
-              >
-                {batches.map((b) => (
-                  <option key={b.id} value={b.id}>{b.name}</option>
-                ))}
-              </select>
-              <input
-                type="text"
-                required
-                placeholder="Session Topic"
-                value={sessTitle}
-                onChange={(e) => setSessTitle(e.target.value)}
-                className="px-3 py-2 border border-slate-200 rounded-lg"
-              />
-              <input type="date" value={sessDate} onChange={(e) => setSessDate(e.target.value)} className="px-3 py-2 border border-slate-200 rounded-lg" />
-              <div className="flex gap-2">
-                <input type="time" value={sessTime} onChange={(e) => setSessTime(e.target.value)} className="flex-1 px-2 py-2 border border-slate-200 rounded-lg" />
-                <input type="number" min={10} max={240} value={sessDur} onChange={(e) => setSessDur(Number(e.target.value))} className="w-20 px-2 py-2 border border-slate-200 rounded-lg font-mono" />
+              {integrationStatus && !integrationStatus.smsConfigured && !adminSmsBannerDismissed && (
+                <div className="px-3 py-2 bg-amber-50 border border-amber-200 text-amber-900 rounded-lg text-[11px] flex items-center justify-between gap-2">
+                  <span>
+                    SMS reminders optional: configure <code className="font-mono">TWILIO_*</code>,{' '}
+                    <code className="font-mono">FAST2SMS_API_KEY</code>, or{' '}
+                    <code className="font-mono">MSG91_*</code> in Secrets to enable automatic 30-min class SMS reminders.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAdminSmsBannerDismissed(true);
+                      try {
+                        localStorage.setItem('dqa_hide_admin_sms_warning', '1');
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    className="shrink-0 font-semibold text-amber-950 underline cursor-pointer"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+              <div className="grid grid-cols-1 sm:grid-cols-6 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-700 mb-1">Batch / Group *</label>
+                  <select
+                    value={sessBatchId || batches[0]?.id || ''}
+                    onChange={(e) => setSessBatchId(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                  >
+                    {batches.map((b) => (
+                      <option key={b.id} value={b.id}>
+                        {b.name} ({b.studentUids.length} {b.studentUids.length === 1 ? 'student' : 'students'})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-700 mb-1">Subject / Kitaab</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. Noorani Qaida / Tajweed"
+                    value={sessSubjectName}
+                    onChange={(e) => setSessSubjectName(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-700 mb-1">Session Topic *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Session Topic"
+                    value={sessTitle}
+                    onChange={(e) => setSessTitle(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Class Date</label>
+                  <input
+                    type="date"
+                    value={sessDate}
+                    onChange={(e) => setSessDate(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Start Time</label>
+                  <input
+                    type="time"
+                    value={sessTime}
+                    onChange={(e) => setSessTime(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Duration (Min)</label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={240}
+                    value={sessDur}
+                    onChange={(e) => setSessDur(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block font-medium text-slate-700 mb-1">Zoom Link / Meeting ID (Optional)</label>
+                  <input
+                    type="text"
+                    placeholder="https://zoom.us/j/... or 11-digit ID"
+                    value={sessMeetingUrl}
+                    onChange={(e) => setSessMeetingUrl(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Passcode (Optional)</label>
+                  <input
+                    type="text"
+                    placeholder="e.g. 786012"
+                    value={sessPasscode}
+                    onChange={(e) => setSessPasscode(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
               </div>
-              <button type="submit" className="sm:w-fit px-4 py-2 font-semibold bg-[#4C1D95] text-white rounded-lg cursor-pointer">
-                Schedule Session
-              </button>
+              <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={adminReuseBatchRoom}
+                  onChange={(e) => setAdminReuseBatchRoom(e.target.checked)}
+                />
+                <span>Use Batch&apos;s Recurring Room ID (only if no link/API)</span>
+              </label>
+              <div>
+                <button
+                  type="submit"
+                  disabled={batches.length === 0 || creatingAdminSession}
+                  className="px-4 py-2 font-semibold bg-[#4C1D95] text-white rounded-lg cursor-pointer disabled:opacity-60"
+                >
+                  {creatingAdminSession ? 'Scheduling...' : 'Schedule Session'}
+                </button>
+              </div>
             </form>
           </div>
 
           {activeZoomSession && (
-            <ZoomLiveClassroom session={activeZoomSession} currentUser={admin} canHost />
+            <ZoomLiveClassroom
+              session={activeZoomSession}
+              currentUser={admin}
+              canHost
+              onSessionUpdated={(updated) => setActiveZoomSession(updated)}
+            />
+          )}
+
+          {adminPreviewRecordingSession && (
+            <RecordedLecturePlayer
+              session={adminPreviewRecordingSession}
+              onClose={() => setAdminPreviewRecordingSession(null)}
+            />
           )}
 
           <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-200">
-            {liveSessions.map((s) => (
-              <div key={s.id} className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+            {liveSessions.map((s) => {
+              const hasPlayable = Boolean(
+                (s.recordingUrl && isSafeHttpsUrl(s.recordingUrl)) ||
+                  (s.recordingAudioUrl && isSafeHttpsUrl(s.recordingAudioUrl)) ||
+                  (s.recordingFiles && s.recordingFiles.some((rf) => isSafeHttpsUrl(rf.playUrl) || isSafeHttpsUrl(rf.downloadUrl)))
+              );
+              const isPublished = s.recordingPublished !== false;
+              const recLabel =
+                s.recordingStatus === 'completed' || hasPlayable
+                  ? 'RECORDING READY'
+                  : s.recordingStatus === 'no_cloud_recording'
+                    ? 'NO CLOUD RECORDING'
+                    : (s.recordingStatus || 'none').toUpperCase();
+              return (
+              <div key={s.id} className="p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs">
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-bold text-slate-900 text-sm">{s.title}</span>
@@ -2573,27 +2778,31 @@ export function AdminPortal({
                     >
                       {s.status}
                     </span>
+                    {s.status === 'scheduled' && (
+                      <span
+                        className={`px-2 py-0.5 text-[10px] font-semibold rounded ${
+                          s.reminderSent30Min
+                            ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                            : 'bg-slate-100 text-slate-600'
+                        }`}
+                      >
+                        {s.reminderSent30Min ? 'SMS Sent' : 'Auto SMS 30m Before'}
+                      </span>
+                    )}
                   </div>
-                  <div className="text-slate-500">
-                    {s.batchName} · {s.teacherName} · {s.scheduledDate} {s.scheduledTime} ({s.durationMinutes}m) · Zoom #{s.zoomMeetingNumber}
+                  <div className="text-slate-500 tabular-nums">
+                    {s.batchName} · {s.teacherName} · {formatSessionDateTime(s.scheduledDate, s.scheduledTime)} ({s.durationMinutes}m) · Zoom #{s.zoomMeetingNumber}
                   </div>
                   <div className="font-mono text-[11px] text-slate-600">
                     Attendees Joined: <strong>{s.attendeeUids?.length || 0}</strong> · Recording:{' '}
-                    <strong className="uppercase">{s.recordingStatus || 'none'}</strong>
-                    {isSafeHttpsUrl(s.recordingUrl) && (
-                      <>
-                        {' · '}
-                        <a
-                          href={s.recordingUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[#4C1D95] underline font-semibold"
-                        >
-                          Watch Cloud Recording
-                        </a>
-                      </>
-                    )}
+                    <strong className="uppercase">{recLabel}</strong>
+                    {s.recordingStatusNote ? ` · ${s.recordingStatusNote}` : ''}
                   </div>
+                  {adminUploadingRecId === s.id && (
+                    <div className="text-[11px] text-[#4C1D95] font-medium tabular-nums">
+                      Uploading class recording... {adminUploadingRecProgress}%
+                    </div>
+                  )}
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
                   {s.status !== 'cancelled' && (
@@ -2603,6 +2812,105 @@ export function AdminPortal({
                       className="px-3 py-1.5 font-medium bg-[#4C1D95] text-white rounded-lg cursor-pointer"
                     >
                       Open Zoom Stage
+                    </button>
+                  )}
+                  {hasPlayable && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setAdminPreviewRecordingSession(s)}
+                        className="px-3 py-1.5 font-medium bg-[#064E3B] text-white rounded-lg cursor-pointer"
+                      >
+                        Watch Recording
+                      </button>
+                      <button
+                        type="button"
+                        disabled={adminTogglingRecId === s.id}
+                        onClick={async () => {
+                          setAdminTogglingRecId(s.id);
+                          try {
+                            await toggleSessionRecordingPublished(s.id, !isPublished);
+                            notifyToast(!isPublished ? 'Published recording to Students.' : 'Hid recording from Students.');
+                          } finally {
+                            setAdminTogglingRecId(null);
+                          }
+                        }}
+                        className={`px-2.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                          isPublished
+                            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                            : 'bg-slate-100 border-slate-300 text-slate-700'
+                        }`}
+                      >
+                        {isPublished ? 'Published' : 'Hidden'}
+                      </button>
+                    </>
+                  )}
+                  {s.status === 'completed' && (
+                    <label className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer font-medium">
+                      <Upload className="w-3 h-3" />
+                      <span>
+                        {adminUploadingRecId === s.id
+                          ? `${adminUploadingRecProgress}%`
+                          : hasPlayable
+                            ? 'Replace File'
+                            : 'Upload Recording'}
+                      </span>
+                      <input
+                        type="file"
+                        accept="video/*,audio/*,.mp4,.webm,.m4a,.mp3,.wav"
+                        disabled={adminUploadingRecId === s.id}
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setAdminUploadingRecId(s.id);
+                          setAdminUploadingRecProgress(0);
+                          try {
+                            const up = await uploadSessionRecordingBlob(s.id, file, file.name, (pct) =>
+                              setAdminUploadingRecProgress(pct)
+                            );
+                            const isAudio =
+                              file.type.startsWith('audio/') || /\.(mp3|m4a|wav|aac|ogg)$/i.test(file.name);
+                            await attachSessionRecording({
+                              sessionId: s.id,
+                              ...(isAudio ? { recordingAudioUrl: up.downloadUrl } : { recordingUrl: up.downloadUrl }),
+                              recordingSource: 'manual_upload',
+                              recordingSizeBytes: up.sizeBytes,
+                              recordingPublished: true,
+                              statusNote: `Uploaded by Admin (${file.name}).`,
+                            });
+                            notifyToast(`Attached recording to "${s.title}".`);
+                          } catch (err) {
+                            notifyToast(err instanceof Error ? err.message : 'Unable to upload recording.');
+                          } finally {
+                            setAdminUploadingRecId(null);
+                            setAdminUploadingRecProgress(0);
+                          }
+                        }}
+                        className="sr-only"
+                      />
+                    </label>
+                  )}
+                  {s.status === 'scheduled' && (
+                    <button
+                      type="button"
+                      disabled={adminSendingSmsId === s.id}
+                      onClick={async () => {
+                        setAdminSendingSmsId(s.id);
+                        try {
+                          const res = await sendManualClassSmsReminder(s, users);
+                          notifyToast(
+                            `Sent ${res.sentCount} SMS reminder(s) via ${res.provider.toUpperCase()} for "${s.title}".`
+                          );
+                        } catch (err) {
+                          notifyToast(err instanceof Error ? err.message : 'Unable to send SMS reminder.');
+                        } finally {
+                          setAdminSendingSmsId(null);
+                        }
+                      }}
+                      className="px-3 py-1.5 font-medium bg-amber-50 border border-amber-300 text-amber-900 rounded-lg hover:bg-amber-100 cursor-pointer disabled:opacity-50"
+                    >
+                      {adminSendingSmsId === s.id ? 'Sending SMS...' : 'Send SMS Reminder Now'}
                     </button>
                   )}
                   {(s.status === 'live' || s.status === 'scheduled') && (
@@ -2657,9 +2965,9 @@ export function AdminPortal({
                             canPersistToFirestore: true,
                           });
                           notifyToast(
-                            res.recordingUrl
+                            res.recordingUrl || res.recordingAudioUrl
                               ? `Synced cloud recording for "${s.title}".`
-                              : `Recording status for "${s.title}": ${res.recordingStatus}.`
+                              : res.statusNote || `Recording status for "${s.title}": ${res.recordingStatus}.`
                           );
                         } catch (err) {
                           notifyToast(err instanceof Error ? err.message : 'Unable to sync Zoom recording.');
@@ -2675,7 +2983,8 @@ export function AdminPortal({
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -2691,13 +3000,17 @@ export function AdminPortal({
                   <span>{l.title} ({l.surahOrLesson})</span>
                   <button
                     type="button"
-                    onClick={() => void deleteDoc(doc(db, 'audio_lessons', l.id))}
+                    onClick={() =>
+                      void deleteDoc(doc(db, 'audio_lessons', l.id))
+                        .then(() => notifyToast('Audio lesson deleted.'))
+                        .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to delete audio lesson.'))
+                    }
                     className="text-red-600 font-normal hover:underline cursor-pointer"
                   >
                     Delete
                   </button>
                 </div>
-                <AudioPlayer src={l.audioUrl} title={l.teacherName} />
+                <AudioPlayer src={l.audioUrl} title={l.teacherName} knownDuration={l.durationSeconds} />
               </div>
             ))}
           </div>
@@ -2722,14 +3035,22 @@ export function AdminPortal({
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    onClick={() => void updateDoc(doc(db, 'recorded_lessons', v.id), { isPublished: !v.isPublished })}
+                    onClick={() =>
+                      void updateDoc(doc(db, 'recorded_lessons', v.id), { isPublished: !v.isPublished })
+                        .then(() => notifyToast(`Video ${v.isPublished ? 'unpublished' : 'published'}.`))
+                        .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to update video status.'))
+                    }
                     className="px-3 py-1.5 border border-slate-200 rounded-lg cursor-pointer"
                   >
                     {v.isPublished ? 'Unpublish' : 'Publish'}
                   </button>
                   <button
                     type="button"
-                    onClick={() => void deleteDoc(doc(db, 'recorded_lessons', v.id))}
+                    onClick={() =>
+                      void deleteDoc(doc(db, 'recorded_lessons', v.id))
+                        .then(() => notifyToast('Recorded lesson deleted.'))
+                        .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to delete recorded lesson.'))
+                    }
                     className="px-3 py-1.5 text-red-700 border border-red-200 rounded-lg cursor-pointer"
                   >
                     Delete
@@ -2794,12 +3115,16 @@ export function AdminPortal({
                       value={a.status}
                       onChange={async (e) => {
                         const next = e.target.value as AttendanceStatus;
-                        await updateDoc(doc(db, 'attendance', a.id), {
-                          status: next,
-                          correctedByAdmin: true,
-                          updatedAt: serverTimestamp(),
-                        });
-                        notifyToast(`Corrected ${a.studentName} attendance on ${a.date} -> ${next}`);
+                        try {
+                          await updateDoc(doc(db, 'attendance', a.id), {
+                            status: next,
+                            correctedByAdmin: true,
+                            updatedAt: serverTimestamp(),
+                          });
+                          notifyToast(`Corrected ${a.studentName} attendance on ${a.date} -> ${next}`);
+                        } catch (err) {
+                          notifyToast(err instanceof Error ? err.message : 'Unable to update attendance.');
+                        }
                       }}
                       className="px-2.5 py-1 border border-slate-200 rounded bg-white"
                     >
@@ -2895,6 +3220,699 @@ export function AdminPortal({
         </div>
       )}
 
+      {/* DEDICATED FEE MANAGEMENT MODULE (SEPARATE FROM ADMISSIONS) */}
+      {activeTab === 'fee-management' && (() => {
+        const feeRows = students.map((stu) => {
+          const stuFees = feeRecords.filter((f) => f.studentUid === stu.uid);
+          const admFees = stuFees.filter((f) => f.feeType === 'admission');
+          const monthlyFees = stuFees.filter((f) => f.feeType === 'monthly');
+          const booksFees = stuFees.filter((f) => f.feeType === 'books' || (f.booksFeeInr || 0) > 0);
+          const additionalFees = stuFees.filter((f) => f.feeType === 'additional' || (f.additionalFeeInr || 0) > 0);
+
+          const outstandingInr = stuFees
+            .filter((f) => !isFeeSettledStatus(f.status) && f.status !== 'refunded')
+            .reduce((sum, f) => sum + Math.max(0, f.totalAmountInr - (f.paidAmountInr || 0)), 0);
+          const totalPaidInr = stuFees.reduce((sum, f) => sum + (f.paidAmountInr || 0), 0);
+          const totalDiscountInr = stuFees.reduce((sum, f) => sum + (f.discountInr || 0), 0);
+
+          const hasOverdue = stuFees.some(
+            (f) => computeEffectiveFeeStatus(f, feeSettings.gracePeriodDays) === 'overdue'
+          );
+          const hasPending = stuFees.some(
+            (f) => !isFeeSettledStatus(f.status) && f.status !== 'refunded'
+          );
+
+          const paidInvoices = stuFees
+            .filter((f) => (f.paidAmountInr || 0) > 0)
+            .sort((a, b) => getDocTimestampMs(b.paidAt || b.updatedAt, b.id) - getDocTimestampMs(a.paidAt || a.updatedAt, a.id));
+          const latestPaid = paidInvoices[0];
+          const latestTxId =
+            latestPaid?.transactionId ||
+            latestPaid?.upiTransactionRef ||
+            latestPaid?.razorpayPaymentId ||
+            latestPaid?.receiptNumber ||
+            '—';
+          const lastPayMs = latestPaid ? getDocTimestampMs(latestPaid.paidAt || latestPaid.updatedAt) : 0;
+          const lastPayDate = lastPayMs > 0 ? new Date(lastPayMs).toLocaleDateString('en-IN') : '—';
+
+          const courseTitle =
+            courses.find((c) => c.id === stu.currentCourseId)?.title ||
+            stuFees[0]?.courseTitle ||
+            'Unassigned';
+
+          const statusBucket: 'paid' | 'pending' | 'overdue' = hasOverdue
+            ? 'overdue'
+            : hasPending
+              ? 'pending'
+              : 'paid';
+
+          const admState =
+            admFees.length === 0
+              ? '—'
+              : admFees.every((f) => isFeeSettledStatus(f.status))
+                ? 'Paid'
+                : 'Pending';
+
+          const monthlyState =
+            monthlyFees.length === 0
+              ? '—'
+              : monthlyFees.some((f) => computeEffectiveFeeStatus(f, feeSettings.gracePeriodDays) === 'overdue')
+                ? 'Overdue'
+                : monthlyFees.every((f) => isFeeSettledStatus(f.status))
+                  ? 'Paid'
+                  : 'Pending';
+
+          const booksState =
+            booksFees.length === 0
+              ? '—'
+              : booksFees.every((f) => isFeeSettledStatus(f.status))
+                ? 'Paid'
+                : 'Pending';
+
+          return {
+            stu,
+            stuFees,
+            courseTitle,
+            admState,
+            monthlyState,
+            booksState,
+            additionalTotal: additionalFees.reduce((s, f) => s + (f.additionalFeeInr ?? (f.feeType === 'additional' ? f.totalAmountInr : 0)), 0),
+            totalDiscountInr,
+            lastPayDate,
+            totalPaidInr,
+            latestTxId,
+            outstandingInr,
+            statusBucket,
+          };
+        });
+
+        const paidStudentsCount = feeRows.filter((r) => r.statusBucket === 'paid' && r.totalPaidInr > 0).length;
+        const pendingStudentsCount = feeRows.filter((r) => r.statusBucket === 'pending').length;
+        const overdueStudentsCount = feeRows.filter((r) => r.statusBucket === 'overdue').length;
+
+        const filteredRows = feeRows.filter((r) => {
+          if (ledgerFilter !== 'all' && r.statusBucket !== ledgerFilter) return false;
+          const q = ledgerSearch.trim().toLowerCase();
+          if (!q) return true;
+          return (
+            r.stu.displayName.toLowerCase().includes(q) ||
+            (r.stu.studentCode || '').toLowerCase().includes(q) ||
+            r.courseTitle.toLowerCase().includes(q) ||
+            r.latestTxId.toLowerCase().includes(q)
+          );
+        });
+
+        return (
+          <div className="space-y-6">
+            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-900">Fee Management &amp; Dynamic Billing</h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Configure Admission Fee (₹500), Monthly Tuition, Books &amp; Additional Charges, Dynamic UPI QR, 5th-of-month billing, and student-wise ledgers.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={syncingOverdue}
+                    onClick={async () => {
+                      setSyncingOverdue(true);
+                      try {
+                        const count = await syncOverdueFeeStatuses(
+                          admin,
+                          feeRecords,
+                          feeSettings.gracePeriodDays
+                        );
+                        notifyToast(
+                          count > 0
+                            ? `Marked ${count} unpaid past-due invoice(s) as Overdue.`
+                            : 'All unpaid invoices are currently within grace period.'
+                        );
+                      } catch (err) {
+                        notifyToast(err instanceof Error ? err.message : 'Unable to sync overdue invoices.');
+                      } finally {
+                        setSyncingOverdue(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-red-200 bg-red-50 text-red-800 rounded-lg hover:bg-red-100 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncingOverdue ? 'animate-spin' : ''}`} />
+                    <span>{syncingOverdue ? 'Syncing...' : 'Sync Overdue Invoices'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reminderBusy}
+                    onClick={async () => {
+                      setReminderBusy(true);
+                      try {
+                        const count = await sendPendingFeeReminders(feeRecords);
+                        notifyToast(
+                          count > 0
+                            ? `Sent pending fee reminder notifications for ${count} unpaid invoice(s).`
+                            : 'No unpaid invoices require reminders.'
+                        );
+                      } finally {
+                        setReminderBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold border border-purple-200 bg-purple-50 text-[#4C1D95] rounded-lg hover:bg-purple-100 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <Bell className="w-3.5 h-3.5" />
+                    <span>{reminderBusy ? 'Sending...' : 'Send Fee Reminders'}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+                <div className="p-4 border border-slate-200 rounded-xl bg-slate-50">
+                  <div className="text-slate-500">Total Collected</div>
+                  <div className="text-xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
+                    ₹{collectedFeesTotal.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="p-4 border border-slate-200 rounded-xl bg-slate-50">
+                  <div className="text-slate-500">Remaining Outstanding</div>
+                  <div className="text-xl font-bold font-mono tabular-nums text-amber-700 mt-1">
+                    ₹{pendingFeesTotal.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="p-4 border border-slate-200 rounded-xl bg-slate-50">
+                  <div className="text-slate-500">Paid Students</div>
+                  <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">
+                    {paidStudentsCount}
+                  </div>
+                </div>
+                <div className="p-4 border border-slate-200 rounded-xl bg-slate-50">
+                  <div className="text-slate-500">Pending Students</div>
+                  <div className="text-xl font-bold font-mono tabular-nums text-amber-700 mt-1">
+                    {pendingStudentsCount}
+                  </div>
+                </div>
+                <div className="p-4 border border-slate-200 rounded-xl bg-slate-50">
+                  <div className="text-slate-500">Overdue Students</div>
+                  <div className="text-xl font-bold font-mono tabular-nums text-red-700 mt-1">
+                    {overdueStudentsCount}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* DYNAMIC FEE SETTINGS & UPI CONFIGURATION */}
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setSavingFeeSettings(true);
+                try {
+                  await saveAcademyFeeSettings(admin, feeSettingsDraft);
+                  notifyToast(
+                    `Fee settings saved (Admission Fee ₹${feeSettingsDraft.admissionFeeInr}). Updates apply to new QRs & invoices only.`
+                  );
+                } catch (err) {
+                  notifyToast(err instanceof Error ? err.message : 'Unable to save fee settings.');
+                } finally {
+                  setSavingFeeSettings(false);
+                }
+              }}
+              className="bg-white border border-slate-200 rounded-xl p-6 space-y-5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">
+                    Dynamic Fee Structure &amp; UPI QR Configuration
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Fee updates automatically reflect on new Admission QRs and newly generated invoices without altering historical paid records.
+                  </p>
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingFeeSettings}
+                  className="px-4 py-2 text-xs font-semibold bg-[#4C1D95] text-white rounded-lg hover:bg-[#3B0764] disabled:opacity-50 cursor-pointer whitespace-nowrap"
+                >
+                  {savingFeeSettings ? 'Saving Settings...' : 'Save Fee Settings'}
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Admission Fee (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    required
+                    value={feeSettingsDraft.admissionFeeInr}
+                    onChange={(e) =>
+                      setFeeSettingsDraft((p) => ({ ...p, admissionFeeInr: Math.max(0, Number(e.target.value)) }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Default Monthly Tuition (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    required
+                    value={feeSettingsDraft.defaultMonthlyTuitionFeeInr}
+                    onChange={(e) =>
+                      setFeeSettingsDraft((p) => ({
+                        ...p,
+                        defaultMonthlyTuitionFeeInr: Math.max(0, Number(e.target.value)),
+                      }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Books &amp; Study Material Fee (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={feeSettingsDraft.booksFeeInr}
+                    onChange={(e) =>
+                      setFeeSettingsDraft((p) => ({ ...p, booksFeeInr: Math.max(0, Number(e.target.value)) }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Default Discount (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={feeSettingsDraft.defaultDiscountInr}
+                    onChange={(e) =>
+                      setFeeSettingsDraft((p) => ({
+                        ...p,
+                        defaultDiscountInr: Math.max(0, Number(e.target.value)),
+                      }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Additional Fee (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={feeSettingsDraft.additionalFeeInr}
+                    onChange={(e) =>
+                      setFeeSettingsDraft((p) => ({
+                        ...p,
+                        additionalFeeInr: Math.max(0, Number(e.target.value)),
+                      }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Additional Fee Label</label>
+                  <input
+                    type="text"
+                    value={feeSettingsDraft.additionalFeeLabel}
+                    onChange={(e) =>
+                      setFeeSettingsDraft((p) => ({ ...p, additionalFeeLabel: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Monthly Billing Day (1–28)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={28}
+                    value={feeSettingsDraft.monthlyBillingDay}
+                    onChange={(e) =>
+                      setFeeSettingsDraft((p) => ({
+                        ...p,
+                        monthlyBillingDay: Math.min(28, Math.max(1, Number(e.target.value) || 5)),
+                      }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Overdue Grace Period (Days)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={60}
+                    value={feeSettingsDraft.gracePeriodDays}
+                    onChange={(e) =>
+                      setFeeSettingsDraft((p) => ({
+                        ...p,
+                        gracePeriodDays: Math.min(60, Math.max(0, Number(e.target.value) || 0)),
+                      }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">Dynamic UPI ID (VPA)</label>
+                  <input
+                    type="text"
+                    placeholder="academy@upi"
+                    value={feeSettingsDraft.upiId}
+                    onChange={(e) => setFeeSettingsDraft((p) => ({ ...p, upiId: e.target.value }))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">UPI Payee Name</label>
+                  <input
+                    type="text"
+                    value={feeSettingsDraft.upiPayeeName}
+                    onChange={(e) =>
+                      setFeeSettingsDraft((p) => ({ ...p, upiPayeeName: e.target.value }))
+                    }
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
+                <div className="sm:col-span-2 flex items-end">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 font-medium cursor-pointer pb-2">
+                    <input
+                      type="checkbox"
+                      checked={feeSettingsDraft.razorpayQrEnabled}
+                      onChange={(e) =>
+                        setFeeSettingsDraft((p) => ({ ...p, razorpayQrEnabled: e.target.checked }))
+                      }
+                    />
+                    <span>Enable Razorpay Single-Use Fixed-Amount QR (auto-verifies via webhook)</span>
+                  </label>
+                </div>
+              </div>
+
+              {courses.length > 0 && (
+                <div className="border-t border-slate-200 pt-4 space-y-2">
+                  <div className="text-xs font-semibold text-slate-800">
+                    Per-Course Monthly Tuition Fee Overrides (INR)
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+                    {courses.map((c) => {
+                      const val =
+                        feeSettingsDraft.courseMonthlyFees?.[c.id] ??
+                        c.monthlyFeeInr ??
+                        feeSettingsDraft.defaultMonthlyTuitionFeeInr;
+                      return (
+                        <div key={c.id} className="p-3 border border-slate-200 rounded-lg bg-slate-50 space-y-1">
+                          <div className="font-semibold text-slate-900 truncate">{c.title}</div>
+                          <input
+                            type="number"
+                            min={0}
+                            value={val}
+                            onChange={(e) => {
+                              const nextAmt = Math.max(0, Number(e.target.value));
+                              setFeeSettingsDraft((p) => ({
+                                ...p,
+                                courseMonthlyFees: {
+                                  ...(p.courseMonthlyFees || {}),
+                                  [c.id]: nextAmt,
+                                },
+                              }));
+                            }}
+                            className="w-full px-2.5 py-1.5 border border-slate-200 rounded bg-white font-mono tabular-nums"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </form>
+
+            {/* 5TH-OF-MONTH BILLING BATCH GENERATOR */}
+            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+              <div>
+                <h3 className="text-base font-bold text-slate-900">
+                  Monthly Fee Cycle Generator (Billing Day: {feeSettings.monthlyBillingDay}th)
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Automatically calculates each student&apos;s course fee using the live Fee Settings above and optional Books / Additional fee components.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Billing Month</label>
+                  <input
+                    type="month"
+                    value={billingMonth}
+                    onChange={(e) => setBillingMonth(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Due Date</label>
+                  <input
+                    type="date"
+                    value={feeDueDate}
+                    onChange={(e) => setFeeDueDate(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Override Discount (₹)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={feeDiscount}
+                    onChange={(e) => setFeeDiscount(Number(e.target.value))}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                  />
+                </div>
+                <div className="flex items-end">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const count = await generateMonthlyFeesForStudents({
+                          admin,
+                          billingMonth,
+                          dueDate: feeDueDate,
+                          students,
+                          courses,
+                          discountInr: feeDiscount,
+                          feeSettings,
+                          includeBooksFee: includeBooksInBatch,
+                          includeAdditionalFee: includeAdditionalInBatch,
+                        });
+                        notifyToast(`Generated ${count} monthly fee invoices for ${billingMonth}.`);
+                      } catch (err) {
+                        notifyToast(err instanceof Error ? err.message : 'Unable to generate monthly fees.');
+                      }
+                    }}
+                    className="w-full px-4 py-2 font-semibold bg-[#4C1D95] text-white rounded-lg cursor-pointer hover:bg-[#3B0764] whitespace-nowrap"
+                  >
+                    Generate Monthly Fees
+                  </button>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-5 text-xs text-slate-700">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeBooksInBatch}
+                    onChange={(e) => setIncludeBooksInBatch(e.target.checked)}
+                  />
+                  <span>Include Books Fee (+₹{feeSettings.booksFeeInr.toLocaleString('en-IN')})</span>
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={includeAdditionalInBatch}
+                    onChange={(e) => setIncludeAdditionalInBatch(e.target.checked)}
+                  />
+                  <span>
+                    Include {feeSettings.additionalFeeLabel || 'Additional Fee'} (+₹{feeSettings.additionalFeeInr.toLocaleString('en-IN')})
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            {/* STUDENT-WISE FEE TRACKING LEDGER */}
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900">Student-Wise Fee Ledger</h3>
+                  <p className="text-xs text-slate-500">
+                    Click any student&apos;s Manage button to inspect full invoice history, verify UPI UTRs, issue Books/Additional charges, or print receipts.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <input
+                    type="search"
+                    placeholder="Search student, ID, or Txn..."
+                    value={ledgerSearch}
+                    onChange={(e) => setLedgerSearch(e.target.value)}
+                    className="px-3 py-1.5 border border-slate-200 rounded-lg w-52"
+                  />
+                  <div className="flex gap-1 bg-slate-100 p-1 rounded-lg">
+                    {(['all', 'paid', 'pending', 'overdue'] as const).map((f) => (
+                      <button
+                        key={f}
+                        type="button"
+                        onClick={() => setLedgerFilter(f)}
+                        className={`px-2.5 py-1 rounded capitalize cursor-pointer ${
+                          ledgerFilter === f ? 'bg-white font-semibold text-slate-900' : 'text-slate-600'
+                        }`}
+                      >
+                        {f}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadCsvReport(
+                        `student-fee-ledger-${billingMonth}.csv`,
+                        [
+                          'Student',
+                          'Code',
+                          'Course',
+                          'Admission Fee',
+                          'Monthly Fee',
+                          'Books Fee',
+                          'Additional INR',
+                          'Discount INR',
+                          'Last Payment Date',
+                          'Paid INR',
+                          'Transaction ID',
+                          'Outstanding INR',
+                        ],
+                        filteredRows.map((r) => [
+                          r.stu.displayName,
+                          r.stu.studentCode || '',
+                          r.courseTitle,
+                          r.admState,
+                          r.monthlyState,
+                          r.booksState,
+                          r.additionalTotal,
+                          r.totalDiscountInr,
+                          r.lastPayDate,
+                          r.totalPaidInr,
+                          r.latestTxId,
+                          r.outstandingInr,
+                        ])
+                      )
+                    }
+                    className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Export CSV</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                    <tr>
+                      <th className="py-3 px-4">Student</th>
+                      <th className="py-3 px-4">Course</th>
+                      <th className="py-3 px-4">Adm</th>
+                      <th className="py-3 px-4">Monthly</th>
+                      <th className="py-3 px-4">Books</th>
+                      <th className="py-3 px-4 text-right">Addl / Disc</th>
+                      <th className="py-3 px-4">Last Pay Date</th>
+                      <th className="py-3 px-4 text-right">Paid</th>
+                      <th className="py-3 px-4">Transaction ID</th>
+                      <th className="py-3 px-4 text-right">Balance</th>
+                      <th className="py-3 px-4 text-right">History</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {filteredRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={11} className="py-8 text-center text-slate-500">
+                          No students match this fee filter.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredRows.map((r) => (
+                        <tr key={r.stu.uid} className="hover:bg-slate-50">
+                          <td className="py-3 px-4">
+                            <div className="font-semibold text-slate-900">{r.stu.displayName}</div>
+                            {r.stu.studentCode && (
+                              <div className="font-mono text-[11px] text-slate-500">{r.stu.studentCode}</div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4">{r.courseTitle}</td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`font-semibold ${
+                                r.admState === 'Paid'
+                                  ? 'text-emerald-700'
+                                  : r.admState === 'Pending'
+                                    ? 'text-amber-700'
+                                    : 'text-slate-400'
+                              }`}
+                            >
+                              {r.admState}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`font-semibold ${
+                                r.monthlyState === 'Paid'
+                                  ? 'text-emerald-700'
+                                  : r.monthlyState === 'Overdue'
+                                    ? 'text-red-700'
+                                    : r.monthlyState === 'Pending'
+                                      ? 'text-amber-700'
+                                      : 'text-slate-400'
+                              }`}
+                            >
+                              {r.monthlyState}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4">
+                            <span
+                              className={`font-semibold ${
+                                r.booksState === 'Paid'
+                                  ? 'text-emerald-700'
+                                  : r.booksState === 'Pending'
+                                    ? 'text-amber-700'
+                                    : 'text-slate-400'
+                              }`}
+                            >
+                              {r.booksState}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-600">
+                            {r.additionalTotal > 0 ? `+₹${r.additionalTotal}` : '—'}
+                            {r.totalDiscountInr > 0 ? ` / -₹${r.totalDiscountInr}` : ''}
+                          </td>
+                          <td className="py-3 px-4 font-mono tabular-nums text-slate-600">{r.lastPayDate}</td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold text-emerald-700">
+                            ₹{r.totalPaidInr.toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-[11px] text-slate-600">{r.latestTxId}</td>
+                          <td className="py-3 px-4 text-right font-mono tabular-nums font-semibold">
+                            <span className={r.outstandingInr > 0 ? 'text-red-700' : 'text-emerald-700'}>
+                              ₹{r.outstandingInr.toLocaleString('en-IN')}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setLedgerModalStudent(r.stu)}
+                              className="px-2.5 py-1.5 bg-[#4C1D95] text-white rounded-lg hover:bg-[#3B0764] cursor-pointer whitespace-nowrap"
+                            >
+                              Manage ({r.stuFees.length})
+                            </button>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* 19. MONTHLY FEES & 20. PAYMENTS */}
       {(activeTab === 'monthly-fees' || activeTab === 'payments') && (
         <div className="space-y-6">
@@ -2949,15 +3967,20 @@ export function AdminPortal({
                   <button
                     type="button"
                     onClick={async () => {
-                      const count = await generateMonthlyFeesForStudents({
-                        admin,
-                        billingMonth,
-                        dueDate: feeDueDate,
-                        students,
-                        courses,
-                        discountInr: feeDiscount,
-                      });
-                      notifyToast(`Generated ${count} monthly invoices for ${billingMonth}.`);
+                      try {
+                        const count = await generateMonthlyFeesForStudents({
+                          admin,
+                          billingMonth,
+                          dueDate: feeDueDate,
+                          students,
+                          courses,
+                          discountInr: feeDiscount,
+                          feeSettings,
+                        });
+                        notifyToast(`Generated ${count} monthly invoices for ${billingMonth}.`);
+                      } catch (err) {
+                        notifyToast(err instanceof Error ? err.message : 'Unable to generate monthly fees.');
+                      }
                     }}
                     className="px-4 py-2 font-semibold bg-[#4C1D95] text-white rounded-lg cursor-pointer"
                   >
@@ -3018,8 +4041,10 @@ export function AdminPortal({
                   >
                     <option value="monthly">Monthly Tuition</option>
                     <option value="admission">Admission Fee</option>
+                    <option value="books">Books &amp; Study Material</option>
+                    <option value="additional">Additional Fee</option>
                     <option value="exam">Exam Fee</option>
-                    <option value="other">Other / Books Fee</option>
+                    <option value="other">Other Fee</option>
                   </select>
                   <input
                     type="text"
@@ -3127,11 +4152,6 @@ export function AdminPortal({
                         <tr key={f.id}>
                           <td className="py-3 px-6 font-semibold">
                             {f.studentName}
-                            {f.paymentMethod === 'demo_simulated' && (
-                              <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 rounded">
-                                DEMO SIMULATED
-                              </span>
-                            )}
                           </td>
                           <td className="py-3 px-6">{f.billingMonth} ({f.feeType})</td>
                           <td className="py-3 px-6 text-right font-mono">₹{f.totalAmountInr.toLocaleString('en-IN')}</td>
@@ -3163,45 +4183,27 @@ export function AdminPortal({
                                 className="w-36 px-2 py-1 border border-slate-200 rounded text-[11px]"
                               />
                               {!settled && f.status !== 'refunded' && (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={feeActionBusyId === f.id}
-                                    onClick={() => {
-                                      setFeeActionBusyId(f.id);
-                                      void recordCashFeePayment({
-                                        admin,
-                                        fee: f,
-                                        amountPaidInr: f.totalAmountInr - (f.paidAmountInr || 0),
-                                        notes: feeReviewNoteMap[f.id] || undefined,
-                                      })
-                                        .then((r) => notifyToast(`Cash payment recorded (${r}).`))
-                                        .finally(() => setFeeActionBusyId(null));
-                                    }}
-                                    className="px-2.5 py-1.5 bg-[#4C1D95] text-white rounded-lg cursor-pointer disabled:opacity-50"
-                                  >
-                                    Record Cash
-                                  </button>
-                                  {(f.isDemo || f.id.includes('-demo-')) && (
-                                    <button
-                                      type="button"
-                                      disabled={feeActionBusyId === f.id}
-                                      onClick={() => {
-                                        setFeeActionBusyId(f.id);
-                                        void adminSimulateDemoFeePayment({ admin, fee: f, markVerified: false })
-                                          .then((r) =>
-                                            notifyToast(`Demo simulated payment recorded (${r}) — clearly marked simulated.`)
-                                          )
-                                          .finally(() => setFeeActionBusyId(null));
-                                      }}
-                                      className="px-2.5 py-1.5 bg-amber-100 text-amber-950 border border-amber-300 rounded-lg font-medium cursor-pointer disabled:opacity-50"
-                                    >
-                                      Simulate Demo Pay
-                                    </button>
-                                  )}
-                                </>
+                                <button
+                                  type="button"
+                                  disabled={feeActionBusyId === f.id}
+                                  onClick={() => {
+                                    setFeeActionBusyId(f.id);
+                                    void recordCashFeePayment({
+                                      admin,
+                                      fee: f,
+                                      amountPaidInr: f.totalAmountInr - (f.paidAmountInr || 0),
+                                      notes: feeReviewNoteMap[f.id] || undefined,
+                                    })
+                                      .then((r) => notifyToast(`Cash payment recorded (${r}).`))
+                                      .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to record cash payment.'))
+                                      .finally(() => setFeeActionBusyId(null));
+                                  }}
+                                  className="px-2.5 py-1.5 bg-[#4C1D95] text-white rounded-lg cursor-pointer disabled:opacity-50"
+                                >
+                                  Record Cash
+                                </button>
                               )}
-                              {f.status === 'paid' && (
+                              {(f.status === 'paid' || f.status === 'payment_initiated') && (
                                 <button
                                   type="button"
                                   disabled={feeActionBusyId === f.id}
@@ -3214,6 +4216,7 @@ export function AdminPortal({
                                       note: feeReviewNoteMap[f.id] || undefined,
                                     })
                                       .then(() => notifyToast(`Verified payment for ${f.studentName}.`))
+                                      .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to verify payment.'))
                                       .finally(() => setFeeActionBusyId(null));
                                   }}
                                   className="px-2.5 py-1.5 bg-emerald-700 text-white rounded-lg cursor-pointer disabled:opacity-50"
@@ -3234,6 +4237,7 @@ export function AdminPortal({
                                       note: feeReviewNoteMap[f.id] || undefined,
                                     })
                                       .then(() => notifyToast(`Rejected payment for ${f.studentName}.`))
+                                      .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to reject payment.'))
                                       .finally(() => setFeeActionBusyId(null));
                                   }}
                                   className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-red-600 text-white rounded-lg cursor-pointer disabled:opacity-50"
@@ -3255,6 +4259,7 @@ export function AdminPortal({
                                       note: feeReviewNoteMap[f.id] || undefined,
                                     })
                                       .then(() => notifyToast(`Refunded payment for ${f.studentName}.`))
+                                      .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to refund payment.'))
                                       .finally(() => setFeeActionBusyId(null));
                                   }}
                                   className="px-2.5 py-1.5 border border-slate-300 text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer disabled:opacity-50"
@@ -3291,21 +4296,25 @@ export function AdminPortal({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                const id = sanitizeId(`exp-${Date.now()}`);
-                await setDoc(doc(db, 'expenses', id), {
-                  id,
-                  title: expTitle.trim(),
-                  category: expCat,
-                  amountInr: expAmount,
-                  expenseDate: expDate,
-                  notes: expNotes.trim(),
-                  recordedByUid: admin.uid,
-                  createdAt: serverTimestamp(),
-                });
-                setExpTitle('');
-                setExpAmount(0);
-                setExpNotes('');
-                notifyToast('Expense recorded.');
+                try {
+                  const id = sanitizeId(`exp-${Date.now()}`);
+                  await setDoc(doc(db, 'expenses', id), {
+                    id,
+                    title: expTitle.trim(),
+                    category: expCat,
+                    amountInr: expAmount,
+                    expenseDate: expDate,
+                    notes: expNotes.trim(),
+                    recordedByUid: admin.uid,
+                    createdAt: serverTimestamp(),
+                  });
+                  setExpTitle('');
+                  setExpAmount(0);
+                  setExpNotes('');
+                  notifyToast('Expense recorded.');
+                } catch (err) {
+                  notifyToast(err instanceof Error ? err.message : 'Unable to record expense.');
+                }
               }}
               className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs"
             >
@@ -3354,7 +4363,11 @@ export function AdminPortal({
                   <span className="font-mono font-bold">₹{ex.amountInr.toLocaleString('en-IN')}</span>
                   <button
                     type="button"
-                    onClick={() => void deleteDoc(doc(db, 'expenses', ex.id))}
+                    onClick={() =>
+                      void deleteDoc(doc(db, 'expenses', ex.id))
+                        .then(() => notifyToast('Expense deleted.'))
+                        .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to delete expense.'))
+                    }
                     className="text-red-600 hover:underline cursor-pointer"
                   >
                     Delete
@@ -3366,72 +4379,385 @@ export function AdminPortal({
         </div>
       )}
 
-      {/* 22, 23, 24. REPORTS */}
-      {(activeTab === 'fee-reports' || activeTab === 'teacher-reports' || activeTab === 'student-reports') && (
-        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h2 className="text-base font-bold text-slate-900 capitalize">{activeTab.replace('-', ' ')}</h2>
-              <p className="text-xs text-slate-500">Real-time Cloud Firestore analytics &amp; CSV export</p>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                if (activeTab === 'fee-reports') {
-                  downloadCsvReport(
-                    'academy-fee-report.csv',
-                    ['Invoice', 'Student', 'Course', 'Month', 'Total INR', 'Paid INR', 'Status'],
-                    feeRecords.map((f) => [f.id, f.studentName, f.courseTitle, f.billingMonth, f.totalAmountInr, f.paidAmountInr, f.status])
-                  );
-                } else if (activeTab === 'teacher-reports') {
-                  downloadCsvReport(
-                    'academy-teacher-report.csv',
-                    ['Teacher', 'Gender', 'Status', 'Assigned Batches', 'Audio Reviews'],
-                    teachers.map((t) => [
-                      t.displayName,
-                      t.gender,
-                      t.approvalStatus,
-                      batches.filter((b) => b.teacherUid === t.uid).length,
-                      audioSubmissions.filter((a) => a.teacherUid === t.uid && a.status !== 'pending_review').length,
-                    ])
-                  );
-                } else {
-                  downloadCsvReport(
-                    'academy-student-report.csv',
-                    ['Student ID', 'Name', 'Gender', 'Course', 'Active'],
-                    students.map((s) => [s.studentCode || s.uid, s.displayName, s.gender, s.currentCourseId || '', s.isActive ? 'Yes' : 'No'])
-                  );
-                }
-              }}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#4C1D95] text-white rounded-lg cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Download CSV</span>
-            </button>
-          </div>
+      {/* 22. FEE REPORTS */}
+      {activeTab === 'fee-reports' && (() => {
+        const selectedMonthFees = feeRecords.filter((f) => f.billingMonth === reportMonth);
+        const selectedMonthCollected = selectedMonthFees.reduce((s, f) => s + (f.paidAmountInr || 0), 0);
+        const selectedMonthExpenses = expenses
+          .filter((ex) => (ex.expenseDate || '').startsWith(reportMonth))
+          .reduce((s, ex) => s + (ex.amountInr || 0), 0);
+        const netSurplus = collectedFeesTotal - totalExpenses;
+        const formattedNetSurplus =
+          netSurplus < 0
+            ? `-₹${Math.abs(netSurplus).toLocaleString('en-IN')}`
+            : `₹${netSurplus.toLocaleString('en-IN')}`;
+        const settledCount = feeRecords.filter((f) => isFeeSettledStatus(f.status)).length;
+        const pendingCount = feeRecords.filter((f) => !isFeeSettledStatus(f.status) && f.status !== 'refunded').length;
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
-            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
-              <div className="text-slate-500">Collected Total</div>
-              <div className="text-xl font-bold font-mono text-emerald-700">₹{collectedFeesTotal.toLocaleString('en-IN')}</div>
-            </div>
-            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
-              <div className="text-slate-500">Selected Month ({billingMonth})</div>
-              <div className="text-xl font-bold font-mono text-[#3B0764]">₹{monthlyCollectionTotal.toLocaleString('en-IN')}</div>
-            </div>
-            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
-              <div className="text-slate-500">Total Expenses</div>
-              <div className="text-xl font-bold font-mono text-slate-900">₹{totalExpenses.toLocaleString('en-IN')}</div>
-            </div>
-            <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
-              <div className="text-slate-500">Net Surplus</div>
-              <div className="text-xl font-bold font-mono text-slate-900">
-                ₹{(collectedFeesTotal - totalExpenses).toLocaleString('en-IN')}
+        return (
+          <div className="space-y-6">
+            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">Fee &amp; Financial Reports</h2>
+                  <p className="text-xs text-slate-500">
+                    Real-time collections, outstanding dues, monthly breakdown ({settledCount} settled / {pendingCount} pending)
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-600 mb-0.5">Report Month</label>
+                    <input
+                      type="month"
+                      value={reportMonth}
+                      onChange={(e) => setReportMonth(e.target.value)}
+                      className="px-3 py-1.5 text-xs border border-slate-200 rounded-lg font-mono"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadCsvReport(
+                        `academy-fee-report-${reportMonth}.csv`,
+                        ['Invoice', 'Student', 'Course', 'Type', 'Month', 'Total INR', 'Paid INR', 'Status'],
+                        feeRecords.map((f) => [
+                          f.id,
+                          f.studentName,
+                          f.courseTitle,
+                          f.feeType,
+                          f.billingMonth,
+                          f.totalAmountInr,
+                          f.paidAmountInr,
+                          f.status,
+                        ])
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#4C1D95] text-white rounded-lg cursor-pointer mt-4"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download Fee CSV</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Collected Total (All-Time)</div>
+                  <div className="text-xl font-bold font-mono text-emerald-700 mt-0.5">
+                    ₹{collectedFeesTotal.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Month Collection ({reportMonth})</div>
+                  <div className="text-xl font-bold font-mono text-[#3B0764] mt-0.5">
+                    ₹{selectedMonthCollected.toLocaleString('en-IN')}
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Month Expenses: ₹{selectedMonthExpenses.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Total Expenses</div>
+                  <div className="text-xl font-bold font-mono text-slate-900 mt-0.5">
+                    ₹{totalExpenses.toLocaleString('en-IN')}
+                  </div>
+                  <div className="text-[11px] text-amber-700 mt-0.5">
+                    Pending Dues: ₹{pendingFeesTotal.toLocaleString('en-IN')}
+                  </div>
+                </div>
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Net Surplus</div>
+                  <div
+                    className={`text-xl font-bold font-mono mt-0.5 ${
+                      netSurplus < 0 ? 'text-red-600' : 'text-emerald-700'
+                    }`}
+                  >
+                    {formattedNetSurplus}
+                  </div>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                    <tr>
+                      <th className="py-2.5 px-4">Student</th>
+                      <th className="py-2.5 px-4">Course &amp; Type</th>
+                      <th className="py-2.5 px-4">Month</th>
+                      <th className="py-2.5 px-4 text-right">Total</th>
+                      <th className="py-2.5 px-4 text-right">Paid</th>
+                      <th className="py-2.5 px-4">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {feeRecords.slice(0, 25).map((f) => (
+                      <tr key={f.id}>
+                        <td className="py-2.5 px-4 font-semibold text-slate-900">{f.studentName}</td>
+                        <td className="py-2.5 px-4">
+                          {f.courseTitle} <span className="capitalize text-slate-500">({f.feeType})</span>
+                        </td>
+                        <td className="py-2.5 px-4 font-mono">{f.billingMonth}</td>
+                        <td className="py-2.5 px-4 text-right font-mono">₹{f.totalAmountInr.toLocaleString('en-IN')}</td>
+                        <td className="py-2.5 px-4 text-right font-mono font-semibold text-emerald-700">
+                          ₹{(f.paidAmountInr || 0).toLocaleString('en-IN')}
+                        </td>
+                        <td className="py-2.5 px-4 uppercase font-mono">{getFeeStatusLabel(f.status)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
+
+      {/* 23. STUDENT REPORTS */}
+      {activeTab === 'student-reports' && (() => {
+        const maleStuCount = students.filter((s) => s.gender === 'male').length;
+        const femaleStuCount = students.filter((s) => s.gender === 'female').length;
+        const approvedAdmCount = admissions.filter((a) => a.status === 'approved').length;
+        const gradedHwCount = hwSubmissions.filter((h) => h.status === 'reviewed').length;
+
+        return (
+          <div className="space-y-6">
+            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">Student Academic &amp; Enrollment Reports</h2>
+                  <p className="text-xs text-slate-500">
+                    Real-time student enrollments, admissions pipeline, batch attendance, and assessments
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadCsvReport(
+                      'academy-student-report.csv',
+                      ['Student ID', 'Name', 'Gender', 'Course', 'Attendance %', 'Progress %', 'Active'],
+                      students.map((s) => {
+                        const stuAtt = attendance.filter((a) => a.studentUid === s.uid);
+                        const stuAttPct =
+                          stuAtt.length === 0
+                            ? 100
+                            : Math.round(
+                                (stuAtt.filter((a) => a.status === 'present' || a.status === 'late').length /
+                                  stuAtt.length) *
+                                  100
+                              );
+                        const stuProg = progressRecords.find((p) => p.studentUid === s.uid);
+                        return [
+                          s.studentCode || s.uid,
+                          s.displayName,
+                          s.gender,
+                          courses.find((c) => c.id === s.currentCourseId)?.title || s.currentCourseId || '',
+                          `${stuAttPct}%`,
+                          `${stuProg?.overallPct ?? 0}%`,
+                          s.isActive ? 'Yes' : 'No',
+                        ];
+                      })
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#4C1D95] text-white rounded-lg cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download Student CSV</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Enrolled Students</div>
+                  <div className="text-xl font-bold font-mono text-slate-900 mt-0.5">{students.length}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Boys: {maleStuCount} · Girls: {femaleStuCount}
+                  </div>
+                </div>
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Admissions Pipeline</div>
+                  <div className="text-xl font-bold font-mono text-[#3B0764] mt-0.5">{approvedAdmCount}</div>
+                  <div className="text-[11px] text-amber-700 mt-0.5">
+                    Pending Review: {pendingAdmissionsCount}
+                  </div>
+                </div>
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Overall Attendance Rate</div>
+                  <div className="text-xl font-bold font-mono text-emerald-700 mt-0.5">{overallAttendancePct}%</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">{attendance.length} logs</div>
+                </div>
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Assessments &amp; Sabaks</div>
+                  <div className="text-xl font-bold font-mono text-slate-900 mt-0.5">{gradedHwCount}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Audio Sabaks: {audioSubmissions.length} · Exams: {examResults.length}
+                  </div>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                    <tr>
+                      <th className="py-2.5 px-4">Student</th>
+                      <th className="py-2.5 px-4">Gender</th>
+                      <th className="py-2.5 px-4">Course</th>
+                      <th className="py-2.5 px-4">Teacher</th>
+                      <th className="py-2.5 px-4 text-right">Attendance</th>
+                      <th className="py-2.5 px-4 text-right">Progress</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {students.slice(0, 30).map((s) => {
+                      const stuAtt = attendance.filter((a) => a.studentUid === s.uid);
+                      const stuAttPct =
+                        stuAtt.length === 0
+                          ? 100
+                          : Math.round(
+                              (stuAtt.filter((a) => a.status === 'present' || a.status === 'late').length /
+                                stuAtt.length) *
+                                100
+                            );
+                      const stuProg = progressRecords.find((p) => p.studentUid === s.uid);
+                      return (
+                        <tr key={s.uid}>
+                          <td className="py-2.5 px-4 font-semibold text-slate-900">
+                            {s.displayName}{' '}
+                            {s.studentCode && <span className="font-mono text-[11px] text-slate-500">({s.studentCode})</span>}
+                          </td>
+                          <td className="py-2.5 px-4 capitalize">{s.gender}</td>
+                          <td className="py-2.5 px-4">
+                            {courses.find((c) => c.id === s.currentCourseId)?.title || s.currentCourseId || '—'}
+                          </td>
+                          <td className="py-2.5 px-4">{s.assignedTeacherName || 'Unassigned'}</td>
+                          <td className="py-2.5 px-4 text-right font-mono">{stuAttPct}%</td>
+                          <td className="py-2.5 px-4 text-right font-mono font-bold">{stuProg?.overallPct ?? 0}%</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* 24. TEACHER REPORTS */}
+      {activeTab === 'teacher-reports' && (() => {
+        const approvedTeachersCount = teachers.filter((t) => t.approvalStatus === 'approved').length;
+        const activeBatchesCount = batches.filter((b) => b.status === 'active').length;
+        const totalPublishedLessons = audioLessons.length + recordedLessons.length + liveSessions.length;
+
+        return (
+          <div className="space-y-6">
+            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900">Teacher Activity &amp; Teaching Reports</h2>
+                  <p className="text-xs text-slate-500">
+                    Real-time Ustadh / Ustadha workload, published Sabak lessons, live classes, and attendance logs
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadCsvReport(
+                      'academy-teacher-report.csv',
+                      ['Teacher', 'Gender', 'Approval', 'Batches', 'Students', 'Live Classes', 'Audio/Video', 'Audio Reviews', 'Attendance Logs'],
+                      teachers.map((t) => {
+                        const tBatches = batches.filter((b) => b.teacherUid === t.uid);
+                        return [
+                          t.displayName,
+                          t.gender,
+                          t.approvalStatus,
+                          tBatches.length,
+                          students.filter((s) => s.assignedTeacherUid === t.uid).length,
+                          liveSessions.filter((ls) => ls.teacherUid === t.uid).length,
+                          audioLessons.filter((al) => al.teacherUid === t.uid).length +
+                            recordedLessons.filter((rl) => rl.teacherUid === t.uid).length,
+                          audioSubmissions.filter((a) => a.teacherUid === t.uid && a.status !== 'pending_review').length,
+                          attendance.filter((at) => at.teacherUid === t.uid).length,
+                        ];
+                      })
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#4C1D95] text-white rounded-lg cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download Teacher CSV</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Faculty Directory</div>
+                  <div className="text-xl font-bold font-mono text-slate-900 mt-0.5">{teachers.length}</div>
+                  <div className="text-[11px] text-emerald-700 mt-0.5">
+                    Approved: {approvedTeachersCount} · Pending: {pendingTeachersCount}
+                  </div>
+                </div>
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Active Assigned Batches</div>
+                  <div className="text-xl font-bold font-mono text-[#3B0764] mt-0.5">{activeBatchesCount}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">Total Batches: {batches.length}</div>
+                </div>
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Published Lessons &amp; Classes</div>
+                  <div className="text-xl font-bold font-mono text-emerald-700 mt-0.5">{totalPublishedLessons}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    Audio: {audioLessons.length} · Video: {recordedLessons.length} · Live: {liveSessions.length}
+                  </div>
+                </div>
+                <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                  <div className="text-slate-500">Attendance Records Marked</div>
+                  <div className="text-xl font-bold font-mono text-slate-900 mt-0.5">{attendance.length}</div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">Homework Assigned: {homework.length}</div>
+                </div>
+              </div>
+
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                    <tr>
+                      <th className="py-2.5 px-4">Teacher</th>
+                      <th className="py-2.5 px-4">Gender &amp; Status</th>
+                      <th className="py-2.5 px-4 text-right">Batches</th>
+                      <th className="py-2.5 px-4 text-right">Students</th>
+                      <th className="py-2.5 px-4 text-right">Live Classes</th>
+                      <th className="py-2.5 px-4 text-right">Audio Reviews</th>
+                      <th className="py-2.5 px-4 text-right">Attendance Marked</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {teachers.map((t) => {
+                      const tBatches = batches.filter((b) => b.teacherUid === t.uid).length;
+                      const tStudents = students.filter((s) => s.assignedTeacherUid === t.uid).length;
+                      const tLive = liveSessions.filter((ls) => ls.teacherUid === t.uid).length;
+                      const tReviews = audioSubmissions.filter(
+                        (a) => a.teacherUid === t.uid && a.status !== 'pending_review'
+                      ).length;
+                      const tAtt = attendance.filter((at) => at.teacherUid === t.uid).length;
+                      return (
+                        <tr key={t.uid}>
+                          <td className="py-2.5 px-4 font-semibold text-slate-900">{t.displayName}</td>
+                          <td className="py-2.5 px-4 capitalize">
+                            {t.gender} · <span className="font-mono">{t.approvalStatus}</span>
+                          </td>
+                          <td className="py-2.5 px-4 text-right font-mono">{tBatches}</td>
+                          <td className="py-2.5 px-4 text-right font-mono">{tStudents}</td>
+                          <td className="py-2.5 px-4 text-right font-mono">{tLive}</td>
+                          <td className="py-2.5 px-4 text-right font-mono">{tReviews}</td>
+                          <td className="py-2.5 px-4 text-right font-mono font-bold">{tAtt}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* 25. CERTIFICATES */}
       {activeTab === 'certificates' && (
@@ -3444,14 +4770,18 @@ export function AdminPortal({
                 const stu = students.find((s) => s.uid === certStudentUid);
                 const course = courses.find((c) => c.id === certCourseId) || courses[0];
                 if (!stu || !course) return;
-                const rec = await issueStudentCertificate({
-                  admin,
-                  student: stu,
-                  course,
-                  grade: certGrade,
-                  completionDate: certDate,
-                });
-                notifyToast(`Issued certificate ${rec.certificateNumber} to ${stu.displayName}.`);
+                try {
+                  const rec = await issueStudentCertificate({
+                    admin,
+                    student: stu,
+                    course,
+                    grade: certGrade,
+                    completionDate: certDate,
+                  });
+                  notifyToast(`Issued certificate ${rec.certificateNumber} to ${stu.displayName}.`);
+                } catch (err) {
+                  notifyToast(err instanceof Error ? err.message : 'Unable to issue certificate.');
+                }
               }}
               className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs"
             >
@@ -3511,8 +4841,12 @@ export function AdminPortal({
               <button
                 type="button"
                 onClick={async () => {
-                  const count = await seedFreeLibraryCatalog(admin);
-                  notifyToast(`Seeded ${count} free Islamic library books across courses.`);
+                  try {
+                    const count = await seedFreeLibraryCatalog(admin);
+                    notifyToast(`Seeded ${count} free Islamic library books across courses.`);
+                  } catch (err) {
+                    notifyToast(err instanceof Error ? err.message : 'Unable to seed free library books.');
+                  }
                 }}
                 className="px-3.5 py-2 text-xs font-semibold border border-purple-200 bg-purple-50 text-[#4C1D95] rounded-lg hover:bg-purple-100 cursor-pointer"
               >
@@ -3545,6 +4879,8 @@ export function AdminPortal({
                   setLibTitle('');
                   setLibFile(null);
                   notifyToast('Library book uploaded.');
+                } catch (err) {
+                  notifyToast(err instanceof Error ? err.message : 'Unable to upload library book.');
                 } finally {
                   setUploadingLib(false);
                 }
@@ -3576,7 +4912,15 @@ export function AdminPortal({
                   >
                     Read / View
                   </button>
-                  <button type="button" onClick={() => void deleteDoc(doc(db, 'library_resources', r.id))} className="text-red-600 hover:underline cursor-pointer">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void deleteDoc(doc(db, 'library_resources', r.id))
+                        .then(() => notifyToast('Library resource deleted.'))
+                        .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to delete library resource.'))
+                    }
+                    className="text-red-600 hover:underline cursor-pointer"
+                  >
                     Delete
                   </button>
                 </div>
@@ -3595,15 +4939,19 @@ export function AdminPortal({
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!notifTargetUid) return;
-                await sendInAppNotification({
-                  targetUid: notifTargetUid,
-                  title: notifTitle,
-                  message: notifMsg,
-                  category: 'announcement',
-                });
-                setNotifTitle('');
-                setNotifMsg('');
-                notifyToast('Notification sent.');
+                try {
+                  await sendInAppNotification({
+                    targetUid: notifTargetUid,
+                    title: notifTitle,
+                    message: notifMsg,
+                    category: 'announcement',
+                  });
+                  setNotifTitle('');
+                  setNotifMsg('');
+                  notifyToast('Notification sent.');
+                } catch (err) {
+                  notifyToast(err instanceof Error ? err.message : 'Unable to send notification.');
+                }
               }}
               className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs"
             >
@@ -3618,7 +4966,10 @@ export function AdminPortal({
               </button>
             </form>
           </div>
-          <NotificationsPanel notifications={notifications} />
+          <NotificationsPanel
+            notifications={adminNotifications}
+            onOpenLinkTab={(tabId) => setActiveTab(tabId)}
+          />
         </div>
       )}
 
@@ -3630,20 +4981,24 @@ export function AdminPortal({
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
-                const id = sanitizeId(`ann-${Date.now()}`);
-                await setDoc(doc(db, 'announcements', id), {
-                  id,
-                  title: annTitle.trim(),
-                  body: annBody.trim(),
-                  targetAudience: annAudience,
-                  priority: annPriority,
-                  publishedByUid: admin.uid,
-                  publishedByName: admin.displayName,
-                  createdAt: serverTimestamp(),
-                });
-                setAnnTitle('');
-                setAnnBody('');
-                notifyToast('Announcement published.');
+                try {
+                  const id = sanitizeId(`ann-${Date.now()}`);
+                  await setDoc(doc(db, 'announcements', id), {
+                    id,
+                    title: annTitle.trim(),
+                    body: annBody.trim(),
+                    targetAudience: annAudience,
+                    priority: annPriority,
+                    publishedByUid: admin.uid,
+                    publishedByName: admin.displayName,
+                    createdAt: serverTimestamp(),
+                  });
+                  setAnnTitle('');
+                  setAnnBody('');
+                  notifyToast('Announcement published.');
+                } catch (err) {
+                  notifyToast(err instanceof Error ? err.message : 'Unable to publish announcement.');
+                }
               }}
               className="space-y-3 text-xs"
             >
@@ -3671,7 +5026,17 @@ export function AdminPortal({
                   <div className="font-bold text-slate-900">{a.title} ({a.targetAudience})</div>
                   <p className="text-slate-600 mt-1">{a.body}</p>
                 </div>
-                <button type="button" onClick={() => void deleteDoc(doc(db, 'announcements', a.id))} className="text-red-600 cursor-pointer">Delete</button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    void deleteDoc(doc(db, 'announcements', a.id))
+                      .then(() => notifyToast('Announcement deleted.'))
+                      .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to delete announcement.'))
+                  }
+                  className="text-red-600 cursor-pointer"
+                >
+                  Delete
+                </button>
               </div>
             ))}
           </div>
@@ -3704,12 +5069,16 @@ export function AdminPortal({
                 <button
                   type="button"
                   onClick={async () => {
-                    await updateDoc(doc(db, 'support_tickets', t.id), {
-                      replyText: ticketReplyMap[t.id] || 'Resolved by Academy Office.',
-                      status: 'replied',
-                      updatedAt: serverTimestamp(),
-                    });
-                    notifyToast('Reply posted.');
+                    try {
+                      await updateDoc(doc(db, 'support_tickets', t.id), {
+                        replyText: ticketReplyMap[t.id] || 'Resolved by Academy Office.',
+                        status: 'replied',
+                        updatedAt: serverTimestamp(),
+                      });
+                      notifyToast('Reply posted.');
+                    } catch (err) {
+                      notifyToast(err instanceof Error ? err.message : 'Unable to reply to support ticket.');
+                    }
                   }}
                   className="px-3.5 py-1.5 bg-[#4C1D95] text-white rounded-lg cursor-pointer"
                 >
@@ -3748,6 +5117,72 @@ export function AdminPortal({
       {/* 31. ROLES & PERMISSIONS */}
       {activeTab === 'roles-permissions' && (
         <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <h2 className="text-base font-bold text-slate-900">Reassign Account Role (Student / Teacher / Parent)</h2>
+            <p className="text-xs text-slate-600">
+              Fix any user account that registered under the wrong portal role (for example, changing a Parent account to Student or Teacher).
+            </p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const target = users.find((u) => u.uid === roleFixUid);
+                if (!target) return;
+                setRoleFixBusy(true);
+                try {
+                  await adminUpdateUserRole({ admin, target, newRole: roleFixValue });
+                  notifyToast(`Updated ${target.displayName} (${target.email}) to ${roleFixValue.replace('_', ' ')}.`);
+                  setRoleFixUid('');
+                } catch (err) {
+                  notifyToast(err instanceof Error ? err.message : 'Unable to update user role.');
+                } finally {
+                  setRoleFixBusy(false);
+                }
+              }}
+              className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs"
+            >
+              <select
+                required
+                value={roleFixUid}
+                onChange={(e) => {
+                  const nextUid = e.target.value;
+                  setRoleFixUid(nextUid);
+                  const found = users.find((u) => u.uid === nextUid);
+                  if (found && found.role !== 'admin' && found.role !== 'super_admin') {
+                    setRoleFixValue(found.role);
+                  }
+                }}
+                className="sm:col-span-2 px-3 py-2 border border-slate-200 rounded-lg bg-white"
+              >
+                <option value="">Select Account to Reassign Role...</option>
+                {users
+                  .filter((u) => u.role !== 'super_admin' && u.role !== 'admin')
+                  .map((u) => (
+                    <option key={u.uid} value={u.uid}>
+                      {u.displayName} ({u.email}) — currently {u.role.replace('_', ' ')}
+                    </option>
+                  ))}
+              </select>
+              <select
+                value={roleFixValue}
+                onChange={(e) => setRoleFixValue(e.target.value as UserRole)}
+                className="px-3 py-2 border border-slate-200 rounded-lg bg-white"
+              >
+                <option value="male_student">Male Student</option>
+                <option value="female_student">Female Student</option>
+                <option value="male_teacher">Male Teacher</option>
+                <option value="female_teacher">Female Teacher</option>
+                <option value="parent">Parent / Guardian</option>
+              </select>
+              <button
+                type="submit"
+                disabled={!roleFixUid || roleFixBusy}
+                className="px-4 py-2 font-semibold bg-[#4C1D95] text-white rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                {roleFixBusy ? 'Updating Role...' : 'Update User Role'}
+              </button>
+            </form>
+          </div>
+
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <h2 className="text-base font-bold text-slate-900">Roles &amp; Admin Delegation</h2>
             <p className="text-xs text-slate-600">
@@ -3796,9 +5231,9 @@ export function AdminPortal({
                 Zoom Meeting SDK &amp; Razorpay Server Integrations
               </h2>
               <p className="text-slate-600 mt-0.5">
-                Live server endpoint health (<code className="font-mono">/api/zoom/signature</code>,{' '}
-                <code className="font-mono">/api/razorpay/*</code> &amp; Cloud Functions in{' '}
-                <code className="font-mono">{FUNCTIONS_REGION}</code>)
+                Live Express server integration status (<code className="font-mono">/api/zoom/*</code> &amp;{' '}
+                <code className="font-mono">/api/razorpay/*</code>)
+                {integrationStatus?.runtimeMode ? ` · Mode: ${integrationStatus.runtimeMode}` : ''}
               </p>
             </div>
             <button
@@ -3812,7 +5247,7 @@ export function AdminPortal({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             <div className="p-4 border border-slate-200 rounded-xl space-y-2.5">
               <div className="flex items-center justify-between">
                 <div className="font-bold text-sm text-slate-900">Zoom Meeting SDK</div>
@@ -3835,13 +5270,13 @@ export function AdminPortal({
               </p>
               <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 space-y-1 font-mono text-[11px]">
                 <div className="flex justify-between">
-                  <span>ZOOM_CLIENT_KEY</span>
+                  <span>ZOOM_SDK_KEY</span>
                   <span className={integrationStatus?.zoomKeyPresent ? 'text-emerald-700 font-bold' : 'text-amber-700'}>
                     {integrationStatus?.zoomKeyPresent ? 'Configured' : 'Not Set'}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span>ZOOM_CLIENT_SECRET</span>
+                  <span>ZOOM_SDK_SECRET</span>
                   <span className={integrationStatus?.zoomSecretPresent ? 'text-emerald-700 font-bold' : 'text-amber-700'}>
                     {integrationStatus?.zoomSecretPresent ? 'Configured' : 'Not Set'}
                   </span>
@@ -3863,11 +5298,11 @@ export function AdminPortal({
                     ? 'Checking...'
                     : integrationStatus.zoomApiConfigured
                       ? 'S2S Connected'
-                      : 'Optional / Not Set'}
+                      : 'Awaiting Keys'}
                 </span>
               </div>
               <p className="text-slate-600 leading-relaxed">
-                Auto-creates meetings with cloud recording (<code className="font-mono">/api/zoom/meetings</code>) and receives recording/end events at <code className="font-mono">/api/zoom/webhook</code>.
+                Auto-creates real Zoom meetings (<code className="font-mono">/api/zoom/meetings</code>) and receives recording events at <code className="font-mono">/api/zoom/webhook</code>.
               </p>
               <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 space-y-1 font-mono text-[11px]">
                 <div className="flex justify-between">
@@ -3877,13 +5312,13 @@ export function AdminPortal({
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span>ZOOM_S2S_CLIENT_ID</span>
+                  <span>ZOOM_CLIENT_ID</span>
                   <span className={integrationStatus?.zoomS2SClientIdPresent ? 'text-emerald-700 font-bold' : 'text-amber-700'}>
                     {integrationStatus?.zoomS2SClientIdPresent ? 'Configured' : 'Not Set'}
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span>ZOOM_S2S_CLIENT_SECRET</span>
+                  <span>ZOOM_CLIENT_SECRET</span>
                   <span className={integrationStatus?.zoomS2SClientSecretPresent ? 'text-emerald-700 font-bold' : 'text-amber-700'}>
                     {integrationStatus?.zoomS2SClientSecretPresent ? 'Configured' : 'Not Set'}
                   </span>
@@ -3899,29 +5334,73 @@ export function AdminPortal({
 
             <div className="p-4 border border-slate-200 rounded-xl space-y-2.5">
               <div className="flex items-center justify-between">
-                <div className="font-bold text-sm text-slate-900">Razorpay Payments</div>
+                <div className="font-bold text-sm text-slate-900">SMS Class Reminders</div>
                 <span
                   className={`px-2 py-0.5 rounded font-semibold uppercase text-[11px] ${
-                    integrationStatus?.razorpayConfigured
+                    integrationStatus?.smsConfigured
                       ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                       : 'bg-amber-50 text-amber-800 border border-amber-200'
                   }`}
                 >
                   {integrationStatus === null
                     ? 'Checking...'
-                    : integrationStatus.razorpayConfigured
-                      ? 'Connected & Ready'
+                    : integrationStatus.smsConfigured
+                      ? `${String(integrationStatus.smsProvider || 'SMS').toUpperCase()} Ready`
                       : 'Awaiting Keys'}
                 </span>
               </div>
               <p className="text-slate-600 leading-relaxed">
-                Creates orders and verifies HMAC-SHA256 signatures server-side via <code className="font-mono">/api/razorpay/order</code> and <code className="font-mono">/api/razorpay/verify</code>.
+                Sends automated SMS 30 minutes before scheduled live Zoom classes with the Zoom Join Link, ID &amp; passcode.
+              </p>
+              <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 space-y-1 font-mono text-[11px]">
+                <div className="flex justify-between">
+                  <span>Provider</span>
+                  <span className={integrationStatus?.smsConfigured ? 'text-emerald-700 font-bold uppercase' : 'text-amber-700'}>
+                    {integrationStatus?.smsConfigured ? integrationStatus.smsProvider : 'Not Set'}
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  Supports TWILIO_*, FAST2SMS_API_KEY, or MSG91_*
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 border border-slate-200 rounded-xl space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-bold text-sm text-slate-900">Razorpay One-Time Payments</div>
+                <span
+                  className={`px-2 py-0.5 rounded font-semibold uppercase text-[11px] ${
+                    integrationStatus?.razorpayConfigured
+                      ? integrationStatus.razorpayMode === 'live'
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                        : 'bg-blue-50 text-blue-800 border border-blue-200'
+                      : 'bg-amber-50 text-amber-800 border border-amber-200'
+                  }`}
+                >
+                  {integrationStatus === null
+                    ? 'Checking...'
+                    : integrationStatus.razorpayConfigured
+                      ? integrationStatus.razorpayMode === 'live'
+                        ? 'Live Mode Ready'
+                        : integrationStatus.razorpayMode === 'test'
+                          ? 'Test Mode Ready'
+                          : 'Connected & Ready'
+                      : 'Awaiting Keys'}
+                </span>
+              </div>
+              <p className="text-slate-600 leading-relaxed">
+                Creates one-time orders and verifies HMAC-SHA256 signatures server-side via{' '}
+                <code className="font-mono">/api/razorpay/order</code>,{' '}
+                <code className="font-mono">/api/razorpay/verify</code>, and{' '}
+                <code className="font-mono">/api/razorpay/webhook</code> (no AutoPay).
               </p>
               <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 space-y-1 font-mono text-[11px]">
                 <div className="flex justify-between">
                   <span>RAZORPAY_KEY_ID</span>
                   <span className={integrationStatus?.razorpayKeyPresent ? 'text-emerald-700 font-bold' : 'text-amber-700'}>
-                    {integrationStatus?.razorpayKeyPresent ? 'Configured' : 'Not Set'}
+                    {integrationStatus?.razorpayKeyPresent
+                      ? `Configured (${String(integrationStatus.razorpayMode || 'unknown').toUpperCase()})`
+                      : 'Not Set'}
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -3930,14 +5409,39 @@ export function AdminPortal({
                     {integrationStatus?.razorpaySecretPresent ? 'Configured' : 'Not Set'}
                   </span>
                 </div>
+                <div className="flex justify-between">
+                  <span>RAZORPAY_WEBHOOK_SECRET</span>
+                  <span className={integrationStatus?.razorpayWebhookConfigured ? 'text-emerald-700 font-bold' : 'text-amber-700'}>
+                    {integrationStatus?.razorpayWebhookConfigured ? 'Configured' : 'Not Set'}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span>Admin Ledger Settlement</span>
+                  <span className={integrationStatus?.adminFirestoreConfigured ? 'text-emerald-700 font-bold' : 'text-amber-700'}>
+                    {integrationStatus?.adminFirestoreConfigured ? 'Ready' : 'Awaiting IAM / SA'}
+                  </span>
+                </div>
               </div>
             </div>
           </div>
 
           <div className="p-4 bg-purple-50/60 border border-purple-200 rounded-xl text-slate-700 leading-relaxed">
-            <strong>Security Notice:</strong> Private API secrets (<code className="font-mono">ZOOM_CLIENT_SECRET</code>, <code className="font-mono">ZOOM_S2S_CLIENT_SECRET</code>, <code className="font-mono">ZOOM_WEBHOOK_SECRET_TOKEN</code>, and{' '}
-            <code className="font-mono">RAZORPAY_KEY_SECRET</code>) are never stored in the browser or Firestore. Configure the environment variables in{' '}
-            <strong>Settings → Secrets</strong> (or server <code className="font-mono">.env</code> and Cloud Functions environment) and Zoom Live Sabak, Cloud Recordings, and Razorpay Parent Payments activate immediately.
+            <strong>Security Notice:</strong> Private API secrets (<code className="font-mono">ZOOM_SDK_SECRET</code>, <code className="font-mono">ZOOM_CLIENT_SECRET</code>, <code className="font-mono">TWILIO_AUTH_TOKEN</code> / SMS API keys,{' '}
+            <code className="font-mono">RAZORPAY_KEY_SECRET</code>, and <code className="font-mono">RAZORPAY_WEBHOOK_SECRET</code>) are never stored in the browser or Firestore. Configure environment variables in{' '}
+            <strong>Settings → Secrets</strong> (or server <code className="font-mono">.env</code>).
+            {integrationStatus &&
+              ((integrationStatus.missingZoomSdkVars?.length ?? 0) > 0 ||
+                (integrationStatus.missingZoomApiVars?.length ?? 0) > 0 ||
+                (integrationStatus.missingRazorpayVars?.length ?? 0) > 0) && (
+                <div className="mt-2 font-mono text-[11px] text-amber-900">
+                  Missing server variables:{' '}
+                  {[
+                    ...(integrationStatus.missingZoomSdkVars || []),
+                    ...(integrationStatus.missingZoomApiVars || []),
+                    ...(integrationStatus.missingRazorpayVars || []),
+                  ].join(', ')}
+                </div>
+              )}
           </div>
         </div>
       )}
@@ -4011,6 +5515,542 @@ export function AdminPortal({
           />
         </div>
       )}
+
+      {openedAdmission && (() => {
+        const adm =
+          admissions.find((item) => item.id === openedAdmission.id) || openedAdmission;
+        const selectedBatchId =
+          admBatchSelection[adm.id] ??
+          adm.assignedBatchId ??
+          getSuggestedBatchForAdmission(adm)?.id ??
+          '';
+        const submittedMs = getDocTimestampMs(adm.createdAt, adm.id);
+        const submittedLabel =
+          submittedMs > 0 ? new Date(submittedMs).toLocaleString('en-IN') : 'Recent';
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-3xl w-full max-h-[90vh] overflow-y-auto">
+              <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4 sticky top-0 bg-white z-10">
+                <div>
+                  <div className="flex items-center gap-2 text-xs font-mono text-slate-500">
+                    <span>{adm.applicationNumber}</span>
+                    <span>·</span>
+                    <span
+                      className={`uppercase font-bold ${
+                        adm.status === 'approved'
+                          ? 'text-emerald-700'
+                          : adm.status === 'rejected'
+                            ? 'text-red-700'
+                            : adm.status === 'correction_requested'
+                              ? 'text-amber-700'
+                              : 'text-[#4C1D95]'
+                      }`}
+                    >
+                      {adm.status.replace('_', ' ')}
+                    </span>
+                  </div>
+                  <h3 className="text-lg font-bold text-slate-900 mt-0.5">
+                    Admission Application · {adm.studentName}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setOpenedAdmission(null)}
+                  className="p-2 text-slate-500 hover:text-slate-900 rounded-lg hover:bg-slate-100 cursor-pointer"
+                  aria-label="Close application modal"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-5 text-xs">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                    <div className="font-bold text-slate-900 text-sm">Student Details</div>
+                    <div className="space-y-1 text-slate-700">
+                      <div>
+                        <strong>Full Name:</strong> {adm.studentName}{' '}
+                        {adm.arabicName && <span className="font-arabic">({adm.arabicName})</span>}
+                      </div>
+                      <div>
+                        <strong>Student Login Email:</strong>{' '}
+                        <span className="font-mono">{adm.email}</span>
+                      </div>
+                      <div>
+                        <strong>Gender:</strong> <span className="capitalize">{adm.gender}</span> ·{' '}
+                        <strong>DOB:</strong> {adm.dateOfBirth || 'Not provided'}
+                      </div>
+                      <div>
+                        <strong>Course:</strong> {adm.courseTitle} (Adm Fee ₹
+                        {(adm.admissionFeeInr || 0).toLocaleString('en-IN')})
+                      </div>
+                      <div>
+                        <strong>Preferred Timing:</strong> {adm.preferredTiming || 'Flexible'} ·{' '}
+                        <strong>Language:</strong> {adm.preferredLanguage || 'English'}
+                      </div>
+                      <div>
+                        <strong>Teacher Preference:</strong>{' '}
+                        <span className="capitalize">{adm.teacherGenderPref}</span>
+                      </div>
+                      <div>
+                        <strong>Quran Level:</strong> {adm.quranExperience || 'Not specified'} ·{' '}
+                        <strong>Previous Education:</strong>{' '}
+                        {adm.previousEducation || 'Not specified'}
+                      </div>
+                      {adm.assignedStudentCode && (
+                        <div>
+                          <strong>Assigned Student ID:</strong>{' '}
+                          <span className="font-mono font-bold text-emerald-700">
+                            {adm.assignedStudentCode}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
+                    <div className="font-bold text-slate-900 text-sm">
+                      Parent / Guardian Details
+                    </div>
+                    <div className="space-y-1 text-slate-700">
+                      <div>
+                        <strong>Parent / Guardian:</strong> {adm.parentName}
+                      </div>
+                      <div>
+                        <strong>Mobile:</strong> <span className="font-mono">{adm.mobile}</span>
+                      </div>
+                      <div>
+                        <strong>WhatsApp:</strong>{' '}
+                        <span className="font-mono">{adm.whatsapp || adm.mobile}</span>
+                      </div>
+                      <div>
+                        <strong>Address:</strong> {adm.address || 'Not provided'}
+                      </div>
+                      <div>
+                        <strong>Parent Consent:</strong>{' '}
+                        {adm.parentConsent ? 'Confirmed' : 'Pending'}
+                      </div>
+                      <div>
+                        <strong>Submitted By UID:</strong>{' '}
+                        <span className="font-mono">{adm.submittedByUid || 'Public Form'}</span>
+                      </div>
+                      <div>
+                        <strong>Submitted On:</strong> {submittedLabel}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {(isSafeHttpsUrl(adm.photoUrl) || isSafeHttpsUrl(adm.documentUrl)) && (
+                  <div className="flex flex-wrap items-center gap-3 p-4 rounded-xl border border-slate-200 bg-white">
+                    {isSafeHttpsUrl(adm.photoUrl) && (
+                      <a
+                        href={adm.photoUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-purple-50 text-[#4C1D95] border border-purple-200 rounded-lg font-medium hover:bg-purple-100"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>View Student Photo</span>
+                      </a>
+                    )}
+                    {isSafeHttpsUrl(adm.documentUrl) && (
+                      <a
+                        href={adm.documentUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 text-blue-800 border border-blue-200 rounded-lg font-medium hover:bg-blue-100"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>View Uploaded Document</span>
+                      </a>
+                    )}
+                  </div>
+                )}
+
+                {adm.adminNotes && (
+                  <div className="p-3 rounded-lg bg-purple-50 border border-purple-200 text-purple-950">
+                    <strong>Current Admin Remarks:</strong> {adm.adminNotes}
+                  </div>
+                )}
+
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="font-bold text-slate-900 text-sm">
+                    Admin Decision &amp; Enrollment Controls
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">
+                        Assign Batch (for Approval)
+                      </label>
+                      <select
+                        value={selectedBatchId}
+                        onChange={(e) =>
+                          setAdmBatchSelection((p) => ({ ...p, [adm.id]: e.target.value }))
+                        }
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                      >
+                        <option value="">Select Batch (Optional)...</option>
+                        {batches
+                          .filter(
+                            (b) =>
+                              b.status === 'active' &&
+                              (!policy.enforceGenderSeparation ||
+                                b.studentGenderGroup === 'mixed' ||
+                                b.studentGenderGroup === adm.gender)
+                          )
+                          .map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.name} ({b.studentGenderGroup} · {b.teacherName})
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">
+                        Admin Remarks / Correction / Rejection Note
+                      </label>
+                      <input
+                        type="text"
+                        value={admNotesMap[adm.id] ?? adm.adminNotes ?? ''}
+                        onChange={(e) =>
+                          setAdmNotesMap((p) => ({ ...p, [adm.id]: e.target.value }))
+                        }
+                        placeholder="Enter remarks for parent..."
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {adm.status !== 'approved' && (
+                        <button
+                          type="button"
+                          disabled={reviewingAdmId === adm.id}
+                          onClick={() => void handleReviewAdmission(adm, 'approved')}
+                          className="px-4 py-2 font-semibold bg-emerald-700 text-white rounded-lg hover:bg-emerald-800 disabled:opacity-60 cursor-pointer"
+                        >
+                          {reviewingAdmId === adm.id ? 'Processing...' : 'Confirm & Approve'}
+                        </button>
+                      )}
+                      {adm.status !== 'approved' && (
+                        <button
+                          type="button"
+                          disabled={reviewingAdmId === adm.id}
+                          onClick={() => void handleReviewAdmission(adm, 'correction_requested')}
+                          className="px-4 py-2 font-semibold bg-amber-600 text-white rounded-lg hover:bg-amber-700 disabled:opacity-60 cursor-pointer"
+                        >
+                          Request Correction
+                        </button>
+                      )}
+                      {adm.status !== 'approved' && adm.status !== 'rejected' && (
+                        <button
+                          type="button"
+                          disabled={reviewingAdmId === adm.id}
+                          onClick={() => void handleReviewAdmission(adm, 'rejected')}
+                          className="px-4 py-2 font-semibold bg-red-600 text-white rounded-lg hover:bg-red-700 disabled:opacity-60 cursor-pointer"
+                        >
+                          Reject Admission
+                        </button>
+                      )}
+                      {adm.status !== 'cancelled' && (
+                        <button
+                          type="button"
+                          disabled={reviewingAdmId === adm.id}
+                          onClick={() => void handleReviewAdmission(adm, 'cancelled')}
+                          className="px-4 py-2 font-semibold border border-red-300 text-red-700 bg-white rounded-lg hover:bg-red-50 disabled:opacity-60 cursor-pointer"
+                        >
+                          Cancel Admission
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setPrintableDoc({ type: 'admission', admission: adm })}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 border border-slate-200 rounded-lg bg-white hover:bg-slate-100 cursor-pointer"
+                      >
+                        <Printer className="w-3.5 h-3.5" />
+                        <span>Print Form</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOpenedAdmission(null)}
+                        className="px-3 py-2 border border-slate-200 rounded-lg bg-white hover:bg-slate-100 cursor-pointer"
+                      >
+                        Close
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {ledgerModalStudent && (() => {
+        const stu = ledgerModalStudent;
+        const stuCourse = courses.find((c) => c.id === stu.currentCourseId) || courses[0];
+        const stuFees = [...feeRecords]
+          .filter((f) => f.studentUid === stu.uid)
+          .sort((a, b) => getDocTimestampMs(b.createdAt, b.id) - getDocTimestampMs(a.createdAt, a.id));
+        const stuPaid = stuFees.reduce((s, f) => s + (f.paidAmountInr || 0), 0);
+        const stuBalance = stuFees
+          .filter((f) => !isFeeSettledStatus(f.status) && f.status !== 'refunded')
+          .reduce((s, f) => s + Math.max(0, f.totalAmountInr - (f.paidAmountInr || 0)), 0);
+
+        return (
+          <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+            <div className="bg-white border border-slate-200 rounded-2xl max-w-4xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5">
+              <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4">
+                <div>
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#4C1D95]">
+                    Student Fee Payment History &amp; Ledger
+                  </div>
+                  <h3 className="text-lg font-bold text-slate-900 mt-0.5">
+                    {stu.displayName}{' '}
+                    {stu.studentCode && (
+                      <span className="font-mono text-xs text-slate-500">({stu.studentCode})</span>
+                    )}
+                  </h3>
+                  <div className="text-xs text-slate-600 mt-0.5">
+                    Course: <strong>{stuCourse?.title || 'Unassigned'}</strong> · Paid:{' '}
+                    <strong className="text-emerald-700 font-mono">₹{stuPaid.toLocaleString('en-IN')}</strong> · Balance:{' '}
+                    <strong className={stuBalance > 0 ? 'text-red-700 font-mono' : 'text-emerald-700 font-mono'}>
+                      ₹{stuBalance.toLocaleString('en-IN')}
+                    </strong>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLedgerModalStudent(null)}
+                  className="p-1.5 text-slate-500 hover:text-slate-900 border border-slate-200 rounded-lg cursor-pointer"
+                  aria-label="Close fee history"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {stuCourse && (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setLedgerQuickBusy(true);
+                    try {
+                      const id = await createCustomFeeInvoice({
+                        admin,
+                        student: stu,
+                        course: stuCourse,
+                        feeType: ledgerQuickFeeType,
+                        billingMonth: ledgerQuickLabel,
+                        amountInr: ledgerQuickAmount,
+                        discountInr: ledgerQuickDiscount,
+                        dueDate: ledgerQuickDueDate,
+                        notes: ledgerQuickNotes.trim() || undefined,
+                      });
+                      setLedgerQuickNotes('');
+                      notifyToast(`Issued invoice ${id} to ${stu.displayName}.`);
+                    } catch (err) {
+                      notifyToast(err instanceof Error ? err.message : 'Unable to issue student invoice.');
+                    } finally {
+                      setLedgerQuickBusy(false);
+                    }
+                  }}
+                  className="grid grid-cols-1 sm:grid-cols-6 gap-2.5 bg-slate-50 border border-slate-200 rounded-xl p-4 text-xs"
+                >
+                  <select
+                    value={ledgerQuickFeeType}
+                    onChange={(e) => setLedgerQuickFeeType(e.target.value as FeeRecord['feeType'])}
+                    className="px-2.5 py-2 border border-slate-200 rounded-lg bg-white"
+                  >
+                    <option value="books">Books Fee</option>
+                    <option value="additional">Additional Fee</option>
+                    <option value="monthly">Monthly Tuition</option>
+                    <option value="admission">Admission Fee</option>
+                    <option value="exam">Exam Fee</option>
+                  </select>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Month / Label"
+                    value={ledgerQuickLabel}
+                    onChange={(e) => setLedgerQuickLabel(e.target.value)}
+                    className="px-2.5 py-2 border border-slate-200 rounded-lg bg-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    required
+                    min={0}
+                    placeholder="Amount ₹"
+                    value={ledgerQuickAmount}
+                    onChange={(e) => setLedgerQuickAmount(Number(e.target.value))}
+                    className="px-2.5 py-2 border border-slate-200 rounded-lg bg-white font-mono"
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    placeholder="Discount ₹"
+                    value={ledgerQuickDiscount}
+                    onChange={(e) => setLedgerQuickDiscount(Number(e.target.value))}
+                    className="px-2.5 py-2 border border-slate-200 rounded-lg bg-white font-mono"
+                  />
+                  <input
+                    type="date"
+                    required
+                    value={ledgerQuickDueDate}
+                    onChange={(e) => setLedgerQuickDueDate(e.target.value)}
+                    className="px-2.5 py-2 border border-slate-200 rounded-lg bg-white font-mono"
+                  />
+                  <button
+                    type="submit"
+                    disabled={ledgerQuickBusy}
+                    className="px-3 py-2 font-semibold bg-[#4C1D95] text-white rounded-lg hover:bg-[#3B0764] disabled:opacity-50 cursor-pointer"
+                  >
+                    {ledgerQuickBusy ? 'Issuing...' : 'Issue Fee'}
+                  </button>
+                </form>
+              )}
+
+              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                    <tr>
+                      <th className="py-2.5 px-4">Type &amp; Period</th>
+                      <th className="py-2.5 px-4">Due / Paid Date</th>
+                      <th className="py-2.5 px-4 text-right">Total / Paid</th>
+                      <th className="py-2.5 px-4">Method &amp; Txn ID</th>
+                      <th className="py-2.5 px-4">Status</th>
+                      <th className="py-2.5 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {stuFees.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-6 text-center text-slate-500">
+                          No fee invoices found for this student.
+                        </td>
+                      </tr>
+                    ) : (
+                      stuFees.map((f) => {
+                        const settled = isFeeSettledStatus(f.status);
+                        const effStatus = computeEffectiveFeeStatus(f, feeSettings.gracePeriodDays);
+                        const paidMs = f.paidAt ? getDocTimestampMs(f.paidAt) : 0;
+                        const txId = f.transactionId || f.upiTransactionRef || f.razorpayPaymentId || f.receiptNumber || '—';
+                        return (
+                          <tr key={f.id}>
+                            <td className="py-2.5 px-4">
+                              <div className="font-semibold capitalize text-slate-900">
+                                {f.feeType} · {f.billingMonth}
+                              </div>
+                              <div className="text-[11px] text-slate-500">{f.courseTitle}</div>
+                            </td>
+                            <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600">
+                              <div>Due: {f.dueDate}</div>
+                              {paidMs > 0 && (
+                                <div className="text-emerald-700">
+                                  Paid: {new Date(paidMs).toLocaleDateString('en-IN')}
+                                </div>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-4 text-right font-mono tabular-nums">
+                              <div>₹{f.totalAmountInr.toLocaleString('en-IN')}</div>
+                              <div className="text-emerald-700 font-semibold">
+                                Paid ₹{(f.paidAmountInr || 0).toLocaleString('en-IN')}
+                              </div>
+                            </td>
+                            <td className="py-2.5 px-4 font-mono text-[11px] text-slate-600">
+                              <div>{f.paymentMethod ? f.paymentMethod.toUpperCase() : '—'}</div>
+                              <div>{txId}</div>
+                            </td>
+                            <td className="py-2.5 px-4">
+                              <span
+                                className={`font-semibold uppercase ${
+                                  settled
+                                    ? 'text-emerald-700'
+                                    : effStatus === 'overdue' || f.status === 'rejected'
+                                      ? 'text-red-700'
+                                      : f.status === 'payment_initiated'
+                                        ? 'text-blue-700'
+                                        : 'text-amber-700'
+                                }`}
+                              >
+                                {getFeeStatusLabel(effStatus)}
+                              </span>
+                            </td>
+                            <td className="py-2.5 px-4 text-right space-x-1.5 whitespace-nowrap">
+                              {(f.status === 'payment_initiated' || f.status === 'paid') && (
+                                <button
+                                  type="button"
+                                  disabled={feeActionBusyId === f.id}
+                                  onClick={() => {
+                                    setFeeActionBusyId(f.id);
+                                    void adminReviewFeePayment({ admin, fee: f, decision: 'verified' })
+                                      .then(() => notifyToast(`Verified payment (${f.billingMonth}).`))
+                                      .finally(() => setFeeActionBusyId(null));
+                                  }}
+                                  className="px-2.5 py-1 bg-emerald-700 text-white rounded cursor-pointer disabled:opacity-50"
+                                >
+                                  Verify
+                                </button>
+                              )}
+                              {!settled && f.status !== 'refunded' && (
+                                <button
+                                  type="button"
+                                  disabled={feeActionBusyId === f.id}
+                                  onClick={() => {
+                                    setFeeActionBusyId(f.id);
+                                    void recordCashFeePayment({
+                                      admin,
+                                      fee: f,
+                                      amountPaidInr: f.totalAmountInr - (f.paidAmountInr || 0),
+                                    })
+                                      .then((r) => notifyToast(`Cash recorded (${r}).`))
+                                      .finally(() => setFeeActionBusyId(null));
+                                  }}
+                                  className="px-2.5 py-1 bg-[#4C1D95] text-white rounded cursor-pointer disabled:opacity-50"
+                                >
+                                  Record Cash
+                                </button>
+                              )}
+                              {(f.status === 'payment_initiated' || f.status === 'paid') && (
+                                <button
+                                  type="button"
+                                  disabled={feeActionBusyId === f.id}
+                                  onClick={() => {
+                                    setFeeActionBusyId(f.id);
+                                    void adminReviewFeePayment({ admin, fee: f, decision: 'rejected' })
+                                      .then(() => notifyToast(`Rejected payment (${f.billingMonth}).`))
+                                      .finally(() => setFeeActionBusyId(null));
+                                  }}
+                                  className="px-2.5 py-1 bg-red-600 text-white rounded cursor-pointer disabled:opacity-50"
+                                >
+                                  Reject
+                                </button>
+                              )}
+                              {(f.paidAmountInr || 0) > 0 && f.status !== 'rejected' && (
+                                <button
+                                  type="button"
+                                  onClick={() => setPrintableDoc({ type: 'receipt', fee: f })}
+                                  className="px-2.5 py-1 border border-slate-200 rounded hover:bg-slate-50 cursor-pointer"
+                                >
+                                  Receipt
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {printableDoc && (
         <PrintableDocumentModal doc={printableDoc} onClose={() => setPrintableDoc(null)} />

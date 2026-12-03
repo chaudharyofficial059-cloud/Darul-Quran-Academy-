@@ -35,13 +35,15 @@ export const generateZoomSignature = onCall({ region: REGION, cors: true }, asyn
     throw new HttpsError('unauthenticated', 'Authentication is required to join a live Zoom class.');
   }
 
-  const zoomClientKey = process.env.ZOOM_CLIENT_KEY?.trim();
-  const zoomClientSecret = process.env.ZOOM_CLIENT_SECRET?.trim();
+  const zoomClientKey =
+    process.env.ZOOM_SDK_KEY?.trim() || process.env.ZOOM_CLIENT_KEY?.trim() || '';
+  const zoomClientSecret =
+    process.env.ZOOM_SDK_SECRET?.trim() || process.env.ZOOM_CLIENT_SECRET?.trim() || '';
 
   if (!zoomClientKey || !zoomClientSecret) {
     throw new HttpsError(
       'failed-precondition',
-      'INTEGRATION_NOT_CONFIGURED: ZOOM_CLIENT_KEY and ZOOM_CLIENT_SECRET must be set in Firebase Cloud Functions (asia-south1).'
+      'INTEGRATION_NOT_CONFIGURED: ZOOM_SDK_KEY / ZOOM_SDK_SECRET (or ZOOM_CLIENT_KEY / ZOOM_CLIENT_SECRET) must be set in Firebase Cloud Functions (asia-south1).'
     );
   }
 
@@ -432,6 +434,8 @@ export const verifyRazorpayFeePayment = onCall({ region: REGION, cors: true }, a
       studentUid: string;
       parentUid?: string;
       linkedParentUids?: string[];
+      admissionId?: string;
+      feeType?: string;
       studentName: string;
       courseTitle: string;
       billingMonth: string;
@@ -470,10 +474,22 @@ export const verifyRazorpayFeePayment = onCall({ region: REGION, cors: true }, a
       paymentMethod: 'razorpay',
       razorpayOrderId,
       razorpayPaymentId,
+      transactionId: razorpayPaymentId,
       receiptNumber,
       paidAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
+
+    if (fee.feeType === 'admission' && fee.admissionId) {
+      tx.set(
+        db.doc(`admissions/${fee.admissionId}`),
+        {
+          admissionFeeStatus: 'paid',
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
 
     const recipientSet = new Set<string>([fee.studentUid]);
     if (fee.parentUid) recipientSet.add(fee.parentUid);
@@ -604,25 +620,353 @@ export const zoomWebhook = onRequest({ region: REGION, cors: false }, async (req
           .filter((f) => !f.status || f.status === 'completed')
           .map((f) => ({
             id: String(f.id || `rec-${Date.now()}`),
-            fileType: String(f.file_type || 'MP4'),
+            fileType: String(f.file_type || 'MP4').toUpperCase(),
             ...(f.play_url ? { playUrl: String(f.play_url) } : {}),
             ...(f.download_url ? { downloadUrl: String(f.download_url) } : {}),
             ...(f.recording_start ? { recordingStart: String(f.recording_start) } : {}),
             ...(f.recording_end ? { recordingEnd: String(f.recording_end) } : {}),
           }))
           .filter((f) => Boolean(f.playUrl || f.downloadUrl));
+        const mp4File = files.find((f) => f.fileType === 'MP4');
+        const audioFile = files.find((f) => f.fileType === 'M4A' || f.fileType === 'AUDIO');
         const primaryUrl = String(
-          meetingObj?.share_url || files.find((f) => f.fileType === 'MP4')?.playUrl || files[0]?.playUrl || ''
+          mp4File?.playUrl ||
+            mp4File?.downloadUrl ||
+            meetingObj?.share_url ||
+            files[0]?.playUrl ||
+            files[0]?.downloadUrl ||
+            ''
         );
-        if (primaryUrl || files.length > 0) {
+        const audioUrl = String(audioFile?.playUrl || audioFile?.downloadUrl || '');
+        if (primaryUrl || audioUrl || files.length > 0) {
           await docSnap.ref.update({
             recordingStatus: 'completed',
-            recordingUrl: primaryUrl,
+            ...(primaryUrl ? { recordingUrl: primaryUrl } : {}),
+            ...(audioUrl ? { recordingAudioUrl: audioUrl } : {}),
+            recordingSource: 'zoom_cloud',
+            recordingPublished: true,
+            recordingStatusNote: 'Synced automatically from Zoom Cloud Recording.',
             recordingFiles: files,
             updatedAt: FieldValue.serverTimestamp(),
           });
         }
       }
+    }
+  }
+
+  res.json({ received: true });
+});
+
+/**
+ * Callable Function: createRazorpayQrCode (region: asia-south1)
+ * Creates a fixed-amount single-use Razorpay UPI QR tied to a specific fee_records document.
+ */
+export const createRazorpayQrCode = onCall({ region: REGION, cors: true }, async (request) => {
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
+  const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+  if (!razorpayKeyId || !razorpayKeySecret) {
+    throw new HttpsError('failed-precondition', 'Razorpay keys are not configured.');
+  }
+
+  const { feeId } = (request.data || {}) as { feeId?: string };
+  if (!feeId || !/^[a-zA-Z0-9_-]{1,128}$/.test(feeId)) {
+    throw new HttpsError('invalid-argument', 'A valid feeId is required.');
+  }
+
+  const feeRef = db.doc(`fee_records/${feeId}`);
+  const feeSnap = await feeRef.get();
+  if (!feeSnap.exists) {
+    throw new HttpsError('not-found', 'Fee invoice not found.');
+  }
+
+  const fee = feeSnap.data() as {
+    studentUid: string;
+    parentUid?: string;
+    linkedParentUids?: string[];
+    studentName?: string;
+    feeType?: string;
+    totalAmountInr: number;
+    paidAmountInr?: number;
+    status: string;
+  };
+
+  const authorized = await isAuthorizedFeePayer(
+    request.auth.uid,
+    request.auth.token.email,
+    request.auth.token.email_verified,
+    fee
+  );
+  if (!authorized) {
+    throw new HttpsError('permission-denied', 'Unauthorized to create QR for this invoice.');
+  }
+  if (['paid', 'verified', 'refunded'].includes(fee.status)) {
+    throw new HttpsError('already-exists', `Fee invoice is already ${fee.status}.`);
+  }
+
+  const dueInr = Math.max(0, Number(fee.totalAmountInr) - Number(fee.paidAmountInr || 0));
+  if (dueInr <= 0) {
+    throw new HttpsError('failed-precondition', 'No payable amount remaining.');
+  }
+
+  const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
+  const qrRes = await fetch('https://api.razorpay.com/v1/payments/qr_codes', {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${authHeader}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      type: 'upi_qr',
+      name: 'Darul Quran Academy',
+      usage: 'single_use',
+      fixed_amount: true,
+      payment_amount: Math.round(dueInr * 100),
+      description: `DQA ${fee.feeType || 'fee'} - ${fee.studentName || 'Student'}`.slice(0, 60),
+      close_by: Math.floor(Date.now() / 1000) + 24 * 60 * 60,
+      notes: {
+        feeId,
+        studentUid: fee.studentUid,
+      },
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!qrRes.ok) {
+    const errText = await qrRes.text();
+    throw new HttpsError('internal', `Razorpay QR creation failed: ${errText}`);
+  }
+  const qrBody = (await qrRes.json()) as { id: string; image_url?: string };
+  await feeRef.update({
+    razorpayQrId: qrBody.id,
+    paymentMethod: 'razorpay_qr',
+    status: 'payment_initiated',
+    updatedAt: FieldValue.serverTimestamp(),
+  });
+  return { qrId: qrBody.id, imageUrl: qrBody.image_url || '', amountInr: dueInr };
+});
+
+/**
+ * Callable Function: checkRazorpayQrPaymentStatus (region: asia-south1)
+ * Polls Razorpay QR payments and atomically settles fee_records + admission if captured.
+ */
+export const checkRazorpayQrPaymentStatus = onCall({ region: REGION, cors: true }, async (request) => {
+  if (!request.auth) {
+    throw new HttpsError('unauthenticated', 'Authentication required.');
+  }
+  const { feeId } = (request.data || {}) as { feeId?: string };
+  if (!feeId || !/^[a-zA-Z0-9_-]{1,128}$/.test(feeId)) {
+    throw new HttpsError('invalid-argument', 'A valid feeId is required.');
+  }
+
+  const feeRef = db.doc(`fee_records/${feeId}`);
+  const preSnap = await feeRef.get();
+  if (!preSnap.exists) {
+    throw new HttpsError('not-found', 'Fee invoice not found.');
+  }
+  const preFee = preSnap.data() as {
+    studentUid: string;
+    parentUid?: string;
+    linkedParentUids?: string[];
+    razorpayQrId?: string;
+    totalAmountInr: number;
+    paidAmountInr?: number;
+    status: string;
+    receiptNumber?: string;
+    transactionId?: string;
+  };
+
+  const authorized = await isAuthorizedFeePayer(
+    request.auth.uid,
+    request.auth.token.email,
+    request.auth.token.email_verified,
+    preFee
+  );
+  if (!authorized) {
+    throw new HttpsError('permission-denied', 'Unauthorized to check status for this invoice.');
+  }
+  if (preFee.status === 'paid' || preFee.status === 'verified') {
+    return {
+      paid: true,
+      status: preFee.status,
+      receiptNumber: preFee.receiptNumber || '',
+      transactionId: preFee.transactionId || '',
+    };
+  }
+
+  const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
+  const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+  if (!preFee.razorpayQrId || !razorpayKeyId || !razorpayKeySecret) {
+    return { paid: false, status: preFee.status };
+  }
+
+  const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
+  const payRes = await fetch(
+    `https://api.razorpay.com/v1/payments/qr_codes/${encodeURIComponent(preFee.razorpayQrId)}/payments`,
+    {
+      headers: { Authorization: `Basic ${authHeader}` },
+      signal: AbortSignal.timeout(15000),
+    }
+  );
+  if (!payRes.ok) {
+    return { paid: false, status: preFee.status };
+  }
+  const payJson = (await payRes.json()) as {
+    items?: Array<{ id?: string; amount?: number; status?: string; currency?: string }>;
+  };
+  const expectedPaise = Math.round(
+    Math.max(0, Number(preFee.totalAmountInr) - Number(preFee.paidAmountInr || 0)) * 100
+  );
+  const captured = (payJson.items || []).find(
+    (p) =>
+      ['captured', 'authorized'].includes(String(p.status || '')) &&
+      (!p.currency || p.currency === 'INR') &&
+      Number(p.amount || 0) >= expectedPaise
+  );
+  if (!captured?.id) {
+    return { paid: false, status: preFee.status };
+  }
+
+  const receiptNumber = `DQA-RCPT-${Date.now().toString().slice(-6)}`;
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(feeRef);
+    if (!snap.exists) return;
+    const fee = snap.data() as {
+      status: string;
+      totalAmountInr: number;
+      feeType?: string;
+      admissionId?: string;
+    };
+    if (fee.status === 'paid' || fee.status === 'verified') return;
+    tx.update(feeRef, {
+      paidAmountInr: fee.totalAmountInr,
+      status: 'paid',
+      paymentMethod: 'razorpay_qr',
+      razorpayPaymentId: captured.id,
+      transactionId: captured.id,
+      receiptNumber,
+      paidAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    if (fee.feeType === 'admission' && fee.admissionId) {
+      tx.set(
+        db.doc(`admissions/${fee.admissionId}`),
+        {
+          admissionFeeStatus: 'paid',
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    }
+  });
+
+  return {
+    paid: true,
+    status: 'paid',
+    receiptNumber,
+    transactionId: captured.id,
+  };
+});
+
+/**
+ * HTTP Function: razorpayWebhook (region: asia-south1)
+ * Verifies X-Razorpay-Signature using RAZORPAY_WEBHOOK_SECRET and atomically marks fee_records + admission paid.
+ */
+export const razorpayWebhook = onRequest({ region: REGION, cors: false }, async (req, res) => {
+  if (req.method !== 'POST') {
+    res.status(405).json({ error: 'Method Not Allowed' });
+    return;
+  }
+
+  const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim();
+  if (!webhookSecret) {
+    res.status(412).json({ error: 'RAZORPAY_WEBHOOK_SECRET is not configured.' });
+    return;
+  }
+
+  const signature = String(req.headers['x-razorpay-signature'] || '').trim();
+  const rawBody = req.rawBody ? req.rawBody.toString('utf8') : JSON.stringify(req.body || {});
+  if (!signature) {
+    res.status(401).json({ error: 'Missing X-Razorpay-Signature header.' });
+    return;
+  }
+
+  const expectedSig = crypto
+    .createHmac('sha256', webhookSecret)
+    .update(rawBody)
+    .digest('hex');
+  const sigBuf = Buffer.from(signature.toLowerCase(), 'utf8');
+  const expBuf = Buffer.from(expectedSig.toLowerCase(), 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    res.status(403).json({ error: 'Invalid Razorpay webhook signature.' });
+    return;
+  }
+
+  const body = (req.body || {}) as {
+    event?: string;
+    payload?: {
+      payment?: {
+        entity?: {
+          id?: string;
+          amount?: number;
+          status?: string;
+          notes?: { feeId?: string };
+        };
+      };
+      qr_code?: {
+        entity?: {
+          id?: string;
+          notes?: { feeId?: string };
+        };
+      };
+    };
+  };
+
+  if (body.event === 'payment.captured' || body.event === 'qr_code.credited') {
+    const paymentEntity = body.payload?.payment?.entity;
+    const qrEntity = body.payload?.qr_code?.entity;
+    const feeId = String(paymentEntity?.notes?.feeId || qrEntity?.notes?.feeId || '').trim();
+    if (feeId && /^[a-zA-Z0-9_-]{1,128}$/.test(feeId) && paymentEntity?.id) {
+      const feeRef = db.doc(`fee_records/${feeId}`);
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(feeRef);
+        if (!snap.exists) return;
+        const fee = snap.data() as {
+          status: string;
+          totalAmountInr: number;
+          paidAmountInr?: number;
+          feeType?: string;
+          admissionId?: string;
+        };
+        if (fee.status === 'paid' || fee.status === 'verified' || fee.status === 'refunded') return;
+        const duePaise = Math.round(
+          Math.max(0, Number(fee.totalAmountInr) - Number(fee.paidAmountInr || 0)) * 100
+        );
+        if (Number(paymentEntity.amount || 0) < duePaise) return;
+
+        const receiptNumber = `DQA-RCPT-${Date.now().toString().slice(-6)}`;
+        tx.update(feeRef, {
+          paidAmountInr: fee.totalAmountInr,
+          status: 'paid',
+          paymentMethod: qrEntity?.id ? 'razorpay_qr' : 'razorpay',
+          razorpayPaymentId: paymentEntity.id,
+          transactionId: paymentEntity.id,
+          receiptNumber,
+          paidAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+        if (fee.feeType === 'admission' && fee.admissionId) {
+          tx.set(
+            db.doc(`admissions/${fee.admissionId}`),
+            {
+              admissionFeeStatus: 'paid',
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+        }
+      });
     }
   }
 

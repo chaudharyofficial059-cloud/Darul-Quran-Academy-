@@ -6,3 +6,10 @@ coverage/
 *.log
 .env*
 !.env.example
+.academy-uploads/
+.academy-sms-schedule.json
+android-parent-app/.gradle/
+android-parent-app/build/
+android-parent-app/app/build/
+*.jks
+*.keystore

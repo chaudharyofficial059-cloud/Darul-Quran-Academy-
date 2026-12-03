@@ -14,6 +14,8 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         devOptions: {
           enabled: true,
+          type: 'module',
+          navigateFallbackAllowlist: [/^\/$/, /^\/parent/, /^\/admin/, /^\/teacher/, /^\/student/],
         },
         includeAssets: [
           'icon.svg',
@@ -21,6 +23,7 @@ export default defineConfig(() => {
           'pwa-192x192.png',
           'pwa-512x512.png',
           'pwa-maskable-512x512.png',
+          'parent-manifest.webmanifest',
         ],
         manifest: {
           id: '/',
@@ -36,19 +39,19 @@ export default defineConfig(() => {
           start_url: '/',
           icons: [
             {
-              src: 'pwa-192x192.png',
+              src: '/pwa-192x192.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: 'pwa-512x512.png',
+              src: '/pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: 'pwa-maskable-512x512.png',
+              src: '/pwa-maskable-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -59,14 +62,16 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/vendor\//,
+            /^\/downloads\//,
+            /^\/\.well-known\//,
+            /^\/zoom-stage\.html$/,
+          ],
           runtimeCaching: [
             {
-              urlPattern: /^\/api\/.*$/i,
-              handler: 'NetworkOnly',
-            },
-            {
-              urlPattern: /^https:\/\/(firestore|identitytoolkit|securetoken|firebasestorage)\.googleapis\.com\/.*/i,
+              urlPattern: /^\/(api|vendor|downloads|\.well-known)\/.*$/i,
               handler: 'NetworkOnly',
             },
             {

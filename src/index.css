@@ -37,12 +37,23 @@
   .no-print {
     display: none !important;
   }
+  body * {
+    visibility: hidden !important;
+  }
+  .print-only-container,
+  .print-only-container * {
+    visibility: visible !important;
+  }
   .print-only-container {
+    position: fixed !important;
+    inset: 0 !important;
     box-shadow: none !important;
-    border: 1px solid #cbd5e1 !important;
+    border: none !important;
     margin: 0 !important;
     padding: 24px !important;
     width: 100% !important;
     max-width: 100% !important;
+    background: #ffffff !important;
+    z-index: 9999 !important;
   }
 }

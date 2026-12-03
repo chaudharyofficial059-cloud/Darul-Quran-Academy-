@@ -33,9 +33,11 @@ import {
   createProvisionedAuthUser,
   db,
   handleFirestoreError,
+  logFirestoreError,
   storage,
 } from '../firebase';
 import {
+  AcademyFeeSettings,
   AdmissionApplication,
   AdmissionTracking,
   AttendanceRecord,
@@ -45,9 +47,7 @@ import {
   AuditLogEntry,
   BOOTSTRAP_ADMIN_EMAIL,
   CertificateRecord,
-  DEMO_FEE_SCHEDULE,
-  DemoCredentialAccount,
-  DemoEnvironmentRecord,
+  DEFAULT_FEE_SETTINGS,
   ExamResult,
   ExpenseRecord,
   FeeRecord,
@@ -67,6 +67,7 @@ import {
   MadrasaNotification,
   MadrasaSubject,
   MadrasaUser,
+  PortalType,
   QuranReadingLog,
   RecordedLesson,
   SafeguardingPolicy,
@@ -76,6 +77,7 @@ import {
   TimetableEntry,
   UserRole,
   WatchProgress,
+  getPortalForRole,
   isFeeSettledStatus,
 } from '../types/madrasa';
 
@@ -89,8 +91,32 @@ export function sanitizeId(raw: string, maxLen = 80): string {
   return cleaned || `item-${Date.now()}`;
 }
 
-export function clampStr(val: string, maxLen: number): string {
+export function clampStr(val: string | undefined | null, maxLen: number): string {
   return (val || '').trim().slice(0, maxLen);
+}
+
+export function getDocTimestampMs(value: unknown, fallbackId?: string): number {
+  if (value && typeof value === 'object') {
+    const maybeTs = value as { toMillis?: () => number; seconds?: number };
+    if (typeof maybeTs.toMillis === 'function') {
+      return maybeTs.toMillis();
+    }
+    if (typeof maybeTs.seconds === 'number') {
+      return maybeTs.seconds * 1000;
+    }
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  if (fallbackId) {
+    const match = fallbackId.match(/(\d{13})/);
+    if (match) return Number(match[1]);
+  }
+  return 0;
 }
 
 export const DEFAULT_SAFEGUARDING_POLICY: SafeguardingPolicy = {
@@ -126,6 +152,9 @@ export interface ProvisionedAccountEntry {
   studentCode?: string;
   placeholderStudentUid?: string;
   admissionId?: string;
+  admissionFeeId?: string;
+  studentActivated?: boolean;
+  activatedAt?: unknown;
   assignedBatchIds?: string[];
   assignedTeacherUid?: string;
   assignedTeacherName?: string;
@@ -136,9 +165,17 @@ export interface ProvisionedAccountEntry {
 }
 
 const PORTAL_HINT_STORAGE_KEY = 'dqa_pending_portal_hint';
+const PORTAL_TARGET_STORAGE_KEY = 'dqa_pending_portal_target';
+const PORTAL_AUTH_ERROR_STORAGE_KEY = 'dqa_last_portal_auth_error';
 const pendingHintsByEmail = new Map<string, RegistrationHint>();
 const inFlightEnsureByUid = new Map<string, Promise<MadrasaUser>>();
 let activePortalHint: RegistrationHint | null = null;
+let activeAuthPortalTarget: PortalType | null = null;
+
+export interface PortalAuthErrorPayload {
+  portal: PortalType;
+  message: string;
+}
 
 export function setPendingPortalHint(hint: RegistrationHint | null): void {
   activePortalHint = hint;
@@ -168,6 +205,76 @@ export function consumePendingPortalHint(): RegistrationHint | null {
   return result;
 }
 
+export function setPendingAuthPortalTarget(portal: PortalType | null): void {
+  activeAuthPortalTarget = portal;
+  try {
+    if (portal) {
+      sessionStorage.setItem(PORTAL_TARGET_STORAGE_KEY, portal);
+    } else {
+      sessionStorage.removeItem(PORTAL_TARGET_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function getPendingAuthPortalTarget(): PortalType | null {
+  if (activeAuthPortalTarget) return activeAuthPortalTarget;
+  try {
+    const raw = sessionStorage.getItem(PORTAL_TARGET_STORAGE_KEY);
+    if (raw === 'admin' || raw === 'teacher' || raw === 'student' || raw === 'parent') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+  return null;
+}
+
+export function consumePendingAuthPortalTarget(): PortalType | null {
+  const result = getPendingAuthPortalTarget();
+  activeAuthPortalTarget = null;
+  try {
+    sessionStorage.removeItem(PORTAL_TARGET_STORAGE_KEY);
+  } catch {
+    // Ignore storage unavailability
+  }
+  return result;
+}
+
+export function setLastPortalAuthError(payload: PortalAuthErrorPayload | null): void {
+  try {
+    if (payload) {
+      sessionStorage.setItem(PORTAL_AUTH_ERROR_STORAGE_KEY, JSON.stringify(payload));
+    } else {
+      sessionStorage.removeItem(PORTAL_AUTH_ERROR_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function consumeLastPortalAuthError(): PortalAuthErrorPayload | null {
+  try {
+    const raw = sessionStorage.getItem(PORTAL_AUTH_ERROR_STORAGE_KEY);
+    sessionStorage.removeItem(PORTAL_AUTH_ERROR_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PortalAuthErrorPayload>;
+    if (
+      parsed.message &&
+      (parsed.portal === 'admin' ||
+        parsed.portal === 'teacher' ||
+        parsed.portal === 'student' ||
+        parsed.portal === 'parent')
+    ) {
+      return { portal: parsed.portal, message: parsed.message };
+    }
+  } catch {
+    // Ignore parse/storage errors
+  }
+  return null;
+}
+
 export async function registerUserWithEmail(input: {
   email: string;
   password: string;
@@ -177,6 +284,24 @@ export async function registerUserWithEmail(input: {
   phone?: string;
 }) {
   const emailLower = input.email.trim().toLowerCase();
+  if (!emailLower || !emailLower.includes('@')) {
+    throw new Error('Please enter a valid email address.');
+  }
+  if (emailLower === BOOTSTRAP_ADMIN_EMAIL) {
+    throw new Error('This email address is reserved for the Super Admin Portal (/admin).');
+  }
+  const allowedSelfRoles = [
+    'male_student',
+    'female_student',
+    'parent',
+    'male_teacher',
+    'female_teacher',
+  ] as const;
+  if (!allowedSelfRoles.includes(input.role)) {
+    throw new Error('Selected registration role is invalid.');
+  }
+
+  const targetPortal = getPortalForRole(input.role);
   const hint: RegistrationHint = {
     role: input.role,
     gender: input.gender,
@@ -184,21 +309,27 @@ export async function registerUserWithEmail(input: {
     displayName: input.displayName,
   };
   pendingHintsByEmail.set(emailLower, hint);
+  setPendingAuthPortalTarget(targetPortal);
 
-  const cred = await createUserWithEmailAndPassword(auth, input.email.trim(), input.password);
-  await updateProfile(cred.user, { displayName: clampStr(input.displayName, MADRASA_LIMITS.nameMax) });
   try {
-    await sendEmailVerification(cred.user);
-  } catch {
-    // Non-fatal if verification rate-limited
+    const cred = await createUserWithEmailAndPassword(auth, emailLower, input.password);
+    await updateProfile(cred.user, {
+      displayName: clampStr(input.displayName, MADRASA_LIMITS.nameMax),
+    });
+    try {
+      await sendEmailVerification(cred.user);
+    } catch {
+      // Non-fatal if verification rate-limited
+    }
+    const profile = await ensureMadrasaUser(cred.user, hint, targetPortal);
+    return { user: cred.user, profile };
+  } finally {
+    pendingHintsByEmail.delete(emailLower);
   }
-  const profile = await ensureMadrasaUser(cred.user, hint);
-  pendingHintsByEmail.delete(emailLower);
-  return { user: cred.user, profile };
 }
 
 export async function signInUserWithEmail(email: string, password: string) {
-  return signInWithEmailAndPassword(auth, email.trim(), password);
+  return signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
 }
 
 export async function resetUserPassword(email: string) {
@@ -331,15 +462,18 @@ async function reconcileStudentPlaceholderUid(
 
 export async function ensureMadrasaUser(
   user: User,
-  registrationHint?: RegistrationHint
+  registrationHint?: RegistrationHint,
+  requestedPortal?: PortalType
 ): Promise<MadrasaUser> {
   const existingPromise = inFlightEnsureByUid.get(user.uid);
   if (existingPromise) return existingPromise;
 
   const task: Promise<MadrasaUser> = (async (): Promise<MadrasaUser> => {
     const emailLower = (user.email || '').trim().toLowerCase();
+    const portalTarget = requestedPortal || getPendingAuthPortalTarget() || undefined;
     const resolvedHint =
       registrationHint || pendingHintsByEmail.get(emailLower) || consumePendingPortalHint() || undefined;
+    pendingHintsByEmail.delete(emailLower);
     const isBootstrapAdmin = Boolean(user.emailVerified) && emailLower === BOOTSTRAP_ADMIN_EMAIL;
 
     let isInAdminTable = false;
@@ -350,8 +484,25 @@ export async function ensureMadrasaUser(
       isInAdminTable = false;
     }
 
+    if (isBootstrapAdmin && !isInAdminTable) {
+      await setDoc(doc(db, 'admins', user.uid), {
+        uid: user.uid,
+        email: emailLower,
+        role: 'super_admin',
+        createdAt: serverTimestamp(),
+      }).then(() => {
+        isInAdminTable = true;
+      }).catch(() => {});
+    }
+
     // Check if an Admin pre-provisioned an account or admission for this email
-    let provisioned: (Partial<MadrasaUser> & { placeholderStudentUid?: string; admissionId?: string }) | null = null;
+    let provisioned: (Partial<MadrasaUser> & {
+      placeholderStudentUid?: string;
+      admissionId?: string;
+      admissionFeeId?: string;
+      studentActivated?: boolean;
+      activatedAt?: unknown;
+    }) | null = null;
     if (emailLower) {
       try {
         const provSnap = await getDoc(doc(db, 'provisioned_accounts', emailLower));
@@ -359,6 +510,9 @@ export async function ensureMadrasaUser(
           provisioned = provSnap.data() as Partial<MadrasaUser> & {
             placeholderStudentUid?: string;
             admissionId?: string;
+            admissionFeeId?: string;
+            studentActivated?: boolean;
+            activatedAt?: unknown;
           };
         }
       } catch {
@@ -371,6 +525,8 @@ export async function ensureMadrasaUser(
 
     if (existingSnap.exists()) {
       let data = existingSnap.data() as MadrasaUser;
+      // Never allow client registration hints to overwrite an existing account's role.
+      // Only trusted Super Admin verification or admins/{uid} table updates can elevate Admin access.
       if (isBootstrapAdmin && data.role !== 'super_admin') {
         await updateDoc(userRef, {
           role: 'super_admin',
@@ -379,12 +535,24 @@ export async function ensureMadrasaUser(
           updatedAt: serverTimestamp(),
         });
         data = { ...data, role: 'super_admin' as const, approvalStatus: 'approved' as const, isActive: true };
+      } else if (isInAdminTable && data.role !== 'admin' && data.role !== 'super_admin') {
+        await updateDoc(userRef, {
+          role: 'admin',
+          approvalStatus: 'approved',
+          isActive: true,
+          updatedAt: serverTimestamp(),
+        });
+        data = { ...data, role: 'admin' as const, approvalStatus: 'approved' as const, isActive: true };
       } else if (provisioned) {
         const mergedUpdates: Partial<MadrasaUser> = {
           ...(provisioned.studentCode ? { studentCode: provisioned.studentCode } : {}),
           ...(provisioned.currentCourseId ? { currentCourseId: provisioned.currentCourseId } : {}),
           ...(provisioned.assignedTeacherUid ? { assignedTeacherUid: provisioned.assignedTeacherUid } : {}),
           ...(provisioned.assignedTeacherName ? { assignedTeacherName: provisioned.assignedTeacherName } : {}),
+          ...(provisioned.admissionId ? { admissionId: provisioned.admissionId } : {}),
+          ...(provisioned.admissionFeeId ? { admissionFeeId: provisioned.admissionFeeId } : {}),
+          ...(typeof provisioned.studentActivated === 'boolean' ? { studentActivated: provisioned.studentActivated } : {}),
+          ...(provisioned.activatedAt ? { activatedAt: provisioned.activatedAt } : {}),
           ...(provisioned.assignedBatchIds?.length
             ? {
                 assignedBatchIds: Array.from(
@@ -422,16 +590,42 @@ export async function ensureMadrasaUser(
       return data;
     }
 
-    const safeHintRole: UserRole =
+    if (!emailLower) {
+      throw new Error('Authenticated account must include a verified email address.');
+    }
+
+    const hasAdminAuthorization =
+      isBootstrapAdmin ||
+      isInAdminTable ||
+      provisioned?.role === 'admin' ||
+      provisioned?.role === 'super_admin';
+
+    // Never auto-create a fallback student profile when an unauthorized user tries Admin Portal login.
+    if (portalTarget === 'admin' && !hasAdminAuthorization) {
+      throw new Error(
+        `ADMIN_PORTAL_UNAUTHORIZED: ${emailLower} is not authorized for Admin Portal access. Please sign in with an authorized Admin email or open /student, /teacher, or /parent.`
+      );
+    }
+
+    let safeHintRole: UserRole =
       resolvedHint?.role &&
       ['male_student', 'female_student', 'parent', 'male_teacher', 'female_teacher'].includes(resolvedHint.role)
         ? resolvedHint.role
         : 'male_student';
 
+    if (!provisioned?.role && portalTarget) {
+      if (portalTarget === 'teacher' && safeHintRole !== 'male_teacher' && safeHintRole !== 'female_teacher') {
+        safeHintRole = resolvedHint?.gender === 'female' ? 'female_teacher' : 'male_teacher';
+      } else if (portalTarget === 'parent') {
+        safeHintRole = 'parent';
+      } else if (portalTarget === 'student' && safeHintRole !== 'male_student' && safeHintRole !== 'female_student') {
+        safeHintRole = resolvedHint?.gender === 'female' ? 'female_student' : 'male_student';
+      }
+    }
+
     let assignedRole: UserRole = safeHintRole;
     let gender: GenderType =
-      resolvedHint?.gender ||
-      (assignedRole.startsWith('female') ? 'female' : 'male');
+      resolvedHint?.gender || (assignedRole.startsWith('female') ? 'female' : 'male');
     let approvalStatus: 'approved' | 'pending' = 'approved';
 
     if (isBootstrapAdmin) {
@@ -455,7 +649,7 @@ export async function ensureMadrasaUser(
         MADRASA_LIMITS.nameMax
       ),
       arabicName: provisioned?.arabicName || '',
-      email: clampStr(emailLower || `${user.uid}@darulquran.local`, MADRASA_LIMITS.emailMax),
+      email: clampStr(emailLower, MADRASA_LIMITS.emailMax),
       phone: clampStr(provisioned?.phone || resolvedHint?.phone || '', MADRASA_LIMITS.phoneMax),
       whatsapp: provisioned?.whatsapp || '',
       address: provisioned?.address || '',
@@ -473,6 +667,10 @@ export async function ensureMadrasaUser(
       ...(provisioned?.linkedStudentIds ? { linkedStudentIds: provisioned.linkedStudentIds } : {}),
       ...(provisioned?.linkedParentUids ? { linkedParentUids: provisioned.linkedParentUids } : {}),
       ...(provisioned?.linkedParentNames ? { linkedParentNames: provisioned.linkedParentNames } : {}),
+      ...(provisioned?.admissionId ? { admissionId: provisioned.admissionId } : {}),
+      ...(provisioned?.admissionFeeId ? { admissionFeeId: provisioned.admissionFeeId } : {}),
+      ...(typeof provisioned?.studentActivated === 'boolean' ? { studentActivated: provisioned.studentActivated } : {}),
+      ...(provisioned?.activatedAt ? { activatedAt: provisioned.activatedAt } : {}),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -481,9 +679,7 @@ export async function ensureMadrasaUser(
       await setDoc(userRef, newUser);
       if (provisioned) {
         await reconcileStudentPlaceholderUid(user.uid, newUser.displayName, provisioned);
-        if (emailLower) {
-          await deleteDoc(doc(db, 'provisioned_accounts', emailLower)).catch(() => {});
-        }
+        await deleteDoc(doc(db, 'provisioned_accounts', emailLower)).catch(() => {});
       }
       return newUser;
     } catch (error) {
@@ -611,6 +807,14 @@ export async function adminCreateOrProvisionAccount(input: {
         updatedAt: serverTimestamp(),
       };
       await setDoc(doc(db, 'users', created.uid), newUser);
+      if (input.role === 'admin' || input.role === 'super_admin') {
+        await setDoc(doc(db, 'admins', created.uid), {
+          uid: created.uid,
+          email: emailLower,
+          role: input.role,
+          createdAt: serverTimestamp(),
+        }).catch(() => {});
+      }
       await deleteDoc(doc(db, 'provisioned_accounts', emailLower)).catch(() => {});
       await logAuditEvent({
         actorUid: input.admin.uid,
@@ -686,6 +890,16 @@ export async function adminUpdateUserRole(input: {
     isActive: true,
     updatedAt: serverTimestamp(),
   });
+  if (input.newRole === 'admin' || input.newRole === 'super_admin') {
+    await setDoc(doc(db, 'admins', input.target.uid), {
+      uid: input.target.uid,
+      email: input.target.email,
+      role: input.newRole,
+      createdAt: serverTimestamp(),
+    }).catch(() => {});
+  } else {
+    await deleteDoc(doc(db, 'admins', input.target.uid)).catch(() => {});
+  }
   await logAuditEvent({
     actorUid: input.admin.uid,
     actorEmail: input.admin.email,
@@ -697,24 +911,145 @@ export async function adminUpdateUserRole(input: {
   });
 }
 
-// ---------------- STORAGE UPLOAD ----------------
+// ---------------- STORAGE UPLOAD & SAFE URL HELPERS ----------------
 
-export async function uploadAcademyFile(
-  storageFolderPath: string,
-  file: File,
-  onProgress?: (pct: number) => void
-): Promise<{ downloadUrl: string; storagePath: string; fileName: string; sizeBytes: number }> {
-  if (file.size <= 0 || file.size > MADRASA_LIMITS.fileMaxBytes) {
-    throw new Error('File must be between 1 byte and 25 MB.');
+export function isSafeAcademyUrl(url?: string | null): boolean {
+  if (!url) return false;
+  const trimmed = url.trim();
+  if (/^https:\/\//i.test(trimmed)) return true;
+  if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(trimmed)) return true;
+  if (/^\/api\/uploads\/[a-zA-Z0-9_-]{8,96}\.[a-z0-9]{2,5}$/.test(trimmed)) return true;
+  return false;
+}
+
+async function compressImageIfNeeded(file: File): Promise<File> {
+  if (!file.type.startsWith('image/') || file.type === 'image/gif' || file.size <= 450 * 1024) {
+    return file;
   }
-  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 160);
-  const fullPath = `${storageFolderPath}/${Date.now()}_${safeName}`;
-  const storageRef = ref(storage, fullPath);
+  if (typeof document === 'undefined' || typeof createImageBitmap !== 'function') {
+    return file;
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    const maxDim = 1600;
+    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
+    const targetW = Math.max(1, Math.round(bitmap.width * scale));
+    const targetH = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      bitmap.close();
+      return file;
+    }
+    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+    bitmap.close();
+    const compressedBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.82)
+    );
+    if (compressedBlob && compressedBlob.size > 0 && compressedBlob.size < file.size) {
+      const nextName = file.name.replace(/\.[a-zA-Z0-9]+$/, '') + '.jpg';
+      return new File([compressedBlob], nextName, { type: 'image/jpeg' });
+    }
+  } catch {
+    // Fallback to original file if browser canvas fails
+  }
+  return file;
+}
 
-  const downloadUrl = await new Promise<string>((resolve, reject) => {
-    const task = uploadBytesResumable(storageRef, file, {
-      contentType: file.type || 'application/octet-stream',
+async function uploadViaServerFallback(
+  storageFolderPath: string,
+  fileOrBlob: Blob,
+  fileName: string,
+  mimeType: string,
+  onProgress?: (pct: number) => void,
+  timeoutMs = 35000
+): Promise<{ downloadUrl: string; storagePath: string; fileName: string; sizeBytes: number }> {
+  const token = await auth.currentUser?.getIdToken().catch(() => undefined);
+  const url = `/api/uploads/academy?folder=${encodeURIComponent(storageFolderPath)}&filename=${encodeURIComponent(fileName)}`;
+
+  return await new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.timeout = timeoutMs;
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    }
+    xhr.setRequestHeader('Content-Type', mimeType || 'application/octet-stream');
+
+    xhr.upload.onprogress = (event) => {
+      if (onProgress && event.lengthComputable && event.total > 0) {
+        onProgress(Math.min(99, Math.round((event.loaded / event.total) * 100)));
+      }
+    };
+
+    xhr.ontimeout = () => {
+      reject(
+        new Error(
+          `File upload timed out after ${Math.round(timeoutMs / 1000)} seconds. Please check your connection and retry.`
+        )
+      );
+    };
+
+    xhr.onerror = () => {
+      reject(new Error('Network error while uploading file. Please retry.'));
+    };
+
+    xhr.onload = () => {
+      let json: {
+        downloadUrl?: string;
+        storagePath?: string;
+        fileName?: string;
+        sizeBytes?: number;
+        error?: string;
+      } = {};
+      try {
+        json = JSON.parse(xhr.responseText || '{}');
+      } catch {
+        json = {};
+      }
+      if (xhr.status < 200 || xhr.status >= 300 || !json.downloadUrl) {
+        reject(new Error(json.error || `Server upload failed (HTTP ${xhr.status}).`));
+        return;
+      }
+      onProgress?.(100);
+      resolve({
+        downloadUrl: json.downloadUrl,
+        storagePath: json.storagePath || `${storageFolderPath}/${fileName}`,
+        fileName: json.fileName || fileName,
+        sizeBytes: json.sizeBytes || fileOrBlob.size,
+      });
+    };
+
+    xhr.send(fileOrBlob);
+  });
+}
+
+function uploadToFirebaseStorageWithTimeout(
+  fullPath: string,
+  fileOrBlob: Blob,
+  contentType: string,
+  onProgress?: (pct: number) => void,
+  timeoutMs = 8000
+): Promise<string> {
+  const storageRef = ref(storage, fullPath);
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const task = uploadBytesResumable(storageRef, fileOrBlob, {
+      contentType: contentType || 'application/octet-stream',
     });
+    const timer = window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        task.cancel();
+      } catch {
+        // ignore cancel errors
+      }
+      reject(new Error('STORAGE_TIMEOUT'));
+    }, timeoutMs);
+
     task.on(
       'state_changed',
       (snap) => {
@@ -722,8 +1057,16 @@ export async function uploadAcademyFile(
           onProgress(Math.round((snap.bytesTransferred / snap.totalBytes) * 100));
         }
       },
-      (err) => reject(err),
+      (err) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        reject(err);
+      },
       async () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
         try {
           const url = await getDownloadURL(task.snapshot.ref);
           resolve(url);
@@ -733,8 +1076,96 @@ export async function uploadAcademyFile(
       }
     );
   });
+}
 
-  return { downloadUrl, storagePath: fullPath, fileName: safeName, sizeBytes: file.size };
+export async function uploadAcademyFile(
+  storageFolderPath: string,
+  file: File,
+  onProgress?: (pct: number) => void
+): Promise<{ downloadUrl: string; storagePath: string; fileName: string; sizeBytes: number }> {
+  const preparedFile = await compressImageIfNeeded(file);
+  const isRecordingPath =
+    storageFolderPath.startsWith('academy/class_recordings') ||
+    storageFolderPath.startsWith('academy/recorded_lessons');
+  const maxBytes = storageFolderPath.startsWith('admissions')
+    ? 10 * 1024 * 1024
+    : isRecordingPath
+      ? MADRASA_LIMITS.recordingMaxBytes
+      : MADRASA_LIMITS.fileMaxBytes;
+  if (preparedFile.size <= 0 || preparedFile.size > maxBytes) {
+    throw new Error(`File must be between 1 byte and ${Math.round(maxBytes / (1024 * 1024))} MB.`);
+  }
+  const safeName = preparedFile.name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 160);
+  const fullPath = `${storageFolderPath}/${Date.now()}_${safeName}`;
+  const storageTimeoutMs = isRecordingPath ? 20000 : 8000;
+  const serverTimeoutMs = isRecordingPath ? 120000 : 35000;
+
+  try {
+    const downloadUrl = await uploadToFirebaseStorageWithTimeout(
+      fullPath,
+      preparedFile,
+      preparedFile.type || 'application/octet-stream',
+      onProgress,
+      storageTimeoutMs
+    );
+    return { downloadUrl, storagePath: fullPath, fileName: safeName, sizeBytes: preparedFile.size };
+  } catch (storageErr) {
+    try {
+      const fallback = await uploadViaServerFallback(
+        storageFolderPath,
+        preparedFile,
+        safeName,
+        preparedFile.type || 'application/octet-stream',
+        onProgress,
+        serverTimeoutMs
+      );
+      onProgress?.(100);
+      return fallback;
+    } catch (fallbackErr) {
+      const storageMsg = storageErr instanceof Error ? storageErr.message : 'Firebase Storage unavailable';
+      const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : 'Upload server error';
+      throw new Error(
+        `Upload failed (${fallbackMsg}${storageMsg && storageMsg !== 'STORAGE_TIMEOUT' ? ` / ${storageMsg}` : ''}).`
+      );
+    }
+  }
+}
+
+export async function uploadSessionRecordingBlob(
+  sessionId: string,
+  fileOrBlob: Blob,
+  fileName: string,
+  onProgress?: (pct: number) => void
+): Promise<{ downloadUrl: string; storagePath: string; fileName: string; sizeBytes: number }> {
+  if (!fileOrBlob || fileOrBlob.size <= 0 || fileOrBlob.size > MADRASA_LIMITS.recordingMaxBytes) {
+    throw new Error(
+      `Recording must be between 1 byte and ${Math.round(MADRASA_LIMITS.recordingMaxBytes / (1024 * 1024))} MB.`
+    );
+  }
+  const safeSession = sanitizeId(sessionId);
+  const safeName = (fileName || `class_recording_${Date.now()}.webm`)
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .slice(0, 160);
+  const folder = `academy/class_recordings/${safeSession}`;
+  const fullPath = `${folder}/${Date.now()}_${safeName}`;
+  const mime = (fileOrBlob.type || 'video/webm').split(';')[0].trim().toLowerCase() || 'video/webm';
+
+  try {
+    const downloadUrl = await uploadToFirebaseStorageWithTimeout(fullPath, fileOrBlob, mime, onProgress, 15000);
+    return { downloadUrl, storagePath: fullPath, fileName: safeName, sizeBytes: fileOrBlob.size };
+  } catch (storageErr) {
+    try {
+      const fallback = await uploadViaServerFallback(folder, fileOrBlob, safeName, mime, onProgress, 120000);
+      onProgress?.(100);
+      return fallback;
+    } catch (fallbackErr) {
+      const storageMsg = storageErr instanceof Error ? storageErr.message : 'Firebase Storage unavailable';
+      const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : 'Upload server error';
+      throw new Error(
+        `Class recording upload failed (${fallbackMsg}${storageMsg && storageMsg !== 'STORAGE_TIMEOUT' ? ` / ${storageMsg}` : ''}).`
+      );
+    }
+  }
 }
 
 export async function uploadAudioBlob(
@@ -745,7 +1176,7 @@ export async function uploadAudioBlob(
   if (!blob || blob.size <= 0 || blob.size > MADRASA_LIMITS.fileMaxBytes) {
     throw new Error('Audio recording is empty or exceeds the 25 MB limit.');
   }
-  const mime = (blob.type || 'audio/webm').toLowerCase();
+  const mime = (blob.type || 'audio/webm').split(';')[0].trim().toLowerCase() || 'audio/webm';
   const resolvedExt =
     ext ||
     (mime.includes('mp4') || mime.includes('m4a')
@@ -757,29 +1188,24 @@ export async function uploadAudioBlob(
           : mime.includes('ogg')
             ? 'ogg'
             : 'webm');
-  const fullPath = `${storageFolderPath}/recitation_${Date.now()}.${resolvedExt}`;
-  const storageRef = ref(storage, fullPath);
+  const fileName = `recitation_${Date.now()}.${resolvedExt}`;
+  const fullPath = `${storageFolderPath}/${fileName}`;
 
-  const downloadUrl = await new Promise<string>((resolve, reject) => {
-    const task = uploadBytesResumable(storageRef, blob, {
-      contentType: mime || 'audio/webm',
-    });
-    task.on(
-      'state_changed',
-      undefined,
-      (err) => reject(err),
-      async () => {
-        try {
-          const url = await getDownloadURL(task.snapshot.ref);
-          resolve(url);
-        } catch (e) {
-          reject(e);
-        }
-      }
-    );
-  });
-
-  return { downloadUrl, storagePath: fullPath };
+  try {
+    const downloadUrl = await uploadToFirebaseStorageWithTimeout(fullPath, blob, mime, undefined, 8000);
+    return { downloadUrl, storagePath: fullPath };
+  } catch (storageErr) {
+    try {
+      const fallback = await uploadViaServerFallback(storageFolderPath, blob, fileName, mime);
+      return { downloadUrl: fallback.downloadUrl, storagePath: fallback.storagePath };
+    } catch (fallbackErr) {
+      const storageMsg = storageErr instanceof Error ? storageErr.message : 'Firebase Storage unavailable';
+      const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : 'Upload server error';
+      throw new Error(
+        `Audio upload failed (${fallbackMsg}${storageMsg && storageMsg !== 'STORAGE_TIMEOUT' ? ` / ${storageMsg}` : ''}).`
+      );
+    }
+  }
 }
 
 // ---------------- NOTIFICATIONS & AUDIT LOGS ----------------
@@ -803,11 +1229,35 @@ export async function sendInAppNotification(input: {
     ...(input.linkTab ? { linkTab: input.linkTab } : {}),
     createdAt: serverTimestamp(),
   };
-  await setDoc(doc(db, 'notifications', id), docData).catch(() => {});
+  await setDoc(doc(db, 'notifications', id), docData).catch((err) => {
+    logFirestoreError(err, OperationType.CREATE, `notifications/${id}`);
+  });
 }
 
 export async function markNotificationRead(id: string): Promise<void> {
-  await updateDoc(doc(db, 'notifications', id), { isRead: true });
+  try {
+    await updateDoc(doc(db, 'notifications', id), { isRead: true });
+  } catch (err) {
+    logFirestoreError(err, OperationType.UPDATE, `notifications/${id}`);
+    throw err;
+  }
+}
+
+export async function markAllNotificationsRead(notifications: MadrasaNotification[]): Promise<number> {
+  const unread = notifications.filter((n) => !n.isRead && n.id);
+  if (unread.length === 0) return 0;
+
+  let updated = 0;
+  for (let i = 0; i < unread.length; i += 450) {
+    const chunk = unread.slice(i, i + 450);
+    const batch = writeBatch(db);
+    chunk.forEach((n) => {
+      batch.update(doc(db, 'notifications', n.id), { isRead: true });
+    });
+    await batch.commit();
+    updated += chunk.length;
+  }
+  return updated;
 }
 
 export async function logAuditEvent(input: {
@@ -855,28 +1305,41 @@ export async function seedFreeLibraryCatalog(adminUser: MadrasaUser): Promise<nu
 
 export async function seedAcademyInitialData(adminUser: MadrasaUser): Promise<void> {
   const batch = writeBatch(db);
+  let hasWrites = false;
   for (const c of INITIAL_MADRASA_COURSES) {
-    batch.set(doc(db, 'courses', c.id), {
-      ...c,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    const courseRef = doc(db, 'courses', c.id);
+    const existingCourse = await getDoc(courseRef).catch(() => null);
+    if (!existingCourse?.exists()) {
+      batch.set(courseRef, {
+        ...c,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      hasWrites = true;
+    }
   }
   for (const book of INITIAL_LIBRARY_RESOURCES) {
-    batch.set(
-      doc(db, 'library_resources', book.id),
-      {
+    const libRef = doc(db, 'library_resources', book.id);
+    const existingLib = await getDoc(libRef).catch(() => null);
+    if (!existingLib?.exists()) {
+      batch.set(libRef, {
         ...book,
         uploadedByUid: adminUser.uid,
         createdAt: serverTimestamp(),
-      },
-      { merge: true }
-    );
+      });
+      hasWrites = true;
+    }
   }
-  batch.set(doc(db, 'system_settings', 'safeguarding'), {
-    ...DEFAULT_SAFEGUARDING_POLICY,
-    updatedAt: serverTimestamp(),
-  });
+  const policyRef = doc(db, 'system_settings', 'safeguarding');
+  const existingPolicy = await getDoc(policyRef).catch(() => null);
+  if (!existingPolicy?.exists()) {
+    batch.set(policyRef, {
+      ...DEFAULT_SAFEGUARDING_POLICY,
+      updatedAt: serverTimestamp(),
+    });
+    hasWrites = true;
+  }
+  if (!hasWrites) return;
   await batch.commit();
   await logAuditEvent({
     actorUid: adminUser.uid,
@@ -896,7 +1359,9 @@ export function subscribeMadrasaCourses(onData: (list: MadrasaCourse[]) => void)
     (snap) => {
       onData(snap.docs.map((d) => d.data() as MadrasaCourse));
     },
-    (err) => console.error('Courses listener error:', err)
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, 'courses');
+    }
   );
 }
 
@@ -914,6 +1379,92 @@ export function subscribeSafeguardingPolicy(onData: (policy: SafeguardingPolicy)
   );
 }
 
+export function subscribeFeeSettings(onData: (settings: AcademyFeeSettings) => void): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'system_settings', 'fee_settings'),
+    (snap) => {
+      if (snap.exists()) {
+        const raw = snap.data() as Partial<AcademyFeeSettings>;
+        onData({
+          ...DEFAULT_FEE_SETTINGS,
+          ...raw,
+          courseMonthlyFees: {
+            ...DEFAULT_FEE_SETTINGS.courseMonthlyFees,
+            ...(raw.courseMonthlyFees || {}),
+          },
+        });
+      } else {
+        onData(DEFAULT_FEE_SETTINGS);
+      }
+    },
+    () => onData(DEFAULT_FEE_SETTINGS)
+  );
+}
+
+export async function getFeeSettingsOnce(): Promise<AcademyFeeSettings> {
+  try {
+    const snap = await getDoc(doc(db, 'system_settings', 'fee_settings'));
+    if (snap.exists()) {
+      const raw = snap.data() as Partial<AcademyFeeSettings>;
+      return {
+        ...DEFAULT_FEE_SETTINGS,
+        ...raw,
+        courseMonthlyFees: {
+          ...DEFAULT_FEE_SETTINGS.courseMonthlyFees,
+          ...(raw.courseMonthlyFees || {}),
+        },
+      };
+    }
+  } catch {
+    // Fall back safely to default fee settings
+  }
+  return DEFAULT_FEE_SETTINGS;
+}
+
+export async function saveAcademyFeeSettings(
+  admin: MadrasaUser,
+  settings: AcademyFeeSettings
+): Promise<void> {
+  const cleanCourseFees: Record<string, number> = {};
+  for (const [k, v] of Object.entries(settings.courseMonthlyFees || {})) {
+    if (k && Number.isFinite(Number(v))) {
+      cleanCourseFees[k] = Math.max(0, Math.min(100000, Math.round(Number(v))));
+    }
+  }
+
+  const cleanSettings: AcademyFeeSettings = {
+    admissionFeeInr: Math.max(0, Math.min(100000, Math.round(Number(settings.admissionFeeInr ?? 500)))),
+    defaultMonthlyTuitionFeeInr: Math.max(
+      0,
+      Math.min(100000, Math.round(Number(settings.defaultMonthlyTuitionFeeInr ?? 1200)))
+    ),
+    booksFeeInr: Math.max(0, Math.min(100000, Math.round(Number(settings.booksFeeInr ?? 0)))),
+    additionalFeeInr: Math.max(0, Math.min(100000, Math.round(Number(settings.additionalFeeInr ?? 0)))),
+    additionalFeeLabel: clampStr(settings.additionalFeeLabel || 'Annual Exam / Activity Fee', 120),
+    defaultDiscountInr: Math.max(0, Math.min(100000, Math.round(Number(settings.defaultDiscountInr ?? 0)))),
+    courseMonthlyFees: cleanCourseFees,
+    upiId: clampStr(settings.upiId || DEFAULT_FEE_SETTINGS.upiId, 120),
+    upiPayeeName: clampStr(settings.upiPayeeName || DEFAULT_FEE_SETTINGS.upiPayeeName, 120),
+    monthlyBillingDay: Math.max(1, Math.min(28, Math.round(Number(settings.monthlyBillingDay ?? 5)))),
+    gracePeriodDays: Math.max(0, Math.min(60, Math.round(Number(settings.gracePeriodDays ?? 5)))),
+    razorpayQrEnabled: settings.razorpayQrEnabled !== false,
+    updatedByUid: admin.uid,
+    updatedByName: clampStr(admin.displayName, 120),
+    updatedAt: serverTimestamp(),
+  };
+
+  await setDoc(doc(db, 'system_settings', 'fee_settings'), cleanSettings);
+  await logAuditEvent({
+    actorUid: admin.uid,
+    actorEmail: admin.email,
+    actorRole: admin.role,
+    action: 'FEE_SETTINGS_UPDATED',
+    targetType: 'system_settings',
+    targetId: 'fee_settings',
+    summary: `Updated Academy Fee Settings: Admission INR ${cleanSettings.admissionFeeInr}, Default Monthly INR ${cleanSettings.defaultMonthlyTuitionFeeInr}, Books INR ${cleanSettings.booksFeeInr}, UPI ${cleanSettings.upiId}`,
+  });
+}
+
 // ---------------- PUBLIC ADMISSION & CERTIFICATE VERIFICATION ----------------
 
 export async function submitAdmissionApplication(
@@ -922,22 +1473,86 @@ export async function submitAdmissionApplication(
     'id' | 'applicationNumber' | 'status' | 'createdAt' | 'updatedAt'
   >
 ): Promise<{ admissionId: string; applicationNumber: string }> {
+  const studentName = clampStr(input.studentName, MADRASA_LIMITS.nameMax);
+  const parentName = clampStr(input.parentName, MADRASA_LIMITS.nameMax);
+  const mobile = clampStr(input.mobile, MADRASA_LIMITS.phoneMax);
+  const email = clampStr((input.email || '').toLowerCase(), MADRASA_LIMITS.emailMax);
+  const courseId = (input.courseId || '').trim();
+  const courseTitle = clampStr(input.courseTitle, 160);
+  const resolvedLiveSettings =
+    typeof input.admissionFeeInr === 'number' && Number.isFinite(input.admissionFeeInr)
+      ? null
+      : await getFeeSettingsOnce();
+  const admissionFeeInr =
+    typeof input.admissionFeeInr === 'number' && Number.isFinite(input.admissionFeeInr)
+      ? Math.max(0, Math.min(100000, input.admissionFeeInr))
+      : Math.max(0, Math.min(100000, resolvedLiveSettings?.admissionFeeInr ?? DEFAULT_FEE_SETTINGS.admissionFeeInr));
+
+  if (studentName.length < 2) {
+    throw new Error('Student full name must be at least 2 characters.');
+  }
+  if (parentName.length < 2) {
+    throw new Error('Parent / Guardian name must be at least 2 characters.');
+  }
+  if (mobile.length < 5) {
+    throw new Error('Mobile number must be at least 5 characters.');
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('Please enter a valid student login email address.');
+  }
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(courseId) || courseTitle.length < 2) {
+    throw new Error('Please select a valid course before submitting.');
+  }
+  if (input.parentConsent !== true) {
+    throw new Error('Parent / Guardian consent is required before submitting.');
+  }
+
+  const currentAuthUid = auth.currentUser?.uid || '';
+  const requestedUid = (input.submittedByUid || '').trim();
+  const resolvedSubmittedByUid = requestedUid || currentAuthUid;
+  if (resolvedSubmittedByUid && !/^[a-zA-Z0-9_-]{1,128}$/.test(resolvedSubmittedByUid)) {
+    throw new Error('Invalid parent account UID. Please sign in again.');
+  }
+
   const rand = Math.floor(100000 + Math.random() * 899999);
   const applicationNumber = `DQA-2026-${rand}`;
   const admissionId = sanitizeId(`adm-${Date.now()}-${rand}`);
 
+  const cleanPhotoUrl = clampStr(input.photoUrl, 1200);
+  const cleanDocUrl = clampStr(input.documentUrl, 1200);
+  const resolvedGender: GenderType = input.gender === 'female' ? 'female' : 'male';
+  const resolvedTeacherPref: GenderType =
+    input.teacherGenderPref === 'female'
+      ? 'female'
+      : input.teacherGenderPref === 'male'
+        ? 'male'
+        : resolvedGender;
+
   const payload: AdmissionApplication = {
-    ...input,
     id: admissionId,
     applicationNumber,
-    studentName: clampStr(input.studentName, MADRASA_LIMITS.nameMax),
+    studentName,
     arabicName: clampStr(input.arabicName, MADRASA_LIMITS.arabicNameMax),
-    parentName: clampStr(input.parentName, MADRASA_LIMITS.nameMax),
-    mobile: clampStr(input.mobile, MADRASA_LIMITS.phoneMax),
-    whatsapp: clampStr(input.whatsapp || input.mobile, MADRASA_LIMITS.phoneMax),
-    email: clampStr(input.email.toLowerCase(), MADRASA_LIMITS.emailMax),
+    dateOfBirth: clampStr(input.dateOfBirth, 20),
+    gender: resolvedGender,
+    parentName,
+    mobile,
+    whatsapp: clampStr(input.whatsapp || mobile, MADRASA_LIMITS.phoneMax),
+    email,
     address: clampStr(input.address, MADRASA_LIMITS.addressMax),
+    previousEducation: clampStr(input.previousEducation, 160),
+    quranExperience: clampStr(input.quranExperience, 120),
+    courseId,
+    courseTitle,
+    preferredLanguage: clampStr(input.preferredLanguage, 60),
+    preferredTiming: clampStr(input.preferredTiming, 80),
+    teacherGenderPref: resolvedTeacherPref,
+    ...(cleanPhotoUrl ? { photoUrl: cleanPhotoUrl } : {}),
+    ...(cleanDocUrl ? { documentUrl: cleanDocUrl } : {}),
+    parentConsent: true,
     status: 'pending',
+    admissionFeeInr,
+    ...(resolvedSubmittedByUid ? { submittedByUid: resolvedSubmittedByUid } : {}),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -954,21 +1569,131 @@ export async function submitAdmissionApplication(
   const batch = writeBatch(db);
   batch.set(doc(db, 'admissions', admissionId), payload);
   batch.set(doc(db, 'admission_tracking', applicationNumber), trackingPayload);
-  await batch.commit();
+
+  if (currentAuthUid) {
+    const notifId = sanitizeId(`notif-adm-${Date.now()}-${rand}`);
+    const adminNotification: MadrasaNotification = {
+      id: notifId,
+      targetUid: 'admin-admissions',
+      title: clampStr(`New Admission: ${payload.studentName}`, 160),
+      message: clampStr(
+        `${applicationNumber} · ${payload.courseTitle} (${
+          payload.gender === 'female' ? 'Girl' : 'Boy'
+        }) · Parent: ${payload.parentName} (${payload.mobile})`,
+        800
+      ),
+      category: 'admission',
+      isRead: false,
+      linkTab: 'admissions',
+      createdAt: serverTimestamp(),
+    };
+    batch.set(doc(db, 'notifications', notifId), adminNotification);
+  }
+
+  try {
+    await Promise.race([
+      batch.commit(),
+      new Promise<never>((_, reject) =>
+        window.setTimeout(
+          () => reject(new Error('Admission save timed out after 20 seconds. Please check your internet connection and retry.')),
+          20000
+        )
+      ),
+    ]);
+  } catch (err) {
+    logFirestoreError(err, OperationType.CREATE, `admissions/${admissionId}`);
+    throw err instanceof Error
+      ? err
+      : new Error('Unable to save admission application to Firestore.');
+  }
 
   return { admissionId, applicationNumber };
 }
 
+export async function resubmitCorrectionAdmission(input: {
+  admission: AdmissionApplication;
+  updates: Partial<
+    Pick<
+      AdmissionApplication,
+      | 'studentName'
+      | 'arabicName'
+      | 'dateOfBirth'
+      | 'gender'
+      | 'parentName'
+      | 'mobile'
+      | 'whatsapp'
+      | 'email'
+      | 'address'
+      | 'previousEducation'
+      | 'quranExperience'
+      | 'courseId'
+      | 'courseTitle'
+      | 'preferredLanguage'
+      | 'preferredTiming'
+      | 'teacherGenderPref'
+      | 'photoUrl'
+      | 'documentUrl'
+    >
+  >;
+}): Promise<void> {
+  const { admission, updates } = input;
+  const studentName = clampStr(updates.studentName ?? admission.studentName, MADRASA_LIMITS.nameMax);
+  const parentName = clampStr(updates.parentName ?? admission.parentName, MADRASA_LIMITS.nameMax);
+  const mobile = clampStr(updates.mobile ?? admission.mobile, MADRASA_LIMITS.phoneMax);
+  const email = clampStr((updates.email ?? admission.email).toLowerCase(), MADRASA_LIMITS.emailMax);
+  if (studentName.length < 2 || parentName.length < 2 || mobile.length < 5) {
+    throw new Error('Please fill valid student name, parent name, and mobile number.');
+  }
+  const admRef = doc(db, 'admissions', admission.id);
+  try {
+    await updateDoc(admRef, {
+      studentName,
+      arabicName: clampStr(updates.arabicName ?? admission.arabicName, MADRASA_LIMITS.arabicNameMax),
+      dateOfBirth: clampStr(updates.dateOfBirth ?? admission.dateOfBirth, 20),
+      gender: updates.gender ?? admission.gender,
+      parentName,
+      mobile,
+      whatsapp: clampStr(updates.whatsapp ?? admission.whatsapp ?? mobile, MADRASA_LIMITS.phoneMax),
+      email,
+      address: clampStr(updates.address ?? admission.address, MADRASA_LIMITS.addressMax),
+      previousEducation: clampStr(updates.previousEducation ?? admission.previousEducation, 160),
+      quranExperience: clampStr(updates.quranExperience ?? admission.quranExperience, 120),
+      courseId: updates.courseId ?? admission.courseId,
+      courseTitle: clampStr(updates.courseTitle ?? admission.courseTitle, 160),
+      preferredLanguage: clampStr(updates.preferredLanguage ?? admission.preferredLanguage, 60),
+      preferredTiming: clampStr(updates.preferredTiming ?? admission.preferredTiming, 80),
+      teacherGenderPref: updates.teacherGenderPref ?? admission.teacherGenderPref,
+      ...(updates.photoUrl ? { photoUrl: clampStr(updates.photoUrl, 1200) } : {}),
+      ...(updates.documentUrl ? { documentUrl: clampStr(updates.documentUrl, 1200) } : {}),
+      parentConsent: true,
+      status: 'pending',
+      updatedAt: serverTimestamp(),
+    });
+    if (auth.currentUser) {
+      await sendInAppNotification({
+        targetUid: 'admin-admissions',
+        title: `Correction Resubmitted: ${studentName}`,
+        message: `${admission.applicationNumber} was updated and resubmitted by ${parentName} (${mobile}).`,
+        category: 'admission',
+        linkTab: 'admissions',
+      });
+    }
+  } catch (err) {
+    logFirestoreError(err, OperationType.UPDATE, `admissions/${admission.id}`);
+    throw err instanceof Error ? err : new Error('Unable to resubmit corrected application.');
+  }
+}
+
 export async function lookupAdmissionStatus(applicationNumber: string): Promise<AdmissionTracking | null> {
   const clean = applicationNumber.trim().toUpperCase();
-  if (!clean) return null;
+  if (!clean || !/^[A-Z0-9_-]{1,128}$/.test(clean)) return null;
   const snap = await getDoc(doc(db, 'admission_tracking', clean));
   return snap.exists() ? (snap.data() as AdmissionTracking) : null;
 }
 
 export async function verifyCertificatePublic(certNumber: string): Promise<CertificateRecord | null> {
   const clean = certNumber.trim().toUpperCase();
-  if (!clean) return null;
+  if (!clean || !/^[A-Z0-9_-]{1,128}$/.test(clean)) return null;
   const snap = await getDoc(doc(db, 'certificate_verifications', clean));
   return snap.exists() ? (snap.data() as CertificateRecord) : null;
 }
@@ -978,35 +1703,64 @@ export async function verifyCertificatePublic(certNumber: string): Promise<Certi
 export async function reviewAdmissionApplication(input: {
   admin: MadrasaUser;
   admission: AdmissionApplication;
-  decision: 'approved' | 'rejected' | 'correction_requested';
+  decision: 'approved' | 'rejected' | 'cancelled' | 'correction_requested';
   adminNotes: string;
   batch?: MadrasaBatch | null;
   existingUsers: MadrasaUser[];
-}): Promise<{ studentCode?: string }> {
+}): Promise<{ studentCode?: string; feeId?: string; admissionFeeInr?: number }> {
   const { admin, admission, decision, adminNotes, batch, existingUsers } = input;
   const admRef = doc(db, 'admissions', admission.id);
   const trackRef = doc(db, 'admission_tracking', admission.applicationNumber);
 
   if (decision !== 'approved') {
+    const cleanRemarks = clampStr(
+      adminNotes ||
+        (decision === 'rejected'
+          ? 'Application rejected by Administration.'
+          : decision === 'cancelled'
+            ? 'Application cancelled by Administration.'
+            : 'Please review Admin remarks and update your application.'),
+      500
+    );
     const wb = writeBatch(db);
     wb.update(admRef, {
       status: decision,
       adminNotes: clampStr(adminNotes, 500),
+      ...(decision === 'cancelled' ? { cancelledReason: cleanRemarks, studentActivated: false } : {}),
       updatedAt: serverTimestamp(),
     });
-    wb.update(trackRef, {
-      status: decision,
-      remarks: clampStr(adminNotes || `Application marked as ${decision}`, 500),
-      updatedAt: serverTimestamp(),
-    });
-    await wb.commit();
+    wb.set(
+      trackRef,
+      {
+        applicationNumber: admission.applicationNumber,
+        studentName: clampStr(admission.studentName, 120),
+        courseTitle: clampStr(admission.courseTitle, 160),
+        status: decision,
+        remarks: cleanRemarks,
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true }
+    );
+    try {
+      await wb.commit();
+    } catch (err) {
+      logFirestoreError(err, OperationType.UPDATE, `admissions/${admission.id}`);
+      throw err instanceof Error ? err : new Error('Unable to save admission review decision.');
+    }
 
     if (admission.submittedByUid) {
       await sendInAppNotification({
         targetUid: admission.submittedByUid,
-        title: `Admission ${decision === 'rejected' ? 'Rejected' : 'Correction Requested'}`,
-        message: `${admission.applicationNumber} (${admission.studentName}): ${adminNotes || decision}`,
+        title: `Admission ${
+          decision === 'rejected'
+            ? 'Rejected'
+            : decision === 'cancelled'
+              ? 'Cancelled'
+              : 'Correction Requested'
+        }`,
+        message: `${admission.applicationNumber} (${admission.studentName}): ${cleanRemarks}`,
         category: 'admission',
+        linkTab: 'admissions',
       });
     }
     await logAuditEvent({
@@ -1021,16 +1775,34 @@ export async function reviewAdmissionApplication(input: {
     return {};
   }
 
-  // APPROVED WORKFLOW:
-  const studentCode = `DQA-STU-${Date.now().toString().slice(-5)}`;
+  // APPROVED WORKFLOW (forward-pricing uses live Admin Fee Settings; Student activation strictly locked until fee paid/verified):
+  const liveFeeSettings = await getFeeSettingsOnce();
+  const admissionFeeAmount = Math.max(
+    0,
+    Math.round(
+      typeof liveFeeSettings.admissionFeeInr === 'number' && Number.isFinite(liveFeeSettings.admissionFeeInr)
+        ? liveFeeSettings.admissionFeeInr
+        : admission.admissionFeeInr ?? DEFAULT_FEE_SETTINGS.admissionFeeInr
+    )
+  );
+  const isZeroFee = admissionFeeAmount === 0;
+  const feeId = sanitizeId(`fee-adm-${admission.id}`);
+
+  const studentCode =
+    admission.assignedStudentCode || `DQA-STU-${Date.now().toString().slice(-5)}`;
   const emailLower = admission.email.trim().toLowerCase();
-  const matchedExistingUser = existingUsers.find((u) => u.email.toLowerCase() === emailLower);
+  const matchedExistingUser = existingUsers.find(
+    (u) =>
+      u.email.toLowerCase() === emailLower &&
+      u.uid !== admission.submittedByUid &&
+      (u.role === 'male_student' || u.role === 'female_student')
+  );
 
   const studentRole: UserRole =
     admission.gender === 'female' ? 'female_student' : 'male_student';
 
   const studentUid = matchedExistingUser?.uid || `stu-${admission.id.slice(0, 24)}`;
-  const parentUid = admission.submittedByUid || matchedExistingUser?.uid || '';
+  const parentUid = admission.submittedByUid || '';
 
   const matchedBatch =
     batch ||
@@ -1053,30 +1825,52 @@ export async function reviewAdmissionApplication(input: {
   const wb = writeBatch(db);
   wb.update(admRef, {
     status: 'approved',
-    adminNotes: clampStr(adminNotes || 'Approved and enrolled.', 500),
+    adminNotes: clampStr(
+      adminNotes ||
+        (isZeroFee
+          ? 'Approved and ready for Student Portal activation.'
+          : `Approved! Complete ₹${admissionFeeAmount} admission fee QR payment to unlock Student Portal activation.`),
+      500
+    ),
     assignedStudentCode: studentCode,
+    admissionFeeInr: admissionFeeAmount,
+    admissionFeeId: feeId,
+    admissionFeeStatus: isZeroFee ? 'paid' : 'pending',
+    studentActivated: isZeroFee,
+    ...(isZeroFee ? { activatedAt: serverTimestamp() } : {}),
     ...(matchedBatch
       ? { assignedBatchId: matchedBatch.id, assignedTeacherUid: matchedBatch.teacherUid }
       : {}),
     updatedAt: serverTimestamp(),
   });
-  wb.update(trackRef, {
-    status: 'approved',
-    assignedStudentCode: studentCode,
-    remarks: clampStr(
-      adminNotes ||
-        `Approved! Student ID: ${studentCode}${
-          matchedBatch ? ` · Batch: ${matchedBatch.name}` : ''
-        }`,
-      500
-    ),
-    updatedAt: serverTimestamp(),
-  });
+  wb.set(
+    trackRef,
+    {
+      applicationNumber: admission.applicationNumber,
+      studentName: clampStr(admission.studentName, 120),
+      courseTitle: clampStr(admission.courseTitle, 160),
+      status: 'approved',
+      assignedStudentCode: studentCode,
+      remarks: clampStr(
+        adminNotes ||
+          `Approved! Student ID: ${studentCode}${
+            matchedBatch ? ` · Batch: ${matchedBatch.name}` : ''
+          }${isZeroFee ? '' : ` · Admission Fee: ₹${admissionFeeAmount} pending`}`,
+        500
+      ),
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
 
   if (matchedExistingUser) {
     wb.update(doc(db, 'users', matchedExistingUser.uid), {
       studentCode,
       currentCourseId: admission.courseId,
+      admissionId: admission.id,
+      admissionFeeId: feeId,
+      studentActivated: isZeroFee,
+      ...(isZeroFee ? { activatedAt: serverTimestamp() } : {}),
       ...(matchedBatch
         ? {
             assignedBatchIds: arrayUnion(matchedBatch.id),
@@ -1087,7 +1881,7 @@ export async function reviewAdmissionApplication(input: {
       ...(parentUid && parentUid !== matchedExistingUser.uid
         ? {
             linkedParentUids: arrayUnion(parentUid),
-            ...(parentNameResolved ? { linkedParentNames: arrayUnion(parentNameResolved) } : {}),
+            ...(parentNameResolved ? { linkedParentNames: arrayUnion(clampStr(parentNameResolved, 120)) } : {}),
           }
         : {}),
       updatedAt: serverTimestamp(),
@@ -1096,29 +1890,32 @@ export async function reviewAdmissionApplication(input: {
     // Create pre-provisioned account record for instant claim & UID reconciliation upon student sign-in
     wb.set(doc(db, 'provisioned_accounts', emailLower), {
       email: emailLower,
-      displayName: admission.studentName,
-      arabicName: admission.arabicName || '',
-      phone: admission.mobile,
-      whatsapp: admission.whatsapp,
-      address: admission.address,
-      dateOfBirth: admission.dateOfBirth,
+      displayName: clampStr(admission.studentName, 120),
+      arabicName: clampStr(admission.arabicName || '', 120),
+      phone: clampStr(admission.mobile, 30),
+      whatsapp: clampStr(admission.whatsapp || admission.mobile, 30),
+      address: clampStr(admission.address, 320),
+      dateOfBirth: clampStr(admission.dateOfBirth, 20),
       gender: admission.gender,
       role: studentRole,
       studentCode,
       placeholderStudentUid: studentUid,
       admissionId: admission.id,
+      admissionFeeId: feeId,
+      studentActivated: isZeroFee,
+      ...(isZeroFee ? { activatedAt: serverTimestamp() } : {}),
       currentCourseId: admission.courseId,
       assignedBatchIds: matchedBatch ? [matchedBatch.id] : [],
       assignedTeacherUid: matchedBatch?.teacherUid || '',
       assignedTeacherName: matchedBatch?.teacherName || '',
       linkedParentUids: parentUid ? [parentUid] : [],
-      linkedParentNames: parentUid && parentNameResolved ? [parentNameResolved] : [],
+      linkedParentNames: parentUid && parentNameResolved ? [clampStr(parentNameResolved, 120)] : [],
       updatedAt: serverTimestamp(),
     });
   }
 
   // If parent submitted while signed in, link child UID onto parent user profile
-  if (parentUid && parentUser) {
+  if (parentUid && parentUser && parentUid !== studentUid) {
     wb.update(doc(db, 'users', parentUid), {
       linkedStudentIds: arrayUnion(studentUid),
       updatedAt: serverTimestamp(),
@@ -1134,27 +1931,27 @@ export async function reviewAdmissionApplication(input: {
     });
   }
 
-  // Generate Admission Fee Invoice
-  const feeId = sanitizeId(`fee-adm-${admission.id}`);
+  // Generate Admission Fee Invoice linked to this admission
   const dueDate = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
   const feeDoc: FeeRecord = {
     id: feeId,
     studentUid,
-    studentName: admission.studentName,
+    studentName: clampStr(admission.studentName, 120),
     ...(parentUid ? { parentUid, linkedParentUids: [parentUid] } : {}),
     ...(matchedBatch?.teacherUid ? { teacherUid: matchedBatch.teacherUid } : {}),
+    admissionId: admission.id,
     courseId: admission.courseId,
-    courseTitle: admission.courseTitle,
+    courseTitle: clampStr(admission.courseTitle, 160),
     feeType: 'admission',
     billingMonth: 'Admission 2026',
-    baseAmountInr: admission.admissionFeeInr,
+    baseAmountInr: admissionFeeAmount,
     discountInr: 0,
     lateFeeInr: 0,
-    totalAmountInr: admission.admissionFeeInr,
+    totalAmountInr: admissionFeeAmount,
     paidAmountInr: 0,
     dueDate,
-    status: admission.admissionFeeInr === 0 ? 'paid' : 'pending',
-    notes: `Generated automatically upon admission approval (${admission.applicationNumber})`,
+    status: isZeroFee ? 'paid' : 'pending',
+    notes: `Admission Fee Invoice (${admission.applicationNumber})`,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
@@ -1165,10 +1962,10 @@ export async function reviewAdmissionApplication(input: {
   const progressDoc: StudentProgressRecord & { linkedParentUids?: string[] } = {
     id: progId,
     studentUid,
-    studentName: admission.studentName,
+    studentName: clampStr(admission.studentName, 120),
     ...(parentUid ? { linkedParentUids: [parentUid] } : {}),
     courseId: admission.courseId,
-    courseTitle: admission.courseTitle,
+    courseTitle: clampStr(admission.courseTitle, 160),
     teacherUid: matchedBatch?.teacherUid || admin.uid,
     currentLesson: 'Lesson 01 · Orientation & Assessment',
     completedLessonsCount: 0,
@@ -1183,17 +1980,22 @@ export async function reviewAdmissionApplication(input: {
   };
   wb.set(doc(db, 'student_progress', progId), progressDoc);
 
-  await wb.commit();
+  try {
+    await wb.commit();
+  } catch (err) {
+    logFirestoreError(err, OperationType.UPDATE, `admissions/${admission.id}`);
+    throw err instanceof Error ? err : new Error('Unable to approve admission application.');
+  }
 
   if (parentUid) {
     await sendInAppNotification({
       targetUid: parentUid,
-      title: 'Admission Approved — Welcome to Darul Quran Academy',
-      message: `${admission.studentName} (${studentCode}) has been admitted to ${admission.courseTitle}${
-        matchedBatch ? ` (${matchedBatch.name} · Ustadh/a ${matchedBatch.teacherName})` : ''
-      }. Admission fee invoice generated.`,
+      title: 'Admission Approved — Complete Fee Payment to Activate Student Portal',
+      message: isZeroFee
+        ? `${admission.studentName} (${studentCode}) has been admitted to ${admission.courseTitle}. You can now activate the Student Portal link.`
+        : `${admission.studentName} (${studentCode}) is approved for ${admission.courseTitle}. Please scan the ₹${admissionFeeAmount} UPI QR in Parent Portal to pay the Admission Fee and unlock Student Portal activation.`,
       category: 'admission',
-      linkTab: 'fees',
+      linkTab: 'admissions',
     });
   }
   if (matchedBatch?.teacherUid) {
@@ -1212,10 +2014,10 @@ export async function reviewAdmissionApplication(input: {
     action: 'ADMISSION_APPROVED',
     targetType: 'admissions',
     targetId: admission.id,
-    summary: `Approved ${admission.applicationNumber} -> Student ID ${studentCode}`,
+    summary: `Approved ${admission.applicationNumber} -> Student ID ${studentCode} (Admission Fee ₹${admissionFeeAmount})`,
   });
 
-  return { studentCode };
+  return { studentCode, feeId, admissionFeeInr: admissionFeeAmount };
 }
 
 export async function linkParentAndStudentFull(input: {
@@ -1843,7 +2645,9 @@ export function subscribeCollectionAll<T>(
   return onSnapshot(
     collection(db, collectionName),
     (snap) => onData(snap.docs.map((d) => d.data() as T)),
-    (err) => console.error(`Subscription error (${collectionName}):`, err)
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, collectionName);
+    }
   );
 }
 
@@ -1858,7 +2662,9 @@ export function subscribeWhere<T>(
   return onSnapshot(
     q,
     (snap) => onData(snap.docs.map((d) => d.data() as T)),
-    (err) => console.error(`Query subscription error (${collectionName}):`, err)
+    (err) => {
+      logFirestoreError(err, OperationType.LIST, collectionName);
+    }
   );
 }
 
@@ -1877,28 +2683,48 @@ export async function markBatchAttendance(input: {
     notes?: string;
   }>;
 }): Promise<void> {
+  const existingSnaps = await Promise.all(
+    input.entries.map((item) => {
+      const id = sanitizeId(`att-${input.batch.id.slice(0, 20)}-${input.date}-${item.studentUid.slice(0, 20)}`);
+      return getDoc(doc(db, 'attendance', id)).catch(() => null);
+    })
+  );
+
   const wb = writeBatch(db);
-  for (const item of input.entries) {
+  input.entries.forEach((item, idx) => {
     const id = sanitizeId(`att-${input.batch.id.slice(0, 20)}-${input.date}-${item.studentUid.slice(0, 20)}`);
-    const rec: AttendanceRecord & { parentUid?: string; linkedParentUids?: string[] } = {
-      id,
-      date: input.date,
-      batchId: input.batch.id,
-      batchName: input.batch.name,
-      courseId: input.batch.courseId,
-      studentUid: item.studentUid,
-      studentName: item.studentName,
-      ...(item.parentUid ? { parentUid: item.parentUid } : {}),
-      ...(item.linkedParentUids?.length ? { linkedParentUids: item.linkedParentUids } : {}),
-      teacherUid: input.teacher.uid,
-      status: item.status,
-      notes: clampStr(item.notes || '', 240),
-      correctedByAdmin: false,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-    wb.set(doc(db, 'attendance', id), rec);
-  }
+    const attRef = doc(db, 'attendance', id);
+    const existingSnap = existingSnaps[idx];
+    if (existingSnap && existingSnap.exists()) {
+      wb.update(attRef, {
+        status: item.status,
+        notes: clampStr(item.notes || '', 240),
+        teacherUid: input.teacher.uid,
+        ...(item.parentUid ? { parentUid: item.parentUid } : {}),
+        ...(item.linkedParentUids?.length ? { linkedParentUids: item.linkedParentUids } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const rec: AttendanceRecord & { parentUid?: string; linkedParentUids?: string[] } = {
+        id,
+        date: input.date,
+        batchId: input.batch.id,
+        batchName: input.batch.name,
+        courseId: input.batch.courseId,
+        studentUid: item.studentUid,
+        studentName: item.studentName,
+        ...(item.parentUid ? { parentUid: item.parentUid } : {}),
+        ...(item.linkedParentUids?.length ? { linkedParentUids: item.linkedParentUids } : {}),
+        teacherUid: input.teacher.uid,
+        status: item.status,
+        notes: clampStr(item.notes || '', 240),
+        correctedByAdmin: false,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      wb.set(attRef, rec);
+    }
+  });
   await wb.commit();
 
   for (const item of input.entries) {
@@ -2107,6 +2933,60 @@ export async function gradeHomeworkSubmission(input: {
   }
 }
 
+export function computeEffectiveFeeStatus(
+  fee: FeeRecord,
+  gracePeriodDays = 5
+): FeeRecord['status'] {
+  if (
+    isFeeSettledStatus(fee.status) ||
+    fee.status === 'refunded' ||
+    fee.status === 'payment_initiated'
+  ) {
+    return fee.status;
+  }
+  const balance = Math.max(0, Number(fee.totalAmountInr || 0) - Number(fee.paidAmountInr || 0));
+  if (balance <= 0) return fee.status;
+
+  if (fee.dueDate && /^\d{4}-\d{2}-\d{2}$/.test(fee.dueDate)) {
+    const dueMs = Date.parse(`${fee.dueDate}T23:59:59Z`);
+    if (!Number.isNaN(dueMs) && Date.now() > dueMs + Math.max(0, gracePeriodDays) * 86400000) {
+      return 'overdue';
+    }
+  }
+  return fee.status;
+}
+
+export async function syncOverdueFeeStatuses(
+  admin: MadrasaUser,
+  fees: FeeRecord[],
+  gracePeriodDays = 5
+): Promise<number> {
+  const candidates = fees.filter(
+    (f) =>
+      (f.status === 'pending' || f.status === 'unpaid' || f.status === 'partial') &&
+      computeEffectiveFeeStatus(f, gracePeriodDays) === 'overdue'
+  );
+  if (candidates.length === 0) return 0;
+  const wb = writeBatch(db);
+  for (const fee of candidates.slice(0, 400)) {
+    wb.update(doc(db, 'fee_records', fee.id), {
+      status: 'overdue',
+      updatedAt: serverTimestamp(),
+    });
+  }
+  await wb.commit();
+  await logAuditEvent({
+    actorUid: admin.uid,
+    actorEmail: admin.email,
+    actorRole: admin.role,
+    action: 'OVERDUE_FEES_SYNCED',
+    targetType: 'fee_records',
+    targetId: 'batch-sync',
+    summary: `Marked ${candidates.length} unpaid invoice(s) past due + ${gracePeriodDays}d grace period as overdue.`,
+  });
+  return candidates.length;
+}
+
 export async function generateMonthlyFeesForStudents(input: {
   admin: MadrasaUser;
   billingMonth: string;
@@ -2114,7 +2994,11 @@ export async function generateMonthlyFeesForStudents(input: {
   students: MadrasaUser[];
   courses: MadrasaCourse[];
   discountInr?: number;
+  feeSettings?: AcademyFeeSettings;
+  includeBooksFee?: boolean;
+  includeAdditionalFee?: boolean;
 }): Promise<number> {
+  const settings = input.feeSettings || (await getFeeSettingsOnce());
   const wb = writeBatch(db);
   let createdCount = 0;
 
@@ -2124,9 +3008,25 @@ export async function generateMonthlyFeesForStudents(input: {
     if (!course) continue;
 
     const feeId = sanitizeId(`fee-${stu.uid.slice(0, 14)}-${input.billingMonth}`);
-    const base = course.monthlyFeeInr;
-    const discount = Math.min(base, Math.max(0, input.discountInr || 0));
-    const total = Math.max(0, base - discount);
+    const base = Math.max(
+      0,
+      Math.round(
+        settings.courseMonthlyFees?.[course.id] ??
+          course.monthlyFeeInr ??
+          settings.defaultMonthlyTuitionFeeInr ??
+          0
+      )
+    );
+    const booksFeeInr = input.includeBooksFee ? Math.max(0, Math.round(settings.booksFeeInr || 0)) : 0;
+    const additionalFeeInr = input.includeAdditionalFee
+      ? Math.max(0, Math.round(settings.additionalFeeInr || 0))
+      : 0;
+    const subtotal = base + booksFeeInr + additionalFeeInr;
+    const discount = Math.min(
+      subtotal,
+      Math.max(0, Math.round(input.discountInr ?? settings.defaultDiscountInr ?? 0))
+    );
+    const total = Math.max(0, subtotal - discount);
     const parentUid = stu.linkedParentUids?.[0] || '';
     const linkedParents = Array.isArray(stu.linkedParentUids) ? stu.linkedParentUids.filter(Boolean) : [];
 
@@ -2142,6 +3042,13 @@ export async function generateMonthlyFeesForStudents(input: {
       feeType: 'monthly',
       billingMonth: input.billingMonth,
       baseAmountInr: base,
+      ...(booksFeeInr > 0 ? { booksFeeInr } : {}),
+      ...(additionalFeeInr > 0
+        ? {
+            additionalFeeInr,
+            additionalFeeLabel: settings.additionalFeeLabel || 'Additional Fee',
+          }
+        : {}),
       discountInr: discount,
       lateFeeInr: 0,
       totalAmountInr: total,
@@ -2164,7 +3071,7 @@ export async function generateMonthlyFeesForStudents(input: {
       action: 'MONTHLY_FEES_GENERATED',
       targetType: 'fee_records',
       targetId: input.billingMonth,
-      summary: `Generated ${createdCount} monthly fee invoices for ${input.billingMonth}`,
+      summary: `Generated ${createdCount} monthly fee invoices for ${input.billingMonth} (Due ${input.dueDate})`,
     });
   }
   return createdCount;
@@ -2178,17 +3085,25 @@ export async function recordCashFeePayment(input: {
 }): Promise<string> {
   const newPaid = Math.min(input.fee.totalAmountInr, (input.fee.paidAmountInr || 0) + input.amountPaidInr);
   const isSettled = newPaid >= input.fee.totalAmountInr;
-  const receiptNumber = input.fee.receiptNumber || `DQA-CASH-${Date.now().toString().slice(-6)}`;
+  const receiptNumber = input.fee.receiptNumber || `DQA-RCPT-${Date.now().toString().slice(-6)}`;
 
   await updateDoc(doc(db, 'fee_records', input.fee.id), {
     paidAmountInr: newPaid,
     status: isSettled ? 'paid' : 'partial',
     paymentMethod: 'cash',
+    transactionId: receiptNumber,
     receiptNumber,
     notes: clampStr(input.notes || 'Cash payment recorded by Academy Office.', 300),
     paidAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
+
+  if (isSettled && input.fee.feeType === 'admission' && input.fee.admissionId) {
+    await updateDoc(doc(db, 'admissions', input.fee.admissionId), {
+      admissionFeeStatus: 'paid',
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }
 
   await sendInAppNotification({
     targetUid: input.fee.studentUid,
@@ -2327,10 +3242,282 @@ export function resolveSessionTargetRecipients(input: {
   };
 }
 
+const PLACEHOLDER_ZOOM_IDS = new Set([
+  '81234567890',
+  '1234567890',
+  '12345678901',
+  '0000000000',
+  '00000000000',
+  '9999999999',
+  '99999999999',
+  '1111111111',
+  '11111111111',
+  '8888888888',
+  '88888888888',
+]);
+
+export function isPlaceholderZoomMeetingId(raw?: string): boolean {
+  const digits = (raw || '').replace(/\D/g, '');
+  if (!digits) return true;
+  if (PLACEHOLDER_ZOOM_IDS.has(digits)) return true;
+  if (/^(\d)\1{8,14}$/.test(digits)) return true;
+  return false;
+}
+
+export function parseZoomMeetingId(raw?: string): string {
+  const clean = (raw || '').trim();
+  if (/^[0-9]{9,15}$/.test(clean)) {
+    return isPlaceholderZoomMeetingId(clean) ? '' : clean;
+  }
+  const digitsMatch = clean.match(/\/j\/([0-9]{9,15})/i) || clean.match(/\b([0-9]{9,15})\b/);
+  const found = digitsMatch ? digitsMatch[1] : '';
+  return found && !isPlaceholderZoomMeetingId(found) ? found : '';
+}
+
+export async function repairLiveSessionRoom(
+  session: MadrasaLiveSession,
+  preferZoomApi = true
+): Promise<MadrasaLiveSession> {
+  if (!preferZoomApi) {
+    throw new Error(
+      'Zoom Server-to-Server API is required to generate a real Zoom meeting room. Please configure ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID, and ZOOM_CLIENT_SECRET.'
+    );
+  }
+
+  const token = await auth.currentUser?.getIdToken();
+  if (!token) {
+    throw new Error('Authentication required to create a live Zoom classroom.');
+  }
+
+  const startTimeIso =
+    session.scheduledDate && session.scheduledTime
+      ? `${session.scheduledDate}T${session.scheduledTime.slice(0, 5)}:00+05:30`
+      : undefined;
+
+  const apiRes = await fetch('/api/zoom/meetings', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      batchId: session.batchId,
+      topic: session.title || 'Live Sabak',
+      startTimeIso,
+      durationMinutes: session.durationMinutes || 45,
+      password: session.zoomPasscode || undefined,
+    }),
+  });
+  const json = (await apiRes.json().catch(() => ({}))) as {
+    meetingId?: string;
+    meetingNumber?: string;
+    zoomUuid?: string;
+    password?: string;
+    passcode?: string;
+    joinUrl?: string;
+    startUrl?: string;
+    error?: string;
+  };
+  const resolvedId = json.meetingNumber || json.meetingId || '';
+  if (!apiRes.ok || !resolvedId || isPlaceholderZoomMeetingId(resolvedId)) {
+    throw new Error(
+      json.error || 'Unable to create a Zoom meeting via Zoom Server-to-Server API.'
+    );
+  }
+
+  const zoomMeetingNumber = resolvedId;
+  const zoomUuid = json.zoomUuid || '';
+  const zoomPasscode = json.passcode || json.password || session.zoomPasscode || '';
+  const joinUrl = json.joinUrl || `https://zoom.us/j/${resolvedId}`;
+  const startUrl = json.startUrl || '';
+
+  await updateDoc(doc(db, 'live_sessions', session.id), {
+    zoomMeetingNumber,
+    ...(zoomUuid ? { zoomUuid } : {}),
+    ...(zoomPasscode ? { zoomPasscode } : {}),
+    meetingUrl: clampStr(joinUrl, 1200),
+    joinUrl: clampStr(joinUrl, 1200),
+    ...(startUrl ? { startUrl: clampStr(startUrl, 2000) } : {}),
+    meetingProvider: 'zoom',
+    updatedAt: serverTimestamp(),
+  });
+
+  return {
+    ...session,
+    zoomMeetingNumber,
+    ...(zoomUuid ? { zoomUuid } : {}),
+    ...(zoomPasscode ? { zoomPasscode } : {}),
+    meetingUrl: joinUrl,
+    joinUrl,
+    ...(startUrl ? { startUrl } : {}),
+    meetingProvider: 'zoom',
+  };
+}
+
+export interface SmsReminderRecipientPayload {
+  uid: string;
+  name: string;
+  role: 'student' | 'parent';
+  phone: string;
+}
+
+export function collectSessionSmsRecipients(
+  session: Pick<MadrasaLiveSession, 'allowedStudentUids' | 'targetStudentUids' | 'linkedParentUids'>,
+  usersList: MadrasaUser[]
+): SmsReminderRecipientPayload[] {
+  const byUid = new Map<string, SmsReminderRecipientPayload>();
+  const studentTargets = new Set(
+    (session.targetStudentUids && session.targetStudentUids.length > 0
+      ? session.targetStudentUids
+      : session.allowedStudentUids) || []
+  );
+  const parentTargets = new Set(session.linkedParentUids || []);
+
+  for (const u of usersList) {
+    const phone = (u.whatsapp || u.phone || '').trim();
+    if (!phone) continue;
+    const isParent = u.role === 'parent';
+    if (!isParent && studentTargets.has(u.uid)) {
+      byUid.set(u.uid, { uid: u.uid, name: u.displayName, role: 'student', phone });
+    } else if (
+      isParent &&
+      (parentTargets.has(u.uid) || (u.linkedStudentIds || []).some((sid) => studentTargets.has(sid)))
+    ) {
+      byUid.set(u.uid, { uid: u.uid, name: u.displayName, role: 'parent', phone });
+    }
+  }
+  return Array.from(byUid.values());
+}
+
+export async function registerLiveSessionForSmsReminder(
+  session: MadrasaLiveSession,
+  usersList: MadrasaUser[]
+): Promise<{
+  smsConfigured: boolean;
+  smsProvider: string;
+  reminderSent30Min: boolean;
+  reminderSentAt?: string | null;
+  reminderLastError?: string | null;
+} | null> {
+  try {
+    const token = await auth.currentUser?.getIdToken();
+    if (!token) return null;
+    const recipients = collectSessionSmsRecipients(session, usersList);
+    const res = await fetch('/api/sms/register-session', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        sessionId: session.id,
+        batchId: session.batchId,
+        batchName: session.batchName,
+        title: session.title,
+        teacherUid: session.teacherUid,
+        teacherName: session.teacherName,
+        scheduledDate: session.scheduledDate,
+        scheduledTime: session.scheduledTime,
+        zoomMeetingNumber: session.zoomMeetingNumber,
+        zoomPasscode: session.zoomPasscode,
+        joinUrl: session.joinUrl || session.meetingUrl,
+        status: session.status,
+        reminderSent30Min: Boolean(session.reminderSent30Min),
+        recipients,
+      }),
+    });
+    if (!res.ok) return null;
+    return (await res.json()) as {
+      smsConfigured: boolean;
+      smsProvider: string;
+      reminderSent30Min: boolean;
+      reminderSentAt?: string | null;
+      reminderLastError?: string | null;
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function sendManualClassSmsReminder(
+  session: MadrasaLiveSession,
+  usersList: MadrasaUser[]
+): Promise<{
+  success: boolean;
+  sentCount: number;
+  failedCount: number;
+  skippedNoPhoneCount: number;
+  provider: string;
+  smsConfigured: boolean;
+  error?: string;
+}> {
+  const token = await auth.currentUser?.getIdToken();
+  if (!token) {
+    throw new Error('Authentication required to send class SMS reminders.');
+  }
+  const recipients = collectSessionSmsRecipients(session, usersList);
+  const res = await fetch(`/api/zoom/sessions/${encodeURIComponent(session.id)}/send-reminder`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      batchId: session.batchId,
+      batchName: session.batchName,
+      title: session.title,
+      teacherName: session.teacherName,
+      scheduledDate: session.scheduledDate,
+      scheduledTime: session.scheduledTime,
+      zoomMeetingNumber: session.zoomMeetingNumber,
+      zoomPasscode: session.zoomPasscode,
+      joinUrl: session.joinUrl || session.meetingUrl,
+      recipients,
+    }),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    success?: boolean;
+    sentCount?: number;
+    failedCount?: number;
+    skippedNoPhoneCount?: number;
+    provider?: string;
+    smsConfigured?: boolean;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(json.error || 'Unable to send SMS reminder.');
+  }
+  return {
+    success: Boolean(json.success),
+    sentCount: Number(json.sentCount || 0),
+    failedCount: Number(json.failedCount || 0),
+    skippedNoPhoneCount: Number(json.skippedNoPhoneCount || 0),
+    provider: String(json.provider || 'sms'),
+    smsConfigured: json.smsConfigured !== false,
+    error: json.error,
+  };
+}
+
+export function formatSessionDateTime(scheduledDate?: string, scheduledTime?: string): string {
+  const dateStr = (scheduledDate || '').trim();
+  const timeStr = (scheduledTime || '').trim();
+  if (!dateStr) return timeStr || 'Date TBD';
+  const match = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  let prettyDate = dateStr;
+  if (match) {
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const monthIdx = Math.max(0, Math.min(11, Number(match[2]) - 1));
+    prettyDate = `${match[3]} ${months[monthIdx]} ${match[1]}`;
+  }
+  const cleanTime = timeStr ? timeStr.slice(0, 5) : '';
+  return cleanTime ? `${prettyDate}, ${cleanTime}` : prettyDate;
+}
+
 export async function createZoomLiveSession(input: {
   teacher: MadrasaUser;
   batch: MadrasaBatch;
   students: MadrasaUser[];
+  allUsersForSms?: MadrasaUser[];
   title: string;
   subjectName?: string;
   instructions?: string;
@@ -2339,18 +3526,27 @@ export async function createZoomLiveSession(input: {
   durationMinutes: number;
   startNow: boolean;
   useZoomApi: boolean;
+  reuseBatchRoom?: boolean;
+  manualMeetingId?: string;
+  manualPasscode?: string;
+  manualMeetingUrl?: string;
   targetStudentUids?: string[];
 }): Promise<{ session: MadrasaLiveSession; usedZoomApi: boolean; apiNotice?: string }> {
-  let zoomMeetingNumber = input.batch.zoomMeetingNumber;
+  const extractedManualId = parseZoomMeetingId(input.manualMeetingId || input.manualMeetingUrl);
+  const cleanBatchZoomId = parseZoomMeetingId(input.batch.zoomMeetingNumber);
+  let zoomMeetingNumber = extractedManualId || (input.reuseBatchRoom ? cleanBatchZoomId : '');
   let zoomUuid = '';
-  let zoomPasscode = '';
+  let zoomPasscode = (input.manualPasscode || '').trim().slice(0, 32);
+  let meetingUrl = (input.manualMeetingUrl || '').trim();
+  let joinUrl = meetingUrl;
+  let startUrl = '';
   let usedZoomApi = false;
   let apiNotice: string | undefined;
 
-  if (input.useZoomApi) {
+  if (input.useZoomApi && !meetingUrl && !extractedManualId) {
     const token = await auth.currentUser?.getIdToken();
     if (!token) {
-      throw new Error('Authentication required to create Zoom meeting.');
+      throw new Error('Authentication required to create a Zoom live class.');
     }
     const startTimeIso = input.startNow
       ? undefined
@@ -2366,31 +3562,52 @@ export async function createZoomLiveSession(input: {
         topic: input.title,
         startTimeIso,
         durationMinutes: input.durationMinutes,
+        password: zoomPasscode || undefined,
       }),
     });
     const json = (await apiRes.json().catch(() => ({}))) as {
+      meetingId?: string;
       meetingNumber?: string;
       zoomUuid?: string;
+      password?: string;
       passcode?: string;
+      joinUrl?: string;
+      startUrl?: string;
       error?: string;
-      code?: string;
     };
-    if (apiRes.ok && json.meetingNumber) {
-      zoomMeetingNumber = json.meetingNumber;
+    const apiMeetingId = json.meetingNumber || json.meetingId || '';
+    if (apiRes.ok && apiMeetingId && !isPlaceholderZoomMeetingId(apiMeetingId)) {
+      zoomMeetingNumber = apiMeetingId;
       zoomUuid = json.zoomUuid || '';
-      zoomPasscode = json.passcode || '';
+      zoomPasscode = json.passcode || json.password || zoomPasscode;
+      joinUrl = json.joinUrl || `https://zoom.us/j/${apiMeetingId}`;
+      meetingUrl = joinUrl;
+      startUrl = json.startUrl || '';
       usedZoomApi = true;
-    } else if (apiRes.status === 412 || json.code === 'failed-precondition') {
-      if (!/^[0-9]{9,15}$/.test(zoomMeetingNumber || '')) {
-        throw new Error(
-          json.error ||
-            'INTEGRATION_NOT_CONFIGURED: Configure Zoom Server-to-Server OAuth credentials or set a valid 9-15 digit Batch Zoom Meeting #.'
-        );
-      }
-      apiNotice = json.error;
+    } else if (!input.reuseBatchRoom || !cleanBatchZoomId) {
+      throw new Error(
+        json.error ||
+          'Unable to create Zoom meeting via Server-to-Server API. Verify ZOOM_ACCOUNT_ID / ZOOM_CLIENT_ID / ZOOM_CLIENT_SECRET or enter a valid Zoom Meeting Link / ID.'
+      );
     } else {
-      throw new Error(json.error || 'Failed to create Zoom meeting via API.');
+      zoomMeetingNumber = cleanBatchZoomId;
+      apiNotice = json.error || 'Used assigned Batch Zoom Meeting ID because Zoom API returned an error.';
     }
+  }
+
+  if (!zoomMeetingNumber || isPlaceholderZoomMeetingId(zoomMeetingNumber)) {
+    throw new Error(
+      'Please enter a valid 9-15 digit Zoom Meeting ID/link, enable Zoom API auto-creation, or check "Reuse Batch Recurring Room".'
+    );
+  }
+
+  if (!joinUrl) {
+    joinUrl = `https://zoom.us/j/${zoomMeetingNumber}${
+      zoomPasscode ? `?pwd=${encodeURIComponent(zoomPasscode)}` : ''
+    }`;
+  }
+  if (!meetingUrl) {
+    meetingUrl = joinUrl;
   }
 
   const { targetStudentUids, allowedStudentUids, linkedParentUids } = resolveSessionTargetRecipients({
@@ -2417,12 +3634,17 @@ export async function createZoomLiveSession(input: {
     zoomMeetingNumber,
     ...(zoomUuid ? { zoomUuid } : {}),
     ...(zoomPasscode ? { zoomPasscode } : {}),
+    meetingUrl: clampStr(meetingUrl, 1200),
+    joinUrl: clampStr(joinUrl, 1200),
+    ...(startUrl ? { startUrl: clampStr(startUrl, 2000) } : {}),
+    meetingProvider: 'zoom',
     status: input.startNow ? 'live' : 'scheduled',
     ...(targetStudentUids.length > 0 ? { targetStudentUids } : {}),
     allowedStudentUids,
     linkedParentUids,
     attendeeUids: [],
     recordingStatus: 'none',
+    reminderSent30Min: false,
     ...(input.startNow ? { startedAt: serverTimestamp() } : {}),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -2430,7 +3652,10 @@ export async function createZoomLiveSession(input: {
 
   await setDoc(doc(db, 'live_sessions', id), session);
 
-  const notifyTitle = input.startNow ? 'LIVE Zoom Sabak Started!' : 'New Live Zoom Class Scheduled';
+  // Sync with backend 30-min automated SMS reminder scheduler
+  await registerLiveSessionForSmsReminder(session, input.allUsersForSms || input.students);
+
+  const notifyTitle = input.startNow ? 'LIVE Sabak Classroom Started!' : 'New Live Class Scheduled';
   const notifyMsg = `${input.teacher.displayName} ${input.startNow ? 'started' : 'scheduled'} "${session.title}" (${input.batch.name} · ${input.scheduledDate} ${input.scheduledTime}).`;
 
   await Promise.all([
@@ -2535,12 +3760,75 @@ export async function endZoomLiveSession(input: {
     }).catch(() => {});
   }
 
+  const nextRecStatus =
+    input.session.recordingStatus === 'completed'
+      ? 'completed'
+      : input.session.recordingStatus === 'no_cloud_recording'
+        ? 'no_cloud_recording'
+        : 'none';
+
   await updateDoc(doc(db, 'live_sessions', input.session.id), {
     status: 'completed',
     completedDurationMinutes: input.completedDurationMinutes ?? input.session.durationMinutes,
-    recordingStatus:
-      input.session.recordingStatus === 'completed' ? 'completed' : 'processing',
+    recordingStatus: nextRecStatus,
     endedAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function attachSessionRecording(input: {
+  sessionId: string;
+  recordingUrl?: string;
+  recordingAudioUrl?: string;
+  recordingSource: NonNullable<MadrasaLiveSession['recordingSource']>;
+  recordingSizeBytes?: number;
+  recordingDurationSeconds?: number;
+  recordingPublished?: boolean;
+  statusNote?: string;
+}): Promise<void> {
+  const videoUrl = (input.recordingUrl || '').trim();
+  const audioUrl = (input.recordingAudioUrl || '').trim();
+  if (!videoUrl && !audioUrl) {
+    throw new Error('Please provide a valid recorded video or audio URL.');
+  }
+  if (videoUrl && !isSafeAcademyUrl(videoUrl)) {
+    throw new Error('Recording video URL format is invalid.');
+  }
+  if (audioUrl && !isSafeAcademyUrl(audioUrl)) {
+    throw new Error('Recording audio URL format is invalid.');
+  }
+
+  await updateDoc(doc(db, 'live_sessions', input.sessionId), {
+    recordingStatus: 'completed',
+    ...(videoUrl ? { recordingUrl: clampStr(videoUrl, 1200) } : {}),
+    ...(audioUrl ? { recordingAudioUrl: clampStr(audioUrl, 1200) } : {}),
+    recordingSource: input.recordingSource,
+    ...(typeof input.recordingSizeBytes === 'number' && input.recordingSizeBytes > 0
+      ? { recordingSizeBytes: Math.round(input.recordingSizeBytes) }
+      : {}),
+    ...(typeof input.recordingDurationSeconds === 'number' && input.recordingDurationSeconds >= 0
+      ? { recordingDurationSeconds: Math.round(input.recordingDurationSeconds) }
+      : {}),
+    recordingPublished: input.recordingPublished ?? true,
+    recordingStatusNote: clampStr(
+      input.statusNote ||
+        (input.recordingSource === 'browser_recorder'
+          ? 'Recorded directly in-app by teacher.'
+          : input.recordingSource === 'manual_upload'
+            ? 'Uploaded manually by teacher.'
+            : 'Synced from Zoom Cloud Recording.'),
+      300
+    ),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function toggleSessionRecordingPublished(
+  sessionId: string,
+  recordingPublished: boolean
+): Promise<void> {
+  await updateDoc(doc(db, 'live_sessions', sessionId), {
+    recordingPublished,
     updatedAt: serverTimestamp(),
   });
 }
@@ -2549,9 +3837,11 @@ export async function syncZoomSessionRecordings(input: {
   session: MadrasaLiveSession;
   canPersistToFirestore: boolean;
 }): Promise<{
-  recordingStatus: 'none' | 'processing' | 'completed';
+  recordingStatus: 'none' | 'processing' | 'completed' | 'no_cloud_recording';
   recordingUrl: string;
+  recordingAudioUrl: string;
   recordingFiles: NonNullable<MadrasaLiveSession['recordingFiles']>;
+  statusNote?: string;
 }> {
   const token = await auth.currentUser?.getIdToken();
   if (!token) {
@@ -2567,32 +3857,54 @@ export async function syncZoomSessionRecordings(input: {
     headers: { Authorization: `Bearer ${token}` },
   });
   const json = (await res.json().catch(() => ({}))) as {
-    recordingStatus?: 'none' | 'processing' | 'completed';
+    recordingStatus?: 'none' | 'processing' | 'completed' | 'no_cloud_recording';
     recordingUrl?: string;
+    recordingAudioUrl?: string;
     recordingFiles?: NonNullable<MadrasaLiveSession['recordingFiles']>;
+    statusNote?: string;
     error?: string;
   };
   if (!res.ok) {
     throw new Error(json.error || 'Unable to sync recordings.');
   }
 
-  const nextStatus = json.recordingStatus || 'none';
+  const nextStatus = json.recordingStatus || 'no_cloud_recording';
   const nextUrl = json.recordingUrl || '';
+  const nextAudioUrl = json.recordingAudioUrl || '';
   const nextFiles = json.recordingFiles || [];
+  const nextNote = json.statusNote || '';
 
-  if (input.canPersistToFirestore && (nextStatus === 'completed' || nextUrl)) {
-    await updateDoc(doc(db, 'live_sessions', input.session.id), {
-      recordingStatus: nextStatus,
-      ...(nextUrl ? { recordingUrl: nextUrl } : {}),
-      ...(nextFiles.length ? { recordingFiles: nextFiles } : {}),
-      updatedAt: serverTimestamp(),
-    });
+  const hasExistingLocalRecording =
+    input.session.recordingStatus === 'completed' &&
+    Boolean(input.session.recordingUrl || input.session.recordingAudioUrl);
+
+  if (input.canPersistToFirestore) {
+    if (nextStatus === 'completed' || nextUrl || nextAudioUrl) {
+      await updateDoc(doc(db, 'live_sessions', input.session.id), {
+        recordingStatus: 'completed',
+        ...(nextUrl ? { recordingUrl: nextUrl } : {}),
+        ...(nextAudioUrl ? { recordingAudioUrl: nextAudioUrl } : {}),
+        ...(nextFiles.length ? { recordingFiles: nextFiles } : {}),
+        recordingSource: 'zoom_cloud',
+        recordingPublished: input.session.recordingPublished ?? true,
+        recordingStatusNote: clampStr(nextNote || 'Synced from Zoom Cloud Recording.', 300),
+        updatedAt: serverTimestamp(),
+      });
+    } else if (!hasExistingLocalRecording) {
+      await updateDoc(doc(db, 'live_sessions', input.session.id), {
+        recordingStatus: nextStatus,
+        ...(nextNote ? { recordingStatusNote: clampStr(nextNote, 300) } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
   }
 
   return {
     recordingStatus: nextStatus,
     recordingUrl: nextUrl,
+    recordingAudioUrl: nextAudioUrl,
     recordingFiles: nextFiles,
+    statusNote: nextNote,
   };
 }
 
@@ -2834,7 +4146,7 @@ export async function exportFullBackupJson(): Promise<void> {
   URL.revokeObjectURL(url);
 }
 
-// ---------------- PASSWORD RESET, EXTENDED FEE WORKFLOW & DEMO ENVIRONMENT ----------------
+// ---------------- PASSWORD RESET & EXTENDED FEE WORKFLOW ----------------
 
 export async function adminSendUserPasswordReset(input: {
   admin: MadrasaUser;
@@ -2852,6 +4164,182 @@ export async function adminSendUserPasswordReset(input: {
     targetId: cleanEmail,
     summary: `Sent Firebase password reset email to ${cleanEmail}`,
   });
+}
+
+export function buildDynamicUpiUri(input: {
+  upiId: string;
+  payeeName: string;
+  amountInr: number;
+  feeId: string;
+  note?: string;
+}): string {
+  const cleanAmount = Math.max(0, Number(input.amountInr || 0)).toFixed(2);
+  const params = new URLSearchParams({
+    pa: (input.upiId || 'darulquranacademy@okaxis').trim(),
+    pn: (input.payeeName || 'Darul Quran Academy').trim(),
+    am: cleanAmount,
+    cu: 'INR',
+    tr: `DQA_${sanitizeId(input.feeId, 24)}`,
+    tn: (input.note || `DQA Fee ${input.feeId}`).slice(0, 60),
+  });
+  return `upi://pay?${params.toString()}`;
+}
+
+export async function requestServerDynamicUpiQr(feeId: string): Promise<{
+  feeId: string;
+  amountInr: number;
+  upiId: string;
+  payeeName: string;
+  upiUri: string;
+  qrDataUrl: string;
+  razorpayQrId?: string;
+  razorpayQrImageUrl?: string;
+}> {
+  if (!auth.currentUser) {
+    throw new Error('Please sign in first to generate a payment QR code.');
+  }
+  const idToken = await auth.currentUser.getIdToken();
+  const res = await fetch('/api/payments/upi-qr', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ feeId }),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    feeId?: string;
+    amountInr?: number;
+    upiId?: string;
+    payeeName?: string;
+    upiUri?: string;
+    qrDataUrl?: string;
+    razorpayQrId?: string;
+    razorpayQrImageUrl?: string;
+    error?: string;
+  };
+  if (!res.ok || !json.qrDataUrl || !json.upiUri) {
+    throw new Error(json.error || 'Unable to generate payment QR code.');
+  }
+  return {
+    feeId: json.feeId || feeId,
+    amountInr: Number(json.amountInr || 0),
+    upiId: json.upiId || '',
+    payeeName: json.payeeName || 'Darul Quran Academy',
+    upiUri: json.upiUri,
+    qrDataUrl: json.qrDataUrl,
+    razorpayQrId: json.razorpayQrId,
+    razorpayQrImageUrl: json.razorpayQrImageUrl,
+  };
+}
+
+export async function submitUpiTransactionReference(input: {
+  fee: FeeRecord;
+  upiTransactionRef: string;
+  payer: MadrasaUser;
+}): Promise<void> {
+  const cleanRef = clampStr(input.upiTransactionRef.replace(/\s+/g, ''), 160);
+  if (cleanRef.length < 6) {
+    throw new Error('Please enter a valid UPI Transaction ID / UTR reference (at least 6 characters).');
+  }
+  await updateDoc(doc(db, 'fee_records', input.fee.id), {
+    status: 'payment_initiated',
+    paymentMethod: input.fee.razorpayQrId ? 'razorpay_qr' : 'upi_qr',
+    upiTransactionRef: cleanRef,
+    notes: clampStr(`UPI UTR submitted by ${input.payer.displayName}: ${cleanRef} (Pending Verification)`, 300),
+    updatedAt: serverTimestamp(),
+  });
+  await sendInAppNotification({
+    targetUid: 'admin-fees',
+    title: `UPI Payment Reference Submitted: ${input.fee.studentName}`,
+    message: `INR ${Math.max(0, input.fee.totalAmountInr - (input.fee.paidAmountInr || 0)).toLocaleString('en-IN')} (${input.fee.billingMonth}) · UTR: ${cleanRef}. Please verify in Fee Management.`,
+    category: 'fee',
+    linkTab: 'fee-management',
+  });
+}
+
+export async function checkServerFeePaymentStatus(feeId: string): Promise<{
+  feeId: string;
+  paid: boolean;
+  status: string;
+  receiptNumber?: string;
+  transactionId?: string;
+  paymentId?: string;
+  verifiedViaRazorpay?: boolean;
+}> {
+  if (!auth.currentUser) {
+    throw new Error('Authentication required.');
+  }
+  const idToken = await auth.currentUser.getIdToken();
+  const res = await fetch(`/api/payments/status/${encodeURIComponent(feeId)}`, {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    feeId?: string;
+    paid?: boolean;
+    status?: string;
+    receiptNumber?: string;
+    transactionId?: string;
+    paymentId?: string;
+    verifiedViaRazorpay?: boolean;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(json.error || 'Unable to verify payment status.');
+  }
+  return {
+    feeId: json.feeId || feeId,
+    paid: Boolean(json.paid),
+    status: json.status || 'pending',
+    receiptNumber: json.receiptNumber,
+    transactionId: json.transactionId,
+    paymentId: json.paymentId,
+    verifiedViaRazorpay: json.verifiedViaRazorpay,
+  };
+}
+
+export async function activateChildStudentAccount(input: {
+  admission: AdmissionApplication;
+  linkedStudent?: MadrasaUser | null;
+}): Promise<{ activated: boolean }> {
+  if (!auth.currentUser) {
+    throw new Error('Please sign in first to activate your child account.');
+  }
+  const idToken = await auth.currentUser.getIdToken();
+  const res = await fetch('/api/admissions/activate', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${idToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      admissionId: input.admission.id,
+      ...(input.linkedStudent?.uid ? { studentUid: input.linkedStudent.uid } : {}),
+    }),
+  });
+  const json = (await res.json().catch(() => ({}))) as { activated?: boolean; error?: string };
+  if (!res.ok) {
+    throw new Error(json.error || 'Unable to activate Student Portal account yet.');
+  }
+
+  // Also ensure any already-signed-in linked student user doc gets studentActivated: true if needed
+  if (input.linkedStudent?.uid && input.linkedStudent.studentActivated !== true) {
+    await updateDoc(doc(db, 'users', input.linkedStudent.uid), {
+      studentActivated: true,
+      activatedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+
+  await sendInAppNotification({
+    targetUid: input.admission.submittedByUid || auth.currentUser.uid,
+    title: `Student Portal Activated: ${input.admission.studentName}`,
+    message: `${input.admission.assignedStudentCode || input.admission.applicationNumber} is now active! Your child can sign in at /student with ${input.admission.email}.`,
+    category: 'admission',
+    linkTab: 'admissions',
+  }).catch(() => {});
+
+  return { activated: true };
 }
 
 export async function markFeePaymentInitiated(feeId: string): Promise<void> {
@@ -2882,6 +4370,7 @@ export async function adminReviewFeePayment(input: {
   if (decision === 'verified') {
     payload.paidAmountInr = fee.totalAmountInr;
     payload.receiptNumber = receiptNumber;
+    payload.transactionId = fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId || receiptNumber;
     payload.paidAt = fee.paidAt || serverTimestamp();
     payload.notes = cleanNote || fee.notes || 'Payment verified by Academy Office.';
   } else if (decision === 'rejected') {
@@ -2894,6 +4383,13 @@ export async function adminReviewFeePayment(input: {
   }
 
   await updateDoc(doc(db, 'fee_records', fee.id), payload);
+
+  if (fee.feeType === 'admission' && fee.admissionId) {
+    await updateDoc(doc(db, 'admissions', fee.admissionId), {
+      admissionFeeStatus: decision === 'verified' ? 'verified' : 'pending',
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }
 
   const recipients = Array.from(
     new Set([fee.studentUid, fee.parentUid, ...(fee.linkedParentUids || [])].filter((v): v is string => Boolean(v)))
@@ -2921,448 +4417,4 @@ export async function adminReviewFeePayment(input: {
   });
 }
 
-export async function adminSimulateDemoFeePayment(input: {
-  admin: MadrasaUser;
-  fee: FeeRecord;
-  markVerified?: boolean;
-}): Promise<string> {
-  const { admin, fee, markVerified = false } = input;
-  const receiptNumber = `DQA-DEMO-RCPT-${Date.now().toString().slice(-6)}`;
-  const nextStatus = markVerified ? 'verified' : 'paid';
-
-  await updateDoc(doc(db, 'fee_records', fee.id), {
-    paidAmountInr: fee.totalAmountInr,
-    status: nextStatus,
-    paymentMethod: 'demo_simulated',
-    receiptNumber,
-    verifiedByUid: admin.uid,
-    ...(markVerified ? { verifiedAt: serverTimestamp() } : {}),
-    paidAt: serverTimestamp(),
-    notes: `Admin Demo Simulated Payment (${receiptNumber}) — Not a real Razorpay transaction.`,
-    updatedAt: serverTimestamp(),
-  });
-
-  const recipients = Array.from(
-    new Set([fee.studentUid, fee.parentUid, ...(fee.linkedParentUids || [])].filter((v): v is string => Boolean(v)))
-  );
-  await Promise.all(
-    recipients.map((uid) =>
-      sendInAppNotification({
-        targetUid: uid,
-        title: `Demo Simulated Payment (${nextStatus.toUpperCase()})`,
-        message: `Demo receipt #${receiptNumber} recorded by Admin for ${fee.studentName} — INR ${fee.totalAmountInr.toLocaleString('en-IN')}.`,
-        category: 'fee',
-        linkTab: 'fees',
-      })
-    )
-  );
-
-  await logAuditEvent({
-    actorUid: admin.uid,
-    actorEmail: admin.email,
-    actorRole: admin.role,
-    action: 'ADMIN_DEMO_FEE_SIMULATED',
-    targetType: 'fee_records',
-    targetId: fee.id,
-    summary: `Simulated demo payment (${receiptNumber}) -> ${nextStatus} for ${fee.studentName}`,
-  });
-
-  return receiptNumber;
-}
-
-export async function adminProvisionDemoEnvironment(input: {
-  admin: MadrasaUser;
-  existingUsers: MadrasaUser[];
-  courses: MadrasaCourse[];
-  autoApproveAdmissions: boolean;
-}): Promise<{
-  environment: DemoEnvironmentRecord;
-  summaryMessage: string;
-}> {
-  const { admin, existingUsers, courses, autoApproveAdmissions } = input;
-  const targetCourse =
-    courses.find((c) => c.status === 'active') ||
-    ({
-      id: INITIAL_MADRASA_COURSES[0].id,
-      title: INITIAL_MADRASA_COURSES[0].title,
-      totalLessons: INITIAL_MADRASA_COURSES[0].totalLessons,
-    } as Pick<MadrasaCourse, 'id' | 'title' | 'totalLessons'>);
-
-  const demoRunSuffix = '2026';
-  const teacherEmail = 'demo.ustadh@darulquran.test';
-  const teacherPassword = `DqaTeach#${demoRunSuffix}!`;
-  const teacherName = 'Ustadh Ahmad Demo (DEMO)';
-  const batchId = 'batch-demo-quran-group-a';
-  const batchName = 'Demo Quran Group A';
-
-  const ensureAuthAccount = async (params: {
-    email: string;
-    password: string;
-    displayName: string;
-    role: UserRole;
-    gender: GenderType;
-    phone: string;
-    studentCode?: string;
-    currentCourseId?: string;
-    assignedBatchIds?: string[];
-    assignedTeacherUid?: string;
-    assignedTeacherName?: string;
-    linkedParentUids?: string[];
-    linkedParentNames?: string[];
-    linkedStudentIds?: string[];
-  }): Promise<{ uid: string; email: string; alreadyExisted: boolean }> => {
-    const emailLower = params.email.trim().toLowerCase();
-    const existing = existingUsers.find((u) => u.email.trim().toLowerCase() === emailLower);
-    let uid = existing?.uid || '';
-    let alreadyExisted = Boolean(existing);
-
-    if (!uid) {
-      try {
-        const created = await createProvisionedAuthUser(
-          emailLower,
-          params.password,
-          params.displayName
-        );
-        uid = created.uid;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes('email-already-in-use')) {
-          alreadyExisted = true;
-          uid = sanitizeId(`demo-${emailLower.split('@')[0]}`);
-        } else {
-          throw err;
-        }
-      }
-    }
-
-    const userPayload: MadrasaUser = {
-      uid,
-      ...(params.studentCode ? { studentCode: params.studentCode } : {}),
-      displayName: params.displayName,
-      arabicName: '',
-      email: emailLower,
-      phone: params.phone,
-      whatsapp: params.phone,
-      address: 'Darul Quran Demo Campus',
-      dateOfBirth: params.studentCode ? '2015-05-12' : '',
-      gender: params.gender,
-      role: params.role,
-      approvalStatus: 'approved',
-      isActive: true,
-      isDemo: true,
-      ...(params.currentCourseId ? { currentCourseId: params.currentCourseId } : {}),
-      ...(params.assignedBatchIds ? { assignedBatchIds: params.assignedBatchIds } : {}),
-      ...(params.assignedTeacherUid ? { assignedTeacherUid: params.assignedTeacherUid } : {}),
-      ...(params.assignedTeacherName ? { assignedTeacherName: params.assignedTeacherName } : {}),
-      ...(params.linkedParentUids ? { linkedParentUids: params.linkedParentUids } : {}),
-      ...(params.linkedParentNames ? { linkedParentNames: params.linkedParentNames } : {}),
-      ...(params.linkedStudentIds ? { linkedStudentIds: params.linkedStudentIds } : {}),
-      createdAt: existing?.createdAt || serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-
-    if (!uid.startsWith('demo-')) {
-      await setDoc(doc(db, 'users', uid), userPayload, { merge: true });
-      await deleteDoc(doc(db, 'provisioned_accounts', emailLower)).catch(() => {});
-    } else {
-      await setDoc(doc(db, 'provisioned_accounts', emailLower), {
-        email: emailLower,
-        displayName: params.displayName,
-        gender: params.gender,
-        role: params.role,
-        phone: params.phone,
-        ...(params.studentCode ? { studentCode: params.studentCode } : {}),
-        ...(params.currentCourseId ? { currentCourseId: params.currentCourseId } : {}),
-        ...(params.assignedBatchIds ? { assignedBatchIds: params.assignedBatchIds } : {}),
-        ...(params.assignedTeacherUid ? { assignedTeacherUid: params.assignedTeacherUid } : {}),
-        ...(params.assignedTeacherName ? { assignedTeacherName: params.assignedTeacherName } : {}),
-        ...(params.linkedParentUids ? { linkedParentUids: params.linkedParentUids } : {}),
-        ...(params.linkedParentNames ? { linkedParentNames: params.linkedParentNames } : {}),
-        ...(params.linkedStudentIds ? { linkedStudentIds: params.linkedStudentIds } : {}),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    return { uid, email: emailLower, alreadyExisted };
-  };
-
-  // 1. Provision Demo Teacher
-  const demoTeacher = await ensureAuthAccount({
-    email: teacherEmail,
-    password: teacherPassword,
-    displayName: teacherName,
-    role: 'male_teacher',
-    gender: 'male',
-    phone: '+91 98000 00100',
-    assignedBatchIds: [batchId],
-  });
-
-  const credentialList: DemoCredentialAccount[] = [
-    {
-      uid: demoTeacher.uid,
-      role: 'male_teacher',
-      portal: 'teacher',
-      displayName: teacherName,
-      email: teacherEmail,
-      password: teacherPassword,
-      batchName,
-    },
-  ];
-
-  // 2. Provision 5 Demo Parents + 5 Demo Students
-  const studentUids: string[] = [];
-  const parentUids: string[] = [];
-  const billingMonth = new Date().toISOString().slice(0, 7);
-  const dueDate = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
-
-  for (let i = 1; i <= 5; i++) {
-    const num = String(i).padStart(2, '0');
-    const parentEmail = `demo.parent${num}@darulquran.test`;
-    const parentPassword = `DqaParent${num}#${demoRunSuffix}`;
-    const parentName = `Guardian Demo ${num} (DEMO)`;
-
-    const studentEmail = `demo.student${num}@darulquran.test`;
-    const studentPassword = `DqaStu${num}#${demoRunSuffix}`;
-    const studentName = `Demo Student ${num}`;
-    const studentCode = `DQA-DEMO-${num}`;
-    const gender: GenderType = i % 2 === 0 ? 'female' : 'male';
-    const studentRole: UserRole = gender === 'female' ? 'female_student' : 'male_student';
-
-    const parentAcc = await ensureAuthAccount({
-      email: parentEmail,
-      password: parentPassword,
-      displayName: parentName,
-      role: 'parent',
-      gender: 'male',
-      phone: `+91 98000 100${num}`,
-    });
-
-    const studentAcc = await ensureAuthAccount({
-      email: studentEmail,
-      password: studentPassword,
-      displayName: studentName,
-      role: studentRole,
-      gender,
-      phone: `+91 98000 200${num}`,
-      studentCode,
-      currentCourseId: targetCourse.id,
-      assignedBatchIds: autoApproveAdmissions ? [batchId] : [],
-      assignedTeacherUid: autoApproveAdmissions ? demoTeacher.uid : '',
-      assignedTeacherName: autoApproveAdmissions ? teacherName : '',
-      linkedParentUids: [parentAcc.uid],
-      linkedParentNames: [parentName],
-    });
-
-    if (!parentAcc.uid.startsWith('demo-')) {
-      await updateDoc(doc(db, 'users', parentAcc.uid), {
-        linkedStudentIds: arrayUnion(studentAcc.uid),
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    studentUids.push(studentAcc.uid);
-    parentUids.push(parentAcc.uid);
-
-    credentialList.push(
-      {
-        uid: parentAcc.uid,
-        role: 'parent',
-        portal: 'parent',
-        displayName: parentName,
-        email: parentEmail,
-        password: parentPassword,
-        batchName,
-      },
-      {
-        uid: studentAcc.uid,
-        role: studentRole,
-        portal: 'student',
-        displayName: studentName,
-        email: studentEmail,
-        password: studentPassword,
-        studentCode,
-        linkedParentEmail: parentEmail,
-        batchName,
-      }
-    );
-
-    const admissionId = `adm-demo-${num}`;
-    const applicationNumber = `DQA-DEMO-2026-${num}`;
-    const admPayload: AdmissionApplication = {
-      id: admissionId,
-      applicationNumber,
-      studentName,
-      arabicName: '',
-      dateOfBirth: '2015-05-12',
-      gender,
-      parentName,
-      mobile: `+91 98000 100${num}`,
-      whatsapp: `+91 98000 100${num}`,
-      email: studentEmail,
-      address: `Demo Residence ${num}, Darul Quran Test Block`,
-      previousEducation: 'Grade 4',
-      quranExperience: 'Beginner',
-      courseId: targetCourse.id,
-      courseTitle: targetCourse.title,
-      preferredLanguage: 'English',
-      preferredTiming: 'Evening (5:00 PM – 6:30 PM)',
-      teacherGenderPref: 'male',
-      parentConsent: true,
-      status: autoApproveAdmissions ? 'approved' : 'pending',
-      adminNotes: autoApproveAdmissions
-        ? `DEMO: Auto-approved and assigned to ${batchName} under ${teacherName}.`
-        : 'DEMO: Pending Admin confirmation.',
-      ...(autoApproveAdmissions
-        ? {
-            assignedStudentCode: studentCode,
-            assignedBatchId: batchId,
-            assignedTeacherUid: demoTeacher.uid,
-          }
-        : {}),
-      admissionFeeInr: DEMO_FEE_SCHEDULE.admissionFeeInr,
-      submittedByUid: parentAcc.uid,
-      isDemo: true,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-
-    const wb = writeBatch(db);
-    wb.set(doc(db, 'admissions', admissionId), admPayload);
-    wb.set(doc(db, 'admission_tracking', applicationNumber), {
-      applicationNumber,
-      studentName,
-      courseTitle: targetCourse.title,
-      status: autoApproveAdmissions ? 'approved' : 'pending',
-      ...(autoApproveAdmissions ? { assignedStudentCode: studentCode } : {}),
-      remarks: admPayload.adminNotes,
-      updatedAt: serverTimestamp(),
-    });
-
-    if (autoApproveAdmissions) {
-      const admFeeId = sanitizeId(`fee-demo-adm-${num}`);
-      const monthlyFeeId = sanitizeId(`fee-demo-mon-${num}-${billingMonth}`);
-      wb.set(doc(db, 'fee_records', admFeeId), {
-        id: admFeeId,
-        studentUid: studentAcc.uid,
-        studentName,
-        parentUid: parentAcc.uid,
-        linkedParentUids: [parentAcc.uid],
-        teacherUid: demoTeacher.uid,
-        courseId: targetCourse.id,
-        courseTitle: targetCourse.title,
-        feeType: 'admission',
-        billingMonth: 'Admission 2026',
-        baseAmountInr: DEMO_FEE_SCHEDULE.admissionFeeInr,
-        discountInr: 0,
-        lateFeeInr: 0,
-        totalAmountInr: DEMO_FEE_SCHEDULE.admissionFeeInr,
-        paidAmountInr: 0,
-        dueDate,
-        status: 'pending',
-        isDemo: true,
-        notes: `DEMO Admission Fee (${studentCode})`,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      } satisfies FeeRecord);
-
-      wb.set(doc(db, 'fee_records', monthlyFeeId), {
-        id: monthlyFeeId,
-        studentUid: studentAcc.uid,
-        studentName,
-        parentUid: parentAcc.uid,
-        linkedParentUids: [parentAcc.uid],
-        teacherUid: demoTeacher.uid,
-        courseId: targetCourse.id,
-        courseTitle: targetCourse.title,
-        feeType: 'monthly',
-        billingMonth,
-        baseAmountInr: DEMO_FEE_SCHEDULE.monthlyFeeInr,
-        discountInr: 0,
-        lateFeeInr: 0,
-        totalAmountInr: DEMO_FEE_SCHEDULE.monthlyFeeInr,
-        paidAmountInr: 0,
-        dueDate,
-        status: 'pending',
-        isDemo: true,
-        notes: `DEMO Monthly Tuition Fee (${studentCode})`,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      } satisfies FeeRecord);
-
-      const progId = sanitizeId(`prog-${studentAcc.uid.slice(0, 20)}-${targetCourse.id.slice(0, 20)}`);
-      wb.set(doc(db, 'student_progress', progId), {
-        id: progId,
-        studentUid: studentAcc.uid,
-        studentName,
-        linkedParentUids: [parentAcc.uid],
-        courseId: targetCourse.id,
-        courseTitle: targetCourse.title,
-        teacherUid: demoTeacher.uid,
-        currentLesson: 'Lesson 01 · Noorani Qaida Assessment (DEMO)',
-        completedLessonsCount: 0,
-        totalLessonsCount: targetCourse.totalLessons || 28,
-        memorizationSurah: 'Al-Fatihah',
-        memorizationPages: 0,
-        readingAccuracyPct: 0,
-        tajweedScorePct: 0,
-        revisionNotes: 'DEMO student ready for live class and recitation.',
-        overallPct: 0,
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    await wb.commit();
-  }
-
-  // 3. Create / update Demo Group Batch
-  const demoBatch: MadrasaBatch = {
-    id: batchId,
-    name: batchName,
-    courseId: targetCourse.id,
-    courseTitle: targetCourse.title,
-    teacherUid: demoTeacher.uid,
-    teacherName,
-    teacherGender: 'male',
-    studentGenderGroup: 'mixed',
-    timingLabel: 'Daily 5:00 PM – 6:30 PM IST (DEMO)',
-    language: 'English',
-    zoomMeetingNumber: '98765432109',
-    studentUids: autoApproveAdmissions ? studentUids : [],
-    linkedParentUids: autoApproveAdmissions ? parentUids : [],
-    status: 'active',
-    isDemo: true,
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp(),
-  };
-  await setDoc(doc(db, 'batches', batchId), demoBatch);
-
-  const envRecord: DemoEnvironmentRecord = {
-    id: 'default_demo',
-    batchId,
-    batchName,
-    courseId: targetCourse.id,
-    teacherEmail,
-    accounts: credentialList,
-    admissionCount: 5,
-    admissionFeeTotalInr: DEMO_FEE_SCHEDULE.admissionFeeInr * 5,
-    monthlyFeeTotalInr: DEMO_FEE_SCHEDULE.monthlyFeeInr * 5,
-    updatedAt: serverTimestamp(),
-  };
-  await setDoc(doc(db, 'demo_test_credentials', 'default_demo'), envRecord);
-
-  await logAuditEvent({
-    actorUid: admin.uid,
-    actorEmail: admin.email,
-    actorRole: admin.role,
-    action: 'DEMO_ENVIRONMENT_PROVISIONED',
-    targetType: 'demo_test_credentials',
-    targetId: 'default_demo',
-    summary: `Provisioned 1 Demo Teacher, ${batchName}, 5 Demo Parents, and 5 Demo Students (${autoApproveAdmissions ? 'approved & billed' : 'pending review'})`,
-  });
-
-  return {
-    environment: envRecord,
-    summaryMessage: `Demo Environment ready: 1 Demo Teacher (${teacherEmail}), ${batchName}, 5 Demo Parents, and 5 Demo Students (${autoApproveAdmissions ? 'approved + ₹5,000 admission & ₹2,500 monthly invoices created' : 'awaiting manual Confirm/Reject in Admissions'}).`,
-  };
-}
 

@@ -22,6 +22,7 @@ import {
   RefreshCw,
   Settings,
   TrendingUp,
+  Upload,
   User as UserIcon,
   Users,
   Video,
@@ -30,25 +31,35 @@ import {
 import { doc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import { auth, db } from '../../firebase';
 import {
+  attachSessionRecording,
   cancelLiveClassSession,
   createZoomLiveSession,
   downloadCsvReport,
   editLiveClassSession,
   endZoomLiveSession,
+  formatSessionDateTime,
   gradeHomeworkSubmission,
+  isPlaceholderZoomMeetingId,
+  isSafeAcademyUrl,
+  markAllNotificationsRead,
   markBatchAttendance,
   notifyBatchLiveClassStarted,
   recordLoginActivity,
+  registerLiveSessionForSmsReminder,
+  repairLiveSessionRoom,
   replySupportThread,
   resolveSessionTargetRecipients,
   reviewAudioSubmission,
   sanitizeId,
   sendInAppNotification,
+  sendManualClassSmsReminder,
   sendTeacherParentMessage,
   subscribeWhere,
   syncZoomSessionRecordings,
+  toggleSessionRecordingPublished,
   uploadAcademyFile,
   uploadAudioBlob,
+  uploadSessionRecordingBlob,
 } from '../../services/madrasaService';
 import {
   AttendanceRecord,
@@ -81,6 +92,7 @@ import { AudioPlayer, AudioRecorder } from '../AudioPlayer';
 import { BookReaderModal } from '../BookReaderModal';
 import { PWAInstallBanner } from '../PWAInstallBanner';
 import { NavGroup, PortalShell } from '../PortalShell';
+import { RecordedLecturePlayer } from '../RecordedLecturePlayer';
 import { NotificationsPanel, ProfileSettingsPanel } from '../SharedAccountPanels';
 import { ZoomLiveClassroom } from '../ZoomLiveClassroom';
 
@@ -119,8 +131,12 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
   const [actionNotice, setActionNotice] = useState('');
 
   const patchedSessionIdsRef = useRef<Set<string>>(new Set());
+  const smsSyncedSigRef = useRef<string>('');
   const isSandboxPreview = teacher.displayName.endsWith(' (Preview)');
   const [zoomApiConfigured, setZoomApiConfigured] = useState<boolean>(false);
+  const [smsGatewayReady, setSmsGatewayReady] = useState<boolean | null>(null);
+  const [smsProviderName, setSmsProviderName] = useState<string>('none');
+  const [sendingSmsSessionId, setSendingSmsSessionId] = useState<string | null>(null);
 
   // Live Class Schedule Form
   const [sessionBatchId, setSessionBatchId] = useState('');
@@ -132,14 +148,28 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
   const [sessionDuration, setSessionDuration] = useState(45);
   const [sessionTargetMode, setSessionTargetMode] = useState<'batch' | 'selected'>('batch');
   const [sessionTargetStudentUids, setSessionTargetStudentUids] = useState<string[]>([]);
+  const [sessionMeetingUrl, setSessionMeetingUrl] = useState('');
+  const [sessionPasscode, setSessionPasscode] = useState('');
   const [useZoomApiCreate, setUseZoomApiCreate] = useState(true);
+  const [reuseBatchRoom, setReuseBatchRoom] = useState(false);
   const [creatingSession, setCreatingSession] = useState(false);
   const [editingSession, setEditingSession] = useState<MadrasaLiveSession | null>(null);
   const [activeZoomSession, setActiveZoomSession] = useState<MadrasaLiveSession | null>(null);
+  const [previewRecordingSession, setPreviewRecordingSession] = useState<MadrasaLiveSession | null>(null);
   const [startingBatchId, setStartingBatchId] = useState<string | null>(null);
   const [endingSessionId, setEndingSessionId] = useState<string | null>(null);
   const [cancellingSessionId, setCancellingSessionId] = useState<string | null>(null);
   const [syncingRecordingId, setSyncingRecordingId] = useState<string | null>(null);
+  const [uploadingSessionRecId, setUploadingSessionRecId] = useState<string | null>(null);
+  const [uploadingSessionRecProgress, setUploadingSessionRecProgress] = useState(0);
+  const [togglingRecPublishId, setTogglingRecPublishId] = useState<string | null>(null);
+  const [smsBannerDismissed, setSmsBannerDismissed] = useState(() => {
+    try {
+      return localStorage.getItem('dqa_hide_sms_warning') === '1';
+    } catch {
+      return false;
+    }
+  });
   const [sessionRecordingMap, setSessionRecordingMap] = useState<Record<string, string>>({});
   const [sessionDurationMap, setSessionDurationMap] = useState<Record<string, number>>({});
   const [studentBatchFilter, setStudentBatchFilter] = useState('all');
@@ -151,6 +181,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
   const [audioSurah, setAudioSurah] = useState('');
   const [audioDesc, setAudioDesc] = useState('');
   const [audioFile, setAudioFile] = useState<File | null>(null);
+  const [audioFileKey, setAudioFileKey] = useState(0);
   const [audioLessonBlob, setAudioLessonBlob] = useState<{ blob: Blob; duration: number } | null>(null);
   const [uploadingAudio, setUploadingAudio] = useState(false);
 
@@ -161,8 +192,10 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
   const [vidDesc, setVidDesc] = useState('');
   const [vidUrl, setVidUrl] = useState('');
   const [vidFile, setVidFile] = useState<File | null>(null);
+  const [vidFileKey, setVidFileKey] = useState(0);
   const [vidDuration, setVidDuration] = useState(25);
   const [uploadingVideo, setUploadingVideo] = useState(false);
+  const [vidUploadProgress, setVidUploadProgress] = useState(0);
 
   // Audio Review State
   const [reviewFeedbackMap, setReviewFeedbackMap] = useState<Record<string, string>>({});
@@ -240,6 +273,11 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
     });
   }, [messagesReceived, messagesSent]);
 
+  const isApprovedTeacherOrAdmin =
+    teacher.approvalStatus === 'approved' ||
+    teacher.role === 'admin' ||
+    teacher.role === 'super_admin';
+
   useEffect(() => {
     void recordLoginActivity(teacher);
     const unsubs = [
@@ -261,10 +299,12 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
       subscribeWhere<SupportMessage>('support_tickets', 'senderUid', '==', teacher.uid, setMessagesSent),
       subscribeWhere<LoginActivityEntry>('login_activity', 'uid', '==', teacher.uid, setLoginActivity),
       subscribeWhere<TimetableEntry>('timetables', 'teacherUid', '==', teacher.uid, setTimetables),
-      subscribeWhere<FeeRecord>('fee_records', 'teacherUid', '==', teacher.uid, setFeeRecords),
+      ...(isApprovedTeacherOrAdmin
+        ? [subscribeWhere<FeeRecord>('fee_records', 'teacherUid', '==', teacher.uid, setFeeRecords)]
+        : []),
     ];
     return () => unsubs.forEach((u) => u());
-  }, [teacher.uid]);
+  }, [teacher.uid, isApprovedTeacherOrAdmin]);
 
   useEffect(() => {
     let active = true;
@@ -276,8 +316,14 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
           headers: { Authorization: `Bearer ${token}` },
         });
         if (res.ok && active) {
-          const data = (await res.json()) as { zoomApiConfigured?: boolean };
+          const data = (await res.json()) as {
+            zoomApiConfigured?: boolean;
+            smsConfigured?: boolean;
+            smsProvider?: string;
+          };
           setZoomApiConfigured(Boolean(data.zoomApiConfigured));
+          setSmsGatewayReady(Boolean(data.smsConfigured));
+          setSmsProviderName(String(data.smsProvider || 'none'));
         }
       } catch {
         // Ignore offline/function-only environments
@@ -290,7 +336,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
   }, []);
 
   useEffect(() => {
-    if (batches.length === 0 || liveSessions.length === 0) return;
+    if (!isApprovedTeacherOrAdmin || batches.length === 0 || liveSessions.length === 0) return;
     for (const sess of liveSessions) {
       if (
         sess.teacherUid !== teacher.uid ||
@@ -314,7 +360,28 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     }
-  }, [batches, assignedStudents, liveSessions, teacher.uid]);
+
+    // Register scheduled sessions with the backend 30-min automated SMS scheduler
+    const scheduled = liveSessions.filter((s) => s.status === 'scheduled');
+    if (scheduled.length > 0) {
+      const sig = `${scheduled.map((s) => `${s.id}:${s.scheduledDate}:${s.scheduledTime}:${s.reminderSent30Min}`).join('|')}::${assignedStudents.length}`;
+      if (smsSyncedSigRef.current !== sig) {
+        smsSyncedSigRef.current = sig;
+        void (async () => {
+          for (const s of scheduled) {
+            const syncRes = await registerLiveSessionForSmsReminder(s, assignedStudents);
+            if (syncRes?.reminderSent30Min && !s.reminderSent30Min) {
+              await updateDoc(doc(db, 'live_sessions', s.id), {
+                reminderSent30Min: true,
+                ...(syncRes.reminderSentAt ? { reminderSentAt: syncRes.reminderSentAt } : {}),
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+          }
+        })();
+      }
+    }
+  }, [batches, assignedStudents, liveSessions, teacher.uid, isApprovedTeacherOrAdmin]);
 
   const libCourseIds = useMemo(() => courses.slice(0, 10).map((c) => c.id), [courses]);
   const libCourseIdsKey = libCourseIds.join(',');
@@ -422,6 +489,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
 
   const handleScheduleOrEditLiveSession = async (e: FormEvent, startNowOverride = false) => {
     e.preventDefault();
+    if (creatingSession) return;
     const batch = batches.find((b) => b.id === sessionBatchId);
     if (!batch) return;
     if (!sessionTitle.trim()) {
@@ -467,6 +535,9 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
           durationMinutes: sessionDuration,
           startNow: startNowOverride,
           useZoomApi: useZoomApiCreate && zoomApiConfigured,
+          reuseBatchRoom,
+          manualMeetingUrl: sessionMeetingUrl.trim() || undefined,
+          manualPasscode: sessionPasscode.trim() || undefined,
           targetStudentUids: targetIds,
         });
         if (startNowOverride) {
@@ -474,13 +545,17 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
         }
         setActionNotice(
           `${startNowOverride ? 'Started' : 'Scheduled'} "${result.session.title}"${
-            result.usedZoomApi ? ' (Cloud-Recorded Zoom Meeting created)' : ''
-          } and notified ${result.session.allowedStudentUids?.length || 0} student(s) & parents.`
+            result.usedZoomApi ? ' (Real Zoom Meeting created)' : ` (Zoom #${result.session.zoomMeetingNumber})`
+          }${result.apiNotice ? ` — ${result.apiNotice}` : ''} and notified ${
+            result.session.allowedStudentUids?.length || 0
+          } student(s) & parents.`
         );
       }
       setSessionTitle('');
       setSessionSubjectName('');
       setSessionInstructions('');
+      setSessionMeetingUrl('');
+      setSessionPasscode('');
       setSessionTargetMode('batch');
       setSessionTargetStudentUids([]);
     } catch (err) {
@@ -490,23 +565,60 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
     }
   };
 
+  const handleManualSessionRecordingUpload = async (session: MadrasaLiveSession, file: File) => {
+    setUploadingSessionRecId(session.id);
+    setUploadingSessionRecProgress(0);
+    setActionError('');
+    try {
+      const uploaded = await uploadSessionRecordingBlob(
+        session.id,
+        file,
+        file.name,
+        (pct) => setUploadingSessionRecProgress(pct)
+      );
+      const isAudioFile =
+        file.type.startsWith('audio/') || /\.(mp3|m4a|wav|aac|ogg)$/i.test(file.name);
+      await attachSessionRecording({
+        sessionId: session.id,
+        ...(isAudioFile ? { recordingAudioUrl: uploaded.downloadUrl } : { recordingUrl: uploaded.downloadUrl }),
+        recordingSource: 'manual_upload',
+        recordingSizeBytes: uploaded.sizeBytes,
+        recordingPublished: true,
+        statusNote: `Uploaded manually (${file.name}).`,
+      });
+      setActionNotice(`Class recording attached to "${session.title}" and published to Students.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to upload class recording.');
+    } finally {
+      setUploadingSessionRecId(null);
+      setUploadingSessionRecProgress(0);
+    }
+  };
+
   const handleInstantGoLive = async (batch: MadrasaBatch) => {
     setStartingBatchId(batch.id);
     setActionError('');
     try {
       const existingLive = liveSessions.find((s) => s.batchId === batch.id && s.status === 'live');
       if (existingLive) {
+        let readySession = existingLive;
+        if (isPlaceholderZoomMeetingId(existingLive.zoomMeetingNumber)) {
+          readySession = await repairLiveSessionRoom(
+            existingLive,
+            useZoomApiCreate && zoomApiConfigured
+          );
+        }
         const batchStudents = assignedStudents.filter(
           (s) => batch.studentUids.includes(s.uid) || s.assignedBatchIds?.includes(batch.id)
         );
         await notifyBatchLiveClassStarted({
-          session: existingLive,
+          session: readySession,
           batch,
           students: batchStudents,
         });
-        setActiveZoomSession(existingLive);
+        setActiveZoomSession(readySession);
         setActiveTab('live-classes');
-        setActionNotice(`Opened active Live Zoom Sabak for ${batch.name}.`);
+        setActionNotice(`Opened active Live Sabak for ${batch.name}.`);
       } else {
         const now = new Date();
         const res = await createZoomLiveSession({
@@ -519,6 +631,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
           durationMinutes: 45,
           startNow: true,
           useZoomApi: useZoomApiCreate && zoomApiConfigured,
+          reuseBatchRoom: true,
         });
         setActiveZoomSession(res.session);
         setActiveTab('live-classes');
@@ -589,6 +702,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
       setAudioSurah('');
       setAudioDesc('');
       setAudioFile(null);
+      setAudioFileKey((k) => k + 1);
       setAudioLessonBlob(null);
       setActionNotice('Audio sabak lesson published and students notified.');
     } catch (err) {
@@ -600,26 +714,36 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
 
   const handleUploadRecordedVideo = async (e: FormEvent) => {
     e.preventDefault();
+    if (uploadingVideo) return;
+    if (!vidFile && !vidUrl.trim()) {
+      setActionError('Please select a video file to upload or enter a hosted MP4 video URL.');
+      return;
+    }
     setUploadingVideo(true);
+    setVidUploadProgress(0);
     setActionError('');
     try {
       const course = courses.find((c) => c.id === vidCourseId) || courses[0];
       let finalUrl = vidUrl.trim();
       let storagePath = '';
       if (vidFile) {
-        const up = await uploadAcademyFile(`academy/recorded_lessons`, vidFile);
+        const up = await uploadAcademyFile(`academy/recorded_lessons`, vidFile, (pct) =>
+          setVidUploadProgress(pct)
+        );
         finalUrl = up.downloadUrl;
         storagePath = up.storagePath;
       }
-      if (!finalUrl) return;
+      if (!finalUrl) {
+        throw new Error('Unable to resolve uploaded video URL.');
+      }
       const id = sanitizeId(`vid-${Date.now()}`);
       await setDoc(doc(db, 'recorded_lessons', id), {
         id,
         courseId: course.id,
         courseTitle: course.title,
-        chapterName: vidChapter,
-        title: vidTitle,
-        description: vidDesc,
+        chapterName: vidChapter.trim(),
+        title: vidTitle.trim(),
+        description: vidDesc.trim(),
         teacherUid: teacher.uid,
         teacherName: teacher.displayName,
         videoUrl: finalUrl,
@@ -632,11 +756,13 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
       setVidDesc('');
       setVidUrl('');
       setVidFile(null);
+      setVidFileKey((k) => k + 1);
       setActionNotice('Recorded video lesson published.');
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to publish recorded video.');
     } finally {
       setUploadingVideo(false);
+      setVidUploadProgress(0);
     }
   };
 
@@ -716,64 +842,76 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
     const stu = assignedStudents.find((s) => s.uid === progStudentUid);
     if (!stu) return;
     const course = courses.find((c) => c.id === stu.currentCourseId) || courses[0];
-    const id = sanitizeId(`prog-${stu.uid.slice(0, 20)}-${course.id.slice(0, 20)}`);
-    await setDoc(doc(db, 'student_progress', id), {
-      id,
-      studentUid: stu.uid,
-      studentName: stu.displayName,
-      ...(stu.linkedParentUids?.length ? { linkedParentUids: stu.linkedParentUids } : {}),
-      courseId: course.id,
-      courseTitle: course.title,
-      teacherUid: teacher.uid,
-      currentLesson: progLesson,
-      completedLessonsCount: progCompleted,
-      totalLessonsCount: course.totalLessons || 30,
-      memorizationSurah: progSurah,
-      memorizationPages: Math.round(progCompleted / 2),
-      readingAccuracyPct: progAccuracy,
-      tajweedScorePct: progTajweed,
-      revisionNotes: progNotes,
-      overallPct: Math.min(100, Math.round((progCompleted / (course.totalLessons || 30)) * 100)),
-      updatedAt: serverTimestamp(),
-    });
+    if (!course) return;
+    setActionError('');
+    try {
+      const id = sanitizeId(`prog-${stu.uid.slice(0, 20)}-${course.id.slice(0, 20)}`);
+      await setDoc(doc(db, 'student_progress', id), {
+        id,
+        studentUid: stu.uid,
+        studentName: stu.displayName,
+        ...(stu.linkedParentUids?.length ? { linkedParentUids: stu.linkedParentUids } : {}),
+        courseId: course.id,
+        courseTitle: course.title,
+        teacherUid: teacher.uid,
+        currentLesson: progLesson,
+        completedLessonsCount: progCompleted,
+        totalLessonsCount: course.totalLessons || 30,
+        memorizationSurah: progSurah,
+        memorizationPages: Math.round(progCompleted / 2),
+        readingAccuracyPct: progAccuracy,
+        tajweedScorePct: progTajweed,
+        revisionNotes: progNotes,
+        overallPct: Math.min(100, Math.round((progCompleted / (course.totalLessons || 30)) * 100)),
+        updatedAt: serverTimestamp(),
+      });
+      setActionNotice(`Progress saved for ${stu.displayName}.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to save student progress.');
+    }
   };
 
   const handleRecordRemark = async (e: FormEvent) => {
     e.preventDefault();
     const stu = assignedStudents.find((s) => s.uid === remStudentUid);
     if (!stu) return;
-    const id = sanitizeId(`rem-${Date.now()}`);
-    await setDoc(doc(db, 'teacher_remarks', id), {
-      id,
-      studentUid: stu.uid,
-      studentName: stu.displayName,
-      ...(stu.linkedParentUids?.length ? { linkedParentUids: stu.linkedParentUids } : {}),
-      teacherUid: teacher.uid,
-      teacherName: teacher.displayName,
-      batchId: batches[0]?.id || 'general',
-      type: remType,
-      title: remTitle,
-      reason: remReason,
-      createdAt: serverTimestamp(),
-    });
-    await sendInAppNotification({
-      targetUid: stu.uid,
-      title: `Teacher ${remType === 'warning' ? 'Warning' : 'Appreciation'}: ${remTitle}`,
-      message: remReason,
-      category: 'remark',
-    });
-    for (const pUid of stu.linkedParentUids || []) {
-      await sendInAppNotification({
-        targetUid: pUid,
-        title: `Teacher Remark for ${stu.displayName}`,
-        message: `[${remType.toUpperCase()}] ${remTitle}: ${remReason}`,
-        category: 'remark',
-        linkTab: 'remarks',
+    setActionError('');
+    try {
+      const id = sanitizeId(`rem-${Date.now()}`);
+      await setDoc(doc(db, 'teacher_remarks', id), {
+        id,
+        studentUid: stu.uid,
+        studentName: stu.displayName,
+        ...(stu.linkedParentUids?.length ? { linkedParentUids: stu.linkedParentUids } : {}),
+        teacherUid: teacher.uid,
+        teacherName: teacher.displayName,
+        batchId: batches[0]?.id || 'general',
+        type: remType,
+        title: remTitle,
+        reason: remReason,
+        createdAt: serverTimestamp(),
       });
+      await sendInAppNotification({
+        targetUid: stu.uid,
+        title: `Teacher ${remType === 'warning' ? 'Warning' : 'Appreciation'}: ${remTitle}`,
+        message: remReason,
+        category: 'remark',
+      });
+      for (const pUid of stu.linkedParentUids || []) {
+        await sendInAppNotification({
+          targetUid: pUid,
+          title: `Teacher Remark for ${stu.displayName}`,
+          message: `[${remType.toUpperCase()}] ${remTitle}: ${remReason}`,
+          category: 'remark',
+          linkTab: 'remarks',
+        });
+      }
+      setRemTitle('');
+      setRemReason('');
+      setActionNotice(`Saved ${remType} remark for ${stu.displayName} and notified student & parents.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to record teacher remark.');
     }
-    setRemTitle('');
-    setRemReason('');
-    setActionNotice(`Saved ${remType} remark for ${stu.displayName} and notified student & parents.`);
   };
 
   return (
@@ -785,6 +923,9 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
       onSelectTab={setActiveTab}
       notifications={notifications}
       onOpenNotifications={() => setActiveTab('notifications')}
+      onMarkAllRead={async () => {
+        await markAllNotificationsRead(notifications);
+      }}
       onSignOut={onSignOut}
     >
       {isSandboxPreview && (
@@ -1267,6 +1408,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                 currentUser={teacher}
                 canHost={true}
                 theme="emerald"
+                onSessionUpdated={(updated) => setActiveZoomSession(updated)}
               />
             </div>
           )}
@@ -1279,9 +1421,36 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                 </h2>
                 <p className="text-xs text-slate-500">
                   {zoomApiConfigured
-                    ? 'Zoom Server-to-Server OAuth active — auto-creates cloud-recorded Zoom meetings.'
-                    : 'Using assigned Batch Zoom Meeting IDs. Set ZOOM_ACCOUNT_ID / S2S keys in Secrets for auto-created cloud recordings.'}
+                    ? 'Zoom Server-to-Server OAuth active — auto-creates Zoom classrooms with screen sharing, Whiteboard, and built-in Browser Video + Audio Recording.'
+                    : 'Create Zoom classrooms using Zoom API, pasted Zoom links, or assigned recurring batch rooms — plus built-in Browser Video + Audio Recording.'}
                 </p>
+                {smsGatewayReady === false && !smsBannerDismissed && (
+                  <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5 mt-2 flex items-center justify-between gap-2">
+                    <span>
+                      SMS reminders optional: configure <code className="font-mono">TWILIO_*</code>,{' '}
+                      <code className="font-mono">FAST2SMS_API_KEY</code>, or <code className="font-mono">MSG91_*</code> in Secrets to enable automatic 30-min SMS reminders.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSmsBannerDismissed(true);
+                        try {
+                          localStorage.setItem('dqa_hide_sms_warning', '1');
+                        } catch {
+                          // ignore
+                        }
+                      }}
+                      className="shrink-0 font-semibold text-amber-950 underline cursor-pointer"
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                )}
+                {smsGatewayReady === true && (
+                  <p className="text-[11px] text-emerald-800 mt-1">
+                    Automatic 30-minute SMS reminders active via <strong className="uppercase">{smsProviderName}</strong> (includes direct Zoom Join Link).
+                  </p>
+                )}
               </div>
               {editingSession && (
                 <button
@@ -1307,64 +1476,113 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
             ) : (
               <form onSubmit={(e) => void handleScheduleOrEditLiveSession(e, false)} className="space-y-3 text-xs">
                 <div className="grid grid-cols-1 sm:grid-cols-6 gap-3">
-                  <select
-                    value={sessionBatchId}
-                    disabled={Boolean(editingSession)}
-                    onChange={(e) => {
-                      setSessionBatchId(e.target.value);
-                      setSessionTargetStudentUids([]);
-                    }}
-                    className="sm:col-span-2 px-3 py-2 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100"
-                  >
-                    {batches.map((b) => (
-                      <option key={b.id} value={b.id}>{b.name} ({b.studentUids.length} students)</option>
-                    ))}
-                  </select>
-                  <input
-                    type="text"
-                    placeholder="Subject / Kitaab (e.g. Tajweed)"
-                    value={sessionSubjectName}
-                    onChange={(e) => setSessionSubjectName(e.target.value)}
-                    className="sm:col-span-2 px-3 py-2 border border-slate-200 rounded-lg"
-                  />
-                  <input
-                    type="text"
-                    required
-                    placeholder="Class Topic (e.g. Surah Al-Mulk 1-10)"
-                    value={sessionTitle}
-                    onChange={(e) => setSessionTitle(e.target.value)}
-                    className="sm:col-span-2 px-3 py-2 border border-slate-200 rounded-lg"
-                  />
-                  <input
-                    type="date"
-                    value={sessionDate}
-                    onChange={(e) => setSessionDate(e.target.value)}
-                    className="px-3 py-2 border border-slate-200 rounded-lg"
-                  />
-                  <input
-                    type="time"
-                    value={sessionTime}
-                    onChange={(e) => setSessionTime(e.target.value)}
-                    className="px-3 py-2 border border-slate-200 rounded-lg"
-                  />
-                  <input
-                    type="number"
-                    min={10}
-                    max={240}
-                    value={sessionDuration}
-                    onChange={(e) => setSessionDuration(Number(e.target.value))}
-                    className="px-3 py-2 border border-slate-200 rounded-lg font-mono"
-                    title="Duration in minutes"
-                  />
-                  <select
-                    value={sessionTargetMode}
-                    onChange={(e) => setSessionTargetMode(e.target.value as 'batch' | 'selected')}
-                    className="sm:col-span-2 px-3 py-2 border border-slate-200 rounded-lg bg-white"
-                  >
-                    <option value="batch">Audience: Entire Assigned Group</option>
-                    <option value="selected">Audience: Specific Selected Students</option>
-                  </select>
+                  <div className="sm:col-span-2">
+                    <label className="block font-medium text-slate-700 mb-1">Assigned Batch / Group</label>
+                    <select
+                      value={sessionBatchId}
+                      disabled={Boolean(editingSession)}
+                      onChange={(e) => {
+                        setSessionBatchId(e.target.value);
+                        setSessionTargetStudentUids([]);
+                      }}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100"
+                    >
+                      {batches.map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name} ({b.studentUids.length} {b.studentUids.length === 1 ? 'student' : 'students'})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block font-medium text-slate-700 mb-1">Subject / Kitaab</label>
+                    <input
+                      type="text"
+                      placeholder="Subject / Kitaab (e.g. Tajweed)"
+                      value={sessionSubjectName}
+                      onChange={(e) => setSessionSubjectName(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block font-medium text-slate-700 mb-1">Class Topic *</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="Class Topic (e.g. Surah Al-Mulk 1-10)"
+                      value={sessionTitle}
+                      onChange={(e) => setSessionTitle(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Class Date</label>
+                    <input
+                      type="date"
+                      value={sessionDate}
+                      onChange={(e) => setSessionDate(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Start Time</label>
+                    <input
+                      type="time"
+                      value={sessionTime}
+                      onChange={(e) => setSessionTime(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-medium text-slate-700 mb-1">Duration (Min)</label>
+                    <input
+                      type="number"
+                      min={10}
+                      max={240}
+                      value={sessionDuration}
+                      onChange={(e) => setSessionDuration(Number(e.target.value))}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label className="block font-medium text-slate-700 mb-1">Student Audience</label>
+                    <select
+                      value={sessionTargetMode}
+                      onChange={(e) => setSessionTargetMode(e.target.value as 'batch' | 'selected')}
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                    >
+                      <option value="batch">Audience: Entire Assigned Group</option>
+                      <option value="selected">Audience: Specific Selected Students</option>
+                    </select>
+                  </div>
                 </div>
+
+                {!editingSession && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">
+                        Custom Zoom Link or 11-Digit Meeting ID (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="https://zoom.us/j/... or 11-digit Meeting ID"
+                        value={sessionMeetingUrl}
+                        onChange={(e) => setSessionMeetingUrl(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">Meeting Passcode (Optional)</label>
+                      <input
+                        type="text"
+                        placeholder="e.g. 786012"
+                        value={sessionPasscode}
+                        onChange={(e) => setSessionPasscode(e.target.value)}
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                      />
+                    </div>
+                  </div>
+                )}
 
                 {sessionTargetMode === 'selected' && (
                   <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
@@ -1394,30 +1612,45 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                   </div>
                 )}
 
-                <textarea
-                  rows={2}
-                  placeholder="Optional class instructions / verses to prepare..."
-                  value={sessionInstructions}
-                  onChange={(e) => setSessionInstructions(e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
-                />
+                <div>
+                  <label className="block font-medium text-slate-700 mb-1">Preparation Instructions (Optional)</label>
+                  <textarea
+                    rows={2}
+                    placeholder="Optional class instructions / verses to prepare..."
+                    value={sessionInstructions}
+                    onChange={(e) => setSessionInstructions(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                  />
+                </div>
 
-                {!editingSession && zoomApiConfigured && (
-                  <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={useZoomApiCreate}
-                      onChange={(e) => setUseZoomApiCreate(e.target.checked)}
-                    />
-                    <span>Auto-create Cloud-Recorded Zoom Meeting via Zoom Server-to-Server API</span>
-                  </label>
+                {!editingSession && (
+                  <div className="flex flex-wrap items-center gap-4 text-xs">
+                    {zoomApiConfigured && (
+                      <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={useZoomApiCreate}
+                          onChange={(e) => setUseZoomApiCreate(e.target.checked)}
+                        />
+                        <span>Auto-create Unique Zoom Meeting via Server-to-Server API</span>
+                      </label>
+                    )}
+                    <label className="inline-flex items-center gap-2 text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={reuseBatchRoom}
+                        onChange={(e) => setReuseBatchRoom(e.target.checked)}
+                      />
+                      <span>Use Batch&apos;s Recurring Room ID (only if no link/API)</span>
+                    </label>
+                  </div>
                 )}
 
                 <div className="flex flex-wrap gap-2">
                   <button
                     type="submit"
                     disabled={batches.length === 0 || creatingSession}
-                    className="px-5 py-2 font-semibold bg-[#064E3B] text-white rounded-lg cursor-pointer disabled:opacity-60"
+                    className="w-full sm:w-auto px-5 py-2 font-semibold bg-[#064E3B] text-white rounded-lg cursor-pointer disabled:opacity-60"
                   >
                     {creatingSession
                       ? 'Saving...'
@@ -1430,7 +1663,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                       type="button"
                       disabled={batches.length === 0 || creatingSession}
                       onClick={(e) => void handleScheduleOrEditLiveSession(e as unknown as FormEvent, true)}
-                      className="px-4 py-2 font-semibold bg-amber-400 text-slate-950 rounded-lg cursor-pointer disabled:opacity-60"
+                      className="w-full sm:w-auto px-4 py-2 font-semibold bg-amber-400 text-slate-950 rounded-lg cursor-pointer disabled:opacity-60"
                     >
                       Start Instant Live Class
                     </button>
@@ -1439,6 +1672,13 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
               </form>
             )}
           </div>
+
+          {previewRecordingSession && (
+            <RecordedLecturePlayer
+              session={previewRecordingSession}
+              onClose={() => setPreviewRecordingSession(null)}
+            />
+          )}
 
           <div className="bg-white border border-slate-200 rounded-xl divide-y divide-slate-200">
             {liveSessions.length === 0 ? (
@@ -1451,8 +1691,31 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                 const attendeeNames = (s.attendeeUids || []).map(
                   (uid) => assignedStudents.find((stu) => stu.uid === uid)?.displayName || uid.slice(0, 8)
                 );
+                const hasPlayableRecording = Boolean(
+                  s.recordingUrl ||
+                    s.recordingAudioUrl ||
+                    (s.recordingFiles && s.recordingFiles.some((rf) => Boolean(rf.playUrl || rf.downloadUrl)))
+                );
+                const recBadgeLabel =
+                  s.recordingStatus === 'completed' || hasPlayableRecording
+                    ? 'RECORDING READY'
+                    : s.recordingStatus === 'no_cloud_recording'
+                      ? 'NO CLOUD RECORDING'
+                      : s.recordingStatus === 'processing'
+                        ? 'PROCESSING'
+                        : 'NOT RECORDED';
+                const recBadgeCls =
+                  s.recordingStatus === 'completed' || hasPlayableRecording
+                    ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                    : s.recordingStatus === 'no_cloud_recording'
+                      ? 'bg-slate-100 text-slate-700 border border-slate-200'
+                      : s.recordingStatus === 'processing'
+                        ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                        : 'bg-slate-50 text-slate-500 border border-slate-200';
+                const isPublished = s.recordingPublished !== false;
+
                 return (
-                  <div key={s.id} className="p-4 flex flex-wrap items-start justify-between gap-4 text-xs">
+                  <div key={s.id} className="p-4 flex flex-col lg:flex-row lg:items-start lg:justify-between gap-4 text-xs">
                     <div className="space-y-1.5 min-w-0 flex-1">
                       <div className="font-bold text-slate-900 flex flex-wrap items-center gap-2">
                         <span>{s.title}</span>
@@ -1462,72 +1725,102 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                             LIVE
                           </span>
                         )}
+                        {s.status === 'completed' && (
+                          <span className="px-2 py-0.5 text-[10px] font-bold uppercase bg-slate-100 text-slate-700 rounded">
+                            COMPLETED
+                          </span>
+                        )}
                         {s.status === 'cancelled' && (
                           <span className="px-2 py-0.5 text-[10px] font-bold uppercase bg-slate-200 text-slate-700 rounded">
                             CANCELLED
                           </span>
                         )}
+                        {s.status === 'completed' && (
+                          <span className={`px-2 py-0.5 text-[10px] font-semibold uppercase rounded ${recBadgeCls}`}>
+                            {recBadgeLabel}
+                          </span>
+                        )}
                       </div>
-                      <div className="text-slate-500">
-                        {s.batchName} · {s.scheduledDate} {s.scheduledTime} · {s.durationMinutes}m · Zoom #{s.zoomMeetingNumber}
-                        {s.targetStudentUids?.length ? ` · ${s.targetStudentUids.length} Targeted Student(s)` : ' · Whole Group'}
-                        {typeof s.completedDurationMinutes === 'number' ? ` · ${s.completedDurationMinutes}m completed` : ''}
+                      <div className="text-slate-500 flex flex-wrap items-center gap-2">
+                        <span className="tabular-nums">
+                          {s.batchName} · {formatSessionDateTime(s.scheduledDate, s.scheduledTime)} · {s.durationMinutes}m · Zoom #{s.zoomMeetingNumber}
+                          {s.targetStudentUids?.length ? ` · ${s.targetStudentUids.length} Targeted Student(s)` : ' · Whole Group'}
+                          {typeof s.completedDurationMinutes === 'number' ? ` · ${s.completedDurationMinutes}m completed` : ''}
+                        </span>
+                        {s.status === 'scheduled' && (
+                          <span
+                            className={`px-2 py-0.5 text-[10px] font-semibold rounded ${
+                              s.reminderSent30Min
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : 'bg-slate-100 text-slate-600'
+                            }`}
+                          >
+                            {s.reminderSent30Min ? 'SMS Reminder Sent' : 'Auto SMS 30m Before'}
+                          </span>
+                        )}
                       </div>
                       {s.instructions && <p className="text-slate-600">{s.instructions}</p>}
                       {s.cancelledReason && (
                         <div className="text-red-700">Cancellation reason: {s.cancelledReason}</div>
+                      )}
+                      {s.recordingStatusNote && (
+                        <div className="text-[11px] text-slate-600">{s.recordingStatusNote}</div>
                       )}
                       {attendeeNames.length > 0 && (
                         <div className="text-emerald-800">
                           Joined Attendees ({attendeeNames.length}): {attendeeNames.join(', ')}
                         </div>
                       )}
-                      {(s.recordingUrl || (s.recordingFiles && s.recordingFiles.length > 0)) && (
-                        <div className="flex flex-wrap gap-2 pt-0.5">
-                          {s.recordingUrl && (
-                            <a href={s.recordingUrl} target="_blank" rel="noreferrer" className="text-emerald-700 font-semibold underline">
-                              Open Class Recording
-                            </a>
-                          )}
-                          {s.recordingFiles?.map((rf, idx) =>
-                            rf.playUrl ? (
-                              <a key={rf.id || idx} href={rf.playUrl} target="_blank" rel="noreferrer" className="text-emerald-700 underline">
-                                Cloud File #{idx + 1} ({rf.fileType})
-                              </a>
-                            ) : null
-                          )}
+                      {uploadingSessionRecId === s.id && (
+                        <div className="w-full max-w-xs space-y-1 pt-1">
+                          <div className="text-[11px] font-medium text-[#064E3B] tabular-nums">
+                            Uploading recording... {uploadingSessionRecProgress}%
+                          </div>
+                          <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                            <div
+                              className="h-full bg-[#064E3B] transition-all"
+                              style={{ width: `${uploadingSessionRecProgress}%` }}
+                            />
+                          </div>
                         </div>
                       )}
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto lg:justify-end">
                       {s.status !== 'cancelled' && s.status !== 'completed' && (
                         <button
                           type="button"
                           onClick={async () => {
                             setActionError('');
                             try {
-                              const patchPayload = !Array.isArray(s.allowedStudentUids) && targetBatch
+                              let targetSession = s;
+                              if (isPlaceholderZoomMeetingId(s.zoomMeetingNumber)) {
+                                targetSession = await repairLiveSessionRoom(
+                                  s,
+                                  useZoomApiCreate && zoomApiConfigured
+                                );
+                              }
+                              const patchPayload = !Array.isArray(targetSession.allowedStudentUids) && targetBatch
                                 ? resolveSessionTargetRecipients({
                                     batch: targetBatch,
                                     students: assignedStudents,
-                                    targetStudentUids: s.targetStudentUids,
+                                    targetStudentUids: targetSession.targetStudentUids,
                                   })
                                 : null;
                               const updatedSession: MadrasaLiveSession = {
-                                ...s,
+                                ...targetSession,
                                 status: 'live',
                                 ...(patchPayload ? patchPayload : {}),
                               };
-                              await updateDoc(doc(db, 'live_sessions', s.id), {
+                              await updateDoc(doc(db, 'live_sessions', targetSession.id), {
                                 status: 'live',
-                                ...(!s.startedAt ? { startedAt: serverTimestamp() } : {}),
+                                ...(!targetSession.startedAt ? { startedAt: serverTimestamp() } : {}),
                                 ...(patchPayload ? patchPayload : {}),
                                 updatedAt: serverTimestamp(),
                               });
                               const batchStudents = assignedStudents.filter(
                                 (stu) =>
                                   targetBatch?.studentUids.includes(stu.uid) ||
-                                  stu.assignedBatchIds?.includes(s.batchId)
+                                  stu.assignedBatchIds?.includes(targetSession.batchId)
                               );
                               await notifyBatchLiveClassStarted({
                                 session: updatedSession,
@@ -1535,18 +1828,48 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                                 students: batchStudents,
                               });
                               setActiveZoomSession(updatedSession);
-                              setActionNotice(`"${s.title}" is LIVE. Students & parents notified.`);
+                              setActionNotice(`"${targetSession.title}" is LIVE. Students & parents notified.`);
                             } catch (err) {
                               setActionError(err instanceof Error ? err.message : 'Unable to start live class.');
                             }
                           }}
-                          className="px-3 py-1.5 bg-[#064E3B] text-white font-semibold rounded-lg cursor-pointer"
+                          className="w-full sm:w-auto px-3.5 py-2 bg-[#064E3B] text-white font-semibold rounded-lg cursor-pointer text-center"
                         >
                           Start / Open Zoom
                         </button>
                       )}
                       {s.status === 'scheduled' && (
                         <>
+                          <button
+                            type="button"
+                            disabled={sendingSmsSessionId === s.id}
+                            onClick={async () => {
+                              setSendingSmsSessionId(s.id);
+                              setActionError('');
+                              try {
+                                const smsRes = await sendManualClassSmsReminder(s, assignedStudents);
+                                setActionNotice(
+                                  `Sent ${smsRes.sentCount} SMS reminder(s) via ${smsRes.provider.toUpperCase()} for "${s.title}"${
+                                    smsRes.skippedNoPhoneCount > 0
+                                      ? ` (${smsRes.skippedNoPhoneCount} skipped — missing mobile number)`
+                                      : ''
+                                  }.`
+                                );
+                              } catch (err) {
+                                setActionError(
+                                  err instanceof Error ? err.message : 'Unable to send SMS reminder.'
+                                );
+                              } finally {
+                                setSendingSmsSessionId(null);
+                              }
+                            }}
+                            className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 border border-amber-300 bg-amber-50 text-amber-900 font-medium rounded-lg hover:bg-amber-100 cursor-pointer disabled:opacity-60"
+                          >
+                            <Bell className="w-3 h-3" />
+                            <span>
+                              {sendingSmsSessionId === s.id ? 'Sending SMS...' : 'Send SMS Reminder'}
+                            </span>
+                          </button>
                           <button
                             type="button"
                             onClick={() => {
@@ -1576,9 +1899,12 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                             disabled={cancellingSessionId === s.id}
                             onClick={async () => {
                               setCancellingSessionId(s.id);
+                              setActionError('');
                               try {
                                 await cancelLiveClassSession({ session: s });
                                 setActionNotice(`Cancelled "${s.title}" and notified students & parents.`);
+                              } catch (err) {
+                                setActionError(err instanceof Error ? err.message : 'Unable to cancel live class.');
                               } finally {
                                 setCancellingSessionId(null);
                               }
@@ -1598,22 +1924,27 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                           <button
                             type="button"
                             onClick={async () => {
-                              const batchStudents = assignedStudents.filter(
-                                (stu) => targetBatch.studentUids.includes(stu.uid) || stu.assignedBatchIds?.includes(targetBatch.id)
-                              );
-                              await markBatchAttendance({
-                                teacher,
-                                batch: targetBatch,
-                                date: s.scheduledDate || new Date().toISOString().slice(0, 10),
-                                entries: batchStudents.map((stu) => ({
-                                  studentUid: stu.uid,
-                                  studentName: stu.displayName,
-                                  parentUid: stu.linkedParentUids?.[0],
-                                  linkedParentUids: stu.linkedParentUids,
-                                  status: 'present',
-                                })),
-                              });
-                              setActionNotice(`Marked ${batchStudents.length} student(s) present for ${s.batchName}.`);
+                              setActionError('');
+                              try {
+                                const batchStudents = assignedStudents.filter(
+                                  (stu) => targetBatch.studentUids.includes(stu.uid) || stu.assignedBatchIds?.includes(targetBatch.id)
+                                );
+                                await markBatchAttendance({
+                                  teacher,
+                                  batch: targetBatch,
+                                  date: s.scheduledDate || new Date().toISOString().slice(0, 10),
+                                  entries: batchStudents.map((stu) => ({
+                                    studentUid: stu.uid,
+                                    studentName: stu.displayName,
+                                    parentUid: stu.linkedParentUids?.[0],
+                                    linkedParentUids: stu.linkedParentUids,
+                                    status: 'present',
+                                  })),
+                                });
+                                setActionNotice(`Marked ${batchStudents.length} student(s) present for ${s.batchName}.`);
+                              } catch (err) {
+                                setActionError(err instanceof Error ? err.message : 'Unable to mark batch attendance.');
+                              }
                             }}
                             className="px-3 py-1.5 border border-emerald-300 text-emerald-800 rounded-lg hover:bg-emerald-50 cursor-pointer"
                           >
@@ -1654,14 +1985,15 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                                   completedDurationMinutes: sessionDurationMap[s.id] ?? s.durationMinutes,
                                 });
                                 if (sessionRecordingMap[s.id]?.trim()) {
-                                  await updateDoc(doc(db, 'live_sessions', s.id), {
+                                  await attachSessionRecording({
+                                    sessionId: s.id,
                                     recordingUrl: sessionRecordingMap[s.id].trim(),
-                                    recordingStatus: 'completed',
-                                    updatedAt: serverTimestamp(),
+                                    recordingSource: 'manual_upload',
+                                    recordingPublished: true,
                                   });
                                 }
                                 if (activeZoomSession?.id === s.id) setActiveZoomSession(null);
-                                setActionNotice(`Ended "${s.title}" and queued cloud recording processing.`);
+                                setActionNotice(`Ended "${s.title}". You can record, sync Zoom Cloud, or upload a class recording below.`);
                               } catch (err) {
                                 setActionError(err instanceof Error ? err.message : 'Unable to end live session.');
                               } finally {
@@ -1675,33 +2007,94 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                         </>
                       )}
                       {s.status === 'completed' && (
-                        <button
-                          type="button"
-                          disabled={syncingRecordingId === s.id}
-                          onClick={async () => {
-                            setSyncingRecordingId(s.id);
-                            setActionError('');
-                            try {
-                              const synced = await syncZoomSessionRecordings({
-                                session: s,
-                                canPersistToFirestore: true,
-                              });
-                              setActionNotice(
-                                synced.recordingUrl
-                                  ? `Cloud recording synced for "${s.title}".`
-                                  : `Zoom cloud recording status for "${s.title}": ${synced.recordingStatus}.`
-                              );
-                            } catch (err) {
-                              setActionError(err instanceof Error ? err.message : 'Unable to sync Zoom cloud recordings.');
-                            } finally {
-                              setSyncingRecordingId(null);
-                            }
-                          }}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 border border-emerald-200 text-emerald-800 rounded-lg hover:bg-emerald-50 cursor-pointer"
-                        >
-                          <RefreshCw className={`w-3 h-3 ${syncingRecordingId === s.id ? 'animate-spin' : ''}`} />
-                          <span>{syncingRecordingId === s.id ? 'Syncing...' : 'Sync Cloud Recording'}</span>
-                        </button>
+                        <>
+                          {hasPlayableRecording && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setPreviewRecordingSession(s)}
+                                className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#064E3B] text-white font-semibold rounded-lg hover:bg-[#053d2e] cursor-pointer"
+                              >
+                                <Video className="w-3.5 h-3.5" />
+                                <span>Watch Recording</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={togglingRecPublishId === s.id}
+                                onClick={async () => {
+                                  setTogglingRecPublishId(s.id);
+                                  try {
+                                    await toggleSessionRecordingPublished(s.id, !isPublished);
+                                    setActionNotice(
+                                      !isPublished
+                                        ? `Published recording for "${s.title}" to Students.`
+                                        : `Hid recording for "${s.title}" from Students.`
+                                    );
+                                  } catch (err) {
+                                    setActionError(err instanceof Error ? err.message : 'Unable to toggle visibility.');
+                                  } finally {
+                                    setTogglingRecPublishId(null);
+                                  }
+                                }}
+                                className={`px-2.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                                  isPublished
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : 'bg-slate-100 border-slate-300 text-slate-700'
+                                }`}
+                              >
+                                {isPublished ? 'Published' : 'Hidden'}
+                              </button>
+                            </>
+                          )}
+                          <label className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 bg-white text-slate-700 rounded-lg hover:bg-slate-50 cursor-pointer font-medium">
+                            <Upload className="w-3 h-3" />
+                            <span>
+                              {uploadingSessionRecId === s.id
+                                ? `${uploadingSessionRecProgress}%`
+                                : hasPlayableRecording
+                                  ? 'Replace Video/Audio'
+                                  : 'Upload Recording'}
+                            </span>
+                            <input
+                              type="file"
+                              accept="video/*,audio/*,.mp4,.webm,.m4a,.mp3,.wav"
+                              disabled={uploadingSessionRecId === s.id}
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (file) void handleManualSessionRecordingUpload(s, file);
+                                e.target.value = '';
+                              }}
+                              className="sr-only"
+                            />
+                          </label>
+                          <button
+                            type="button"
+                            disabled={syncingRecordingId === s.id}
+                            onClick={async () => {
+                              setSyncingRecordingId(s.id);
+                              setActionError('');
+                              try {
+                                const synced = await syncZoomSessionRecordings({
+                                  session: s,
+                                  canPersistToFirestore: true,
+                                });
+                                setActionNotice(
+                                  synced.recordingUrl || synced.recordingAudioUrl
+                                    ? `Cloud recording synced for "${s.title}".`
+                                    : synced.statusNote || `Recording status for "${s.title}": ${synced.recordingStatus}.`
+                                );
+                              } catch (err) {
+                                setActionError(err instanceof Error ? err.message : 'Unable to sync Zoom cloud recordings.');
+                              } finally {
+                                setSyncingRecordingId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 border border-emerald-200 text-emerald-800 rounded-lg hover:bg-emerald-50 cursor-pointer"
+                          >
+                            <RefreshCw className={`w-3 h-3 ${syncingRecordingId === s.id ? 'animate-spin' : ''}`} />
+                            <span>{syncingRecordingId === s.id ? 'Syncing...' : 'Sync Zoom'}</span>
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -1723,47 +2116,59 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
               </p>
             </div>
             <form onSubmit={(e) => void handleUploadAudioLesson(e)} className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-              <select
-                value={audioBatchId}
-                onChange={(e) => {
-                  setAudioBatchId(e.target.value);
-                  const b = batches.find((x) => x.id === e.target.value);
-                  if (b) setAudioCourseId(b.courseId);
-                }}
-                className="px-3 py-2 border border-slate-200 rounded-lg bg-white"
-              >
-                <option value="">Select Batch (or Course-wide)...</option>
-                {batches.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name} ({b.studentUids.length} students)
-                  </option>
-                ))}
-              </select>
-              <select
-                value={audioCourseId}
-                onChange={(e) => setAudioCourseId(e.target.value)}
-                className="px-3 py-2 border border-slate-200 rounded-lg bg-white"
-              >
-                {courses.map((c) => (
-                  <option key={c.id} value={c.id}>{c.title}</option>
-                ))}
-              </select>
-              <input
-                type="text"
-                required
-                placeholder="Lesson Title (e.g. Sabak 5: Surah Al-Mulk 1-5)"
-                value={audioLessonTitle}
-                onChange={(e) => setAudioLessonTitle(e.target.value)}
-                className="px-3 py-2 border border-slate-200 rounded-lg"
-              />
-              <input
-                type="text"
-                required
-                placeholder="Surah / Qaida Lesson Reference"
-                value={audioSurah}
-                onChange={(e) => setAudioSurah(e.target.value)}
-                className="px-3 py-2 border border-slate-200 rounded-lg"
-              />
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Target Batch</label>
+                <select
+                  value={audioBatchId}
+                  onChange={(e) => {
+                    setAudioBatchId(e.target.value);
+                    const b = batches.find((x) => x.id === e.target.value);
+                    if (b) setAudioCourseId(b.courseId);
+                  }}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                >
+                  <option value="">Select Batch (or Course-wide)...</option>
+                  {batches.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name} ({b.studentUids.length} {b.studentUids.length === 1 ? 'student' : 'students'})
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Course</label>
+                <select
+                  value={audioCourseId}
+                  onChange={(e) => setAudioCourseId(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                >
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>{c.title}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Lesson Title *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Lesson Title (e.g. Sabak 5: Surah Al-Mulk 1-5)"
+                  value={audioLessonTitle}
+                  onChange={(e) => setAudioLessonTitle(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Surah / Qaida Reference *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Surah / Qaida Lesson Reference"
+                  value={audioSurah}
+                  onChange={(e) => setAudioSurah(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
               <div className="sm:col-span-2">
                 <AudioRecorder
                   label="Record Sabak Directly with Microphone (or Upload File Below)"
@@ -1776,6 +2181,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
               <div className="sm:col-span-2">
                 <label className="block font-medium text-slate-700 mb-1">Or Choose Pre-recorded Audio File (MP3/WAV/M4A)</label>
                 <input
+                  key={audioFileKey}
                   type="file"
                   accept="audio/*"
                   onChange={(e) => {
@@ -1785,13 +2191,16 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                   className="w-full px-3 py-1.5 border border-slate-200 rounded-lg"
                 />
               </div>
-              <textarea
-                rows={2}
-                placeholder="Listening & Tajweed instructions for students..."
-                value={audioDesc}
-                onChange={(e) => setAudioDesc(e.target.value)}
-                className="sm:col-span-2 px-3 py-2 border border-slate-200 rounded-lg"
-              />
+              <div className="sm:col-span-2">
+                <label className="block font-medium text-slate-700 mb-1">Listening &amp; Tajweed Instructions</label>
+                <textarea
+                  rows={2}
+                  placeholder="Listening & Tajweed instructions for students..."
+                  value={audioDesc}
+                  onChange={(e) => setAudioDesc(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
               <button
                 type="submit"
                 disabled={uploadingAudio || (!audioFile && !audioLessonBlob)}
@@ -1809,7 +2218,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                 <div className="text-xs text-slate-500">
                   {l.surahOrLesson} · {l.courseTitle}
                 </div>
-                <AudioPlayer src={l.audioUrl} />
+                <AudioPlayer src={l.audioUrl} knownDuration={l.durationSeconds} />
               </div>
             ))}
           </div>
@@ -1821,67 +2230,194 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
           <div className="bg-white border border-slate-200 rounded-xl p-6">
             <h2 className="text-base font-bold text-slate-900 mb-4">Publish Recorded Video Lesson</h2>
             <form onSubmit={(e) => void handleUploadRecordedVideo(e)} className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-              <select
-                value={vidCourseId}
-                onChange={(e) => setVidCourseId(e.target.value)}
-                className="px-3 py-2 border border-slate-200 rounded-lg bg-white"
-              >
-                {courses.map((c) => (
-                  <option key={c.id} value={c.id}>{c.title}</option>
-                ))}
-              </select>
-              <input
-                type="text"
-                required
-                placeholder="Chapter Name (e.g. Chapter 2: Madd Rules)"
-                value={vidChapter}
-                onChange={(e) => setVidChapter(e.target.value)}
-                className="px-3 py-2 border border-slate-200 rounded-lg"
-              />
-              <input
-                type="text"
-                required
-                placeholder="Lesson Title"
-                value={vidTitle}
-                onChange={(e) => setVidTitle(e.target.value)}
-                className="px-3 py-2 border border-slate-200 rounded-lg"
-              />
-              <input
-                type="number"
-                min={1}
-                placeholder="Duration (min)"
-                value={vidDuration}
-                onChange={(e) => setVidDuration(Number(e.target.value))}
-                className="px-3 py-2 border border-slate-200 rounded-lg font-mono"
-              />
-              <input
-                type="file"
-                accept="video/*"
-                onChange={(e) => setVidFile(e.target.files?.[0] || null)}
-                className="px-3 py-1.5 border border-slate-200 rounded-lg"
-              />
-              <input
-                type="url"
-                placeholder="Or hosted MP4 video URL"
-                value={vidUrl}
-                onChange={(e) => setVidUrl(e.target.value)}
-                className="px-3 py-2 border border-slate-200 rounded-lg"
-              />
-              <textarea
-                rows={2}
-                placeholder="Lesson summary..."
-                value={vidDesc}
-                onChange={(e) => setVidDesc(e.target.value)}
-                className="sm:col-span-2 px-3 py-2 border border-slate-200 rounded-lg"
-              />
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Course</label>
+                <select
+                  value={vidCourseId}
+                  onChange={(e) => setVidCourseId(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                >
+                  {courses.map((c) => (
+                    <option key={c.id} value={c.id}>{c.title}</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Chapter / Unit Name *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Chapter Name (e.g. Chapter 2: Madd Rules)"
+                  value={vidChapter}
+                  onChange={(e) => setVidChapter(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Lesson Title *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="Lesson Title"
+                  value={vidTitle}
+                  onChange={(e) => setVidTitle(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Duration (Minutes)</label>
+                <input
+                  type="number"
+                  min={1}
+                  placeholder="Duration (min)"
+                  value={vidDuration}
+                  onChange={(e) => setVidDuration(Number(e.target.value))}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Upload Video File (MP4 / WebM)</label>
+                <input
+                  key={vidFileKey}
+                  type="file"
+                  accept="video/*"
+                  onChange={(e) => setVidFile(e.target.files?.[0] || null)}
+                  className="w-full px-3 py-1.5 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Or Hosted Video URL</label>
+                <input
+                  type="url"
+                  placeholder="https://... (MP4 or hosted video link)"
+                  value={vidUrl}
+                  onChange={(e) => setVidUrl(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block font-medium text-slate-700 mb-1">Lesson Summary</label>
+                <textarea
+                  rows={2}
+                  placeholder="Lesson summary..."
+                  value={vidDesc}
+                  onChange={(e) => setVidDesc(e.target.value)}
+                  className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                />
+              </div>
               <button
                 type="submit"
                 disabled={uploadingVideo}
-                className="sm:w-fit px-5 py-2 font-semibold bg-[#064E3B] text-white rounded-lg cursor-pointer"
+                className="sm:w-fit px-5 py-2 font-semibold bg-[#064E3B] text-white rounded-lg cursor-pointer disabled:opacity-60"
               >
-                {uploadingVideo ? 'Publishing...' : 'Publish Recorded Lesson'}
+                {uploadingVideo
+                  ? vidUploadProgress > 0
+                    ? `Publishing... ${vidUploadProgress}%`
+                    : 'Publishing...'
+                  : 'Publish Recorded Lesson'}
               </button>
             </form>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200">
+              <h3 className="text-sm font-bold text-slate-900">Recorded Live Classes &amp; Past Lectures</h3>
+              <p className="text-xs text-slate-500">
+                Manage recordings captured from your live classes (In-App Recorder, Zoom Cloud, or manual uploads)
+              </p>
+            </div>
+            {previewRecordingSession && (
+              <div className="p-4 border-b border-slate-200 bg-slate-50">
+                <RecordedLecturePlayer
+                  session={previewRecordingSession}
+                  onClose={() => setPreviewRecordingSession(null)}
+                />
+              </div>
+            )}
+            {liveSessions.filter((s) => s.status === 'completed' || s.recordingUrl || s.recordingAudioUrl).length === 0 ? (
+              <div className="p-6 text-xs text-slate-500">
+                Completed live classes will appear here so you can attach or preview recordings.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-200">
+                {liveSessions
+                  .filter((s) => s.status === 'completed' || s.recordingUrl || s.recordingAudioUrl)
+                  .map((s) => {
+                    const hasPlayable = Boolean(
+                      s.recordingUrl ||
+                        s.recordingAudioUrl ||
+                        (s.recordingFiles && s.recordingFiles.some((rf) => Boolean(rf.playUrl || rf.downloadUrl)))
+                    );
+                    const isPublished = s.recordingPublished !== false;
+                    return (
+                      <div key={`rec-lib-${s.id}`} className="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                        <div className="space-y-1 min-w-0">
+                          <div className="font-bold text-slate-900">
+                            {s.title} {s.subjectName ? `· ${s.subjectName}` : ''}
+                          </div>
+                          <div className="text-slate-500 tabular-nums">
+                            {s.batchName} · {formatSessionDateTime(s.scheduledDate, s.scheduledTime)} ·{' '}
+                            {s.recordingSource ? s.recordingSource.replace(/_/g, ' ') : 'No recording yet'}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {hasPlayable && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setPreviewRecordingSession(s)}
+                                className="px-3 py-1.5 bg-[#064E3B] text-white font-semibold rounded-lg cursor-pointer"
+                              >
+                                Watch / Listen
+                              </button>
+                              <button
+                                type="button"
+                                disabled={togglingRecPublishId === s.id}
+                                onClick={async () => {
+                                  setTogglingRecPublishId(s.id);
+                                  try {
+                                    await toggleSessionRecordingPublished(s.id, !isPublished);
+                                  } finally {
+                                    setTogglingRecPublishId(null);
+                                  }
+                                }}
+                                className={`px-2.5 py-1.5 rounded-lg border font-medium cursor-pointer ${
+                                  isPublished
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : 'bg-slate-100 border-slate-300 text-slate-700'
+                                }`}
+                              >
+                                {isPublished ? 'Published' : 'Hidden'}
+                              </button>
+                            </>
+                          )}
+                          <label className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer font-medium">
+                            <Upload className="w-3 h-3" />
+                            <span>
+                              {uploadingSessionRecId === s.id
+                                ? `${uploadingSessionRecProgress}%`
+                                : hasPlayable
+                                  ? 'Replace File'
+                                  : 'Upload Video/Audio'}
+                            </span>
+                            <input
+                              type="file"
+                              accept="video/*,audio/*,.mp4,.webm,.m4a,.mp3,.wav"
+                              disabled={uploadingSessionRecId === s.id}
+                              onChange={(e) => {
+                                const file = e.target.files?.[0];
+                                if (file) void handleManualSessionRecordingUpload(s, file);
+                                e.target.value = '';
+                              }}
+                              className="sr-only"
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1959,29 +2495,65 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                     </span>
                   </div>
 
-                  <AudioPlayer src={sub.studentAudioUrl} title="Student Quran Recitation" />
+                  <AudioPlayer
+                    src={sub.studentAudioUrl}
+                    title="Student Quran Recitation"
+                    knownDuration={sub.durationSeconds}
+                  />
+
+                  {(sub.status === 'approved' || sub.status === 're_record_requested') && (
+                    <div className="bg-emerald-50/70 border border-emerald-200 rounded-lg p-3.5 text-xs space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-bold text-emerald-950">Saved Review Summary</span>
+                        {typeof sub.tajweedScore === 'number' && (
+                          <span className="font-mono font-bold tabular-nums text-emerald-900">
+                            Score: {sub.tajweedScore}/100
+                          </span>
+                        )}
+                      </div>
+                      {sub.teacherFeedback && (
+                        <p className="text-slate-800">{sub.teacherFeedback}</p>
+                      )}
+                      {sub.teacherFeedbackAudioUrl && (
+                        <AudioPlayer
+                          src={sub.teacherFeedbackAudioUrl}
+                          title="Saved Teacher Voice Feedback"
+                        />
+                      )}
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
-                    <input
-                      type="text"
-                      placeholder="Tajweed corrections & feedback..."
-                      value={reviewFeedbackMap[sub.id] ?? sub.teacherFeedback ?? ''}
-                      onChange={(e) =>
-                        setReviewFeedbackMap((p) => ({ ...p, [sub.id]: e.target.value }))
-                      }
-                      className="sm:col-span-3 px-3 py-2 border border-slate-200 rounded-lg"
-                    />
-                    <input
-                      type="number"
-                      min={0}
-                      max={100}
-                      placeholder="Score /100"
-                      value={reviewScoreMap[sub.id] ?? sub.tajweedScore ?? 90}
-                      onChange={(e) =>
-                        setReviewScoreMap((p) => ({ ...p, [sub.id]: Number(e.target.value) }))
-                      }
-                      className="px-3 py-2 border border-slate-200 rounded-lg font-mono"
-                    />
+                    <div className="sm:col-span-3">
+                      <label className="block font-medium text-slate-700 mb-1">
+                        Teacher Remarks / Tajweed Feedback
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Tajweed corrections & feedback..."
+                        value={reviewFeedbackMap[sub.id] ?? sub.teacherFeedback ?? ''}
+                        onChange={(e) =>
+                          setReviewFeedbackMap((p) => ({ ...p, [sub.id]: e.target.value }))
+                        }
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-medium text-slate-700 mb-1">
+                        Marks / Score (out of 100)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        placeholder="Score /100"
+                        value={reviewScoreMap[sub.id] ?? sub.tajweedScore ?? 90}
+                        onChange={(e) =>
+                          setReviewScoreMap((p) => ({ ...p, [sub.id]: Number(e.target.value) }))
+                        }
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg font-mono tabular-nums"
+                      />
+                    </div>
                   </div>
 
                   <AudioRecorder
@@ -2011,11 +2583,15 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                             submission: sub,
                             status: 'approved',
                             teacherFeedback:
-                              reviewFeedbackMap[sub.id] || 'MashaAllah, recitation approved.',
-                            tajweedScore: reviewScoreMap[sub.id] ?? 90,
-                            teacherFeedbackAudioUrl: fbUrl,
+                              reviewFeedbackMap[sub.id] ?? sub.teacherFeedback ?? 'MashaAllah, recitation approved.',
+                            tajweedScore: reviewScoreMap[sub.id] ?? sub.tajweedScore ?? 90,
+                            teacherFeedbackAudioUrl: fbUrl || sub.teacherFeedbackAudioUrl,
                           });
-                          setActionNotice(`Approved ${sub.studentName}'s Sabak and notified student & parent.`);
+                          setActionNotice(
+                            sub.status === 'pending_review'
+                              ? `Approved ${sub.studentName}'s Sabak and notified student & parent.`
+                              : `Updated feedback for ${sub.studentName}'s Sabak.`
+                          );
                         } catch (err) {
                           setActionError(err instanceof Error ? err.message : 'Unable to save Sabak review.');
                         } finally {
@@ -2025,7 +2601,13 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                       className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#064E3B] text-white rounded-lg cursor-pointer disabled:opacity-60"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
-                      <span>{reviewingSubId === sub.id ? 'Saving...' : 'Approve Sabak'}</span>
+                      <span>
+                        {reviewingSubId === sub.id
+                          ? 'Saving...'
+                          : sub.status === 'pending_review'
+                            ? 'Approve Sabak'
+                            : 'Update Feedback'}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -2046,9 +2628,9 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                             submission: sub,
                             status: 're_record_requested',
                             teacherFeedback:
-                              reviewFeedbackMap[sub.id] || 'Please review Makharij and re-record.',
-                            tajweedScore: reviewScoreMap[sub.id] ?? 65,
-                            teacherFeedbackAudioUrl: fbUrl,
+                              reviewFeedbackMap[sub.id] ?? sub.teacherFeedback ?? 'Please review Makharij and re-record.',
+                            tajweedScore: reviewScoreMap[sub.id] ?? sub.tajweedScore ?? 65,
+                            teacherFeedbackAudioUrl: fbUrl || sub.teacherFeedbackAudioUrl,
                           });
                           setActionNotice(`Requested re-recording from ${sub.studentName} and sent feedback.`);
                         } catch (err) {
@@ -2136,7 +2718,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                   <span className="uppercase font-mono">{sub.status}</span>
                 </div>
                 <p className="text-slate-600">{sub.notes}</p>
-                {sub.fileUrl && (
+                {sub.fileUrl && isSafeAcademyUrl(sub.fileUrl) && (
                   <a href={sub.fileUrl} target="_blank" rel="noreferrer" className="text-emerald-700 underline">
                     Download Attachment ({sub.fileName})
                   </a>
@@ -2308,26 +2890,28 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
             {filteredAttReport.length === 0 ? (
               <div className="p-6 text-xs text-slate-500">No attendance history in this period.</div>
             ) : (
-              <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                  <tr>
-                    <th className="py-2.5 px-6">Date</th>
-                    <th className="py-2.5 px-6">Student</th>
-                    <th className="py-2.5 px-6">Group</th>
-                    <th className="py-2.5 px-6">Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {filteredAttReport.slice(0, 40).map((r) => (
-                    <tr key={r.id}>
-                      <td className="py-2.5 px-6 font-mono">{r.date}</td>
-                      <td className="py-2.5 px-6 font-semibold">{r.studentName}</td>
-                      <td className="py-2.5 px-6">{r.batchName}</td>
-                      <td className="py-2.5 px-6 uppercase font-semibold">{r.status}</td>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                    <tr>
+                      <th className="py-2.5 px-6 whitespace-nowrap">Date</th>
+                      <th className="py-2.5 px-6">Student</th>
+                      <th className="py-2.5 px-6 whitespace-nowrap">Group</th>
+                      <th className="py-2.5 px-6">Status</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {filteredAttReport.slice(0, 40).map((r) => (
+                      <tr key={r.id}>
+                        <td className="py-2.5 px-6 font-mono whitespace-nowrap">{r.date}</td>
+                        <td className="py-2.5 px-6 font-semibold">{r.studentName}</td>
+                        <td className="py-2.5 px-6 whitespace-nowrap">{r.batchName}</td>
+                        <td className="py-2.5 px-6 uppercase font-semibold">{r.status}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
         </div>
@@ -2441,24 +3025,30 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                 e.preventDefault();
                 const batch = batches.find((b) => b.id === examBatchId);
                 if (!batch) return;
-                const id = sanitizeId(`exm-${Date.now()}`);
-                await setDoc(doc(db, 'exams', id), {
-                  id,
-                  courseId: batch.courseId,
-                  courseTitle: batch.courseTitle,
-                  batchId: batch.id,
-                  batchName: batch.name,
-                  title: examTitle,
-                  subjectName: examSubject,
-                  examDate,
-                  maxMarks: examMaxMarks,
-                  passingMarks: Math.round(examMaxMarks * 0.4),
-                  teacherUid: teacher.uid,
-                  teacherName: teacher.displayName,
-                  createdAt: serverTimestamp(),
-                });
-                setResExamId(id);
-                setExamTitle('');
+                setActionError('');
+                try {
+                  const id = sanitizeId(`exm-${Date.now()}`);
+                  await setDoc(doc(db, 'exams', id), {
+                    id,
+                    courseId: batch.courseId,
+                    courseTitle: batch.courseTitle,
+                    batchId: batch.id,
+                    batchName: batch.name,
+                    title: examTitle,
+                    subjectName: examSubject,
+                    examDate,
+                    maxMarks: examMaxMarks,
+                    passingMarks: Math.round(examMaxMarks * 0.4),
+                    teacherUid: teacher.uid,
+                    teacherName: teacher.displayName,
+                    createdAt: serverTimestamp(),
+                  });
+                  setResExamId(id);
+                  setExamTitle('');
+                  setActionNotice('Exam created.');
+                } catch (err) {
+                  setActionError(err instanceof Error ? err.message : 'Unable to create exam.');
+                }
               }}
               className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs"
             >
@@ -2517,45 +3107,50 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                 const ex = exams.find((x) => x.id === (resExamId || exams[0]?.id));
                 const stu = assignedStudents.find((s) => s.uid === resStudentUid);
                 if (!ex || !stu) return;
-                const id = sanitizeId(`res-${ex.id.slice(0, 14)}-${stu.uid.slice(0, 14)}`);
-                const pct = Math.round((resMarks / ex.maxMarks) * 100);
-                const grade = pct >= 90 ? 'A+' : pct >= 80 ? 'A' : pct >= 70 ? 'B' : pct >= 50 ? 'C' : 'Needs Revision';
-                await setDoc(doc(db, 'exam_results', id), {
-                  id,
-                  examId: ex.id,
-                  examTitle: ex.title,
-                  subjectName: ex.subjectName,
-                  courseId: ex.courseId,
-                  batchId: ex.batchId,
-                  studentUid: stu.uid,
-                  studentName: stu.displayName,
-                  ...(stu.linkedParentUids?.length ? { linkedParentUids: stu.linkedParentUids } : {}),
-                  marksObtained: resMarks,
-                  maxMarks: ex.maxMarks,
-                  grade,
-                  remarks: resRemarks || 'Reviewed by Ustadh/Ustadha.',
-                  published: true,
-                  recordedByUid: teacher.uid,
-                  createdAt: serverTimestamp(),
-                });
-                await sendInAppNotification({
-                  targetUid: stu.uid,
-                  title: `Exam Result Published: ${ex.title}`,
-                  message: `Marks: ${resMarks}/${ex.maxMarks} (Grade ${grade})`,
-                  category: 'exam',
-                  linkTab: 'exams',
-                });
-                for (const pUid of stu.linkedParentUids || []) {
+                setActionError('');
+                try {
+                  const id = sanitizeId(`res-${ex.id.slice(0, 14)}-${stu.uid.slice(0, 14)}`);
+                  const pct = Math.round((resMarks / ex.maxMarks) * 100);
+                  const grade = pct >= 90 ? 'A+' : pct >= 80 ? 'A' : pct >= 70 ? 'B' : pct >= 50 ? 'C' : 'Needs Revision';
+                  await setDoc(doc(db, 'exam_results', id), {
+                    id,
+                    examId: ex.id,
+                    examTitle: ex.title,
+                    subjectName: ex.subjectName,
+                    courseId: ex.courseId,
+                    batchId: ex.batchId,
+                    studentUid: stu.uid,
+                    studentName: stu.displayName,
+                    ...(stu.linkedParentUids?.length ? { linkedParentUids: stu.linkedParentUids } : {}),
+                    marksObtained: resMarks,
+                    maxMarks: ex.maxMarks,
+                    grade,
+                    remarks: resRemarks || 'Reviewed by Ustadh/Ustadha.',
+                    published: true,
+                    recordedByUid: teacher.uid,
+                    createdAt: serverTimestamp(),
+                  });
                   await sendInAppNotification({
-                    targetUid: pUid,
-                    title: `Exam Result Published for ${stu.displayName}: ${ex.title}`,
+                    targetUid: stu.uid,
+                    title: `Exam Result Published: ${ex.title}`,
                     message: `Marks: ${resMarks}/${ex.maxMarks} (Grade ${grade})`,
                     category: 'exam',
                     linkTab: 'exams',
                   });
+                  for (const pUid of stu.linkedParentUids || []) {
+                    await sendInAppNotification({
+                      targetUid: pUid,
+                      title: `Exam Result Published for ${stu.displayName}: ${ex.title}`,
+                      message: `Marks: ${resMarks}/${ex.maxMarks} (Grade ${grade})`,
+                      category: 'exam',
+                      linkTab: 'exams',
+                    });
+                  }
+                  setResRemarks('');
+                  setActionNotice(`Published ${ex.title} result for ${stu.displayName}.`);
+                } catch (err) {
+                  setActionError(err instanceof Error ? err.message : 'Unable to record exam result.');
                 }
-                setResRemarks('');
-                setActionNotice(`Published ${ex.title} result for ${stu.displayName}.`);
               }}
               className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs"
             >
@@ -2837,7 +3432,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                       >
                         Read / Print PDF
                       </button>
-                      {/^https:\/\//i.test(res.fileUrl || '') && (
+                      {isSafeAcademyUrl(res.fileUrl) && (
                         <a
                           href={res.fileUrl}
                           target="_blank"

@@ -14,6 +14,7 @@ export const MADRASA_LIMITS = {
   descMax: 1200,
   urlMax: 1200,
   fileMaxBytes: 25 * 1024 * 1024,
+  recordingMaxBytes: 100 * 1024 * 1024,
 } as const;
 
 export type UserRole =
@@ -39,11 +40,6 @@ export const ROLE_LABELS: Record<UserRole, string> = {
   female_student: 'Female Student',
   parent: 'Parent / Guardian',
 };
-
-export const DEMO_FEE_SCHEDULE = {
-  admissionFeeInr: 1000,
-  monthlyFeeInr: 500,
-} as const;
 
 export function getPortalForRole(role: UserRole): PortalType {
   if (role === 'super_admin' || role === 'admin') return 'admin';
@@ -97,11 +93,21 @@ export interface MadrasaUser {
   linkedParentNames?: string[];
   currentCourseId?: string;
   preferredLanguage?: string;
-  permissions?: AdminPermissions;
-  isDemo?: boolean;
+  permissions?: string[] | AdminPermissions;
+  studentActivated?: boolean;
+  activatedAt?: unknown;
+  admissionId?: string;
+  admissionFeeId?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
+
+export type AdmissionStatus =
+  | 'pending'
+  | 'approved'
+  | 'rejected'
+  | 'cancelled'
+  | 'correction_requested';
 
 export interface AdmissionApplication {
   id: string;
@@ -125,14 +131,18 @@ export interface AdmissionApplication {
   photoUrl?: string;
   documentUrl?: string;
   parentConsent: boolean;
-  status: 'pending' | 'approved' | 'rejected' | 'correction_requested';
+  status: AdmissionStatus;
   adminNotes?: string;
+  cancelledReason?: string;
   assignedStudentCode?: string;
   assignedBatchId?: string;
   assignedTeacherUid?: string;
   admissionFeeInr: number;
+  admissionFeeStatus?: 'pending' | 'payment_initiated' | 'paid' | 'verified' | 'waived';
+  admissionFeeId?: string;
+  studentActivated?: boolean;
+  activatedAt?: unknown;
   submittedByUid?: string;
-  isDemo?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -141,7 +151,7 @@ export interface AdmissionTracking {
   applicationNumber: string;
   studentName: string;
   courseTitle: string;
-  status: 'pending' | 'approved' | 'rejected' | 'correction_requested';
+  status: AdmissionStatus;
   remarks?: string;
   assignedStudentCode?: string;
   updatedAt?: unknown;
@@ -212,10 +222,11 @@ export interface MadrasaBatch {
   timingLabel: string;
   language: string;
   zoomMeetingNumber: string;
+  meetingUrl?: string;
+  meetingProvider?: 'zoom';
   studentUids: string[];
   linkedParentUids?: string[];
   status: 'active' | 'archived';
-  isDemo?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -261,16 +272,30 @@ export interface MadrasaLiveSession {
   zoomMeetingNumber: string;
   zoomUuid?: string;
   zoomPasscode?: string;
+  meetingUrl?: string;
+  joinUrl?: string;
+  startUrl?: string;
+  meetingProvider?: 'zoom';
   status: 'scheduled' | 'live' | 'completed' | 'cancelled';
   cancelledReason?: string;
   targetStudentUids?: string[];
   allowedStudentUids?: string[];
   linkedParentUids?: string[];
   attendeeUids?: string[];
-  recordingStatus?: 'none' | 'processing' | 'completed';
+  recordingStatus?: 'none' | 'processing' | 'completed' | 'no_cloud_recording';
   recordingUrl?: string;
+  recordingAudioUrl?: string;
   recordingFiles?: ZoomRecordingFile[];
+  recordingSource?: 'browser_recorder' | 'zoom_cloud' | 'manual_upload';
+  recordingSizeBytes?: number;
+  recordingDurationSeconds?: number;
+  recordingPublished?: boolean;
+  recordingStatusNote?: string;
   completedDurationMinutes?: number;
+  reminderSent30Min?: boolean;
+  reminderSentAt?: string;
+  reminderRecipientUids?: string[];
+  reminderLastError?: string;
   startedAt?: unknown;
   endedAt?: unknown;
   createdAt?: unknown;
@@ -506,11 +531,15 @@ export interface FeeRecord {
   parentUid?: string;
   linkedParentUids?: string[];
   teacherUid?: string;
+  admissionId?: string;
   courseId: string;
   courseTitle: string;
-  feeType: 'admission' | 'monthly' | 'exam' | 'other';
+  feeType: 'admission' | 'monthly' | 'books' | 'additional' | 'exam' | 'other';
   billingMonth: string;
   baseAmountInr: number;
+  booksFeeInr?: number;
+  additionalFeeInr?: number;
+  additionalFeeLabel?: string;
   discountInr: number;
   lateFeeInr: number;
   totalAmountInr: number;
@@ -518,44 +547,55 @@ export interface FeeRecord {
   dueDate: string;
   status: FeeStatus;
   receiptNumber?: string;
-  paymentMethod?: 'razorpay' | 'cash' | 'demo_simulated' | '';
+  paymentMethod?: 'razorpay' | 'upi_qr' | 'razorpay_qr' | 'cash' | '';
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
+  razorpayQrId?: string;
+  transactionId?: string;
+  upiTransactionRef?: string;
+  paymentQrPayload?: string;
   verifiedByUid?: string;
   verifiedAt?: unknown;
   rejectionReason?: string;
   refundReason?: string;
-  isDemo?: boolean;
   notes?: string;
   paidAt?: unknown;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
 
-export interface DemoCredentialAccount {
-  uid: string;
-  role: UserRole;
-  portal: PortalType;
-  displayName: string;
-  email: string;
-  password: string;
-  studentCode?: string;
-  linkedParentEmail?: string;
-  batchName?: string;
-}
-
-export interface DemoEnvironmentRecord {
-  id: string;
-  batchId: string;
-  batchName: string;
-  courseId: string;
-  teacherEmail: string;
-  accounts: DemoCredentialAccount[];
-  admissionCount: number;
-  admissionFeeTotalInr: number;
-  monthlyFeeTotalInr: number;
+export interface AcademyFeeSettings {
+  admissionFeeInr: number;
+  defaultMonthlyTuitionFeeInr: number;
+  courseMonthlyFees: Record<string, number>;
+  booksFeeInr: number;
+  additionalFeeInr: number;
+  additionalFeeLabel: string;
+  defaultDiscountInr: number;
+  monthlyBillingDay: number;
+  gracePeriodDays: number;
+  upiId: string;
+  upiPayeeName: string;
+  razorpayQrEnabled: boolean;
+  updatedByUid?: string;
+  updatedByName?: string;
   updatedAt?: unknown;
 }
+
+export const DEFAULT_FEE_SETTINGS: AcademyFeeSettings = {
+  admissionFeeInr: 500,
+  defaultMonthlyTuitionFeeInr: 1500,
+  courseMonthlyFees: {},
+  booksFeeInr: 0,
+  additionalFeeInr: 0,
+  additionalFeeLabel: 'Academy Resource & Study Material Fee',
+  defaultDiscountInr: 0,
+  monthlyBillingDay: 5,
+  gracePeriodDays: 5,
+  upiId: '',
+  upiPayeeName: 'DARUL QURAN ACADEMY',
+  razorpayQrEnabled: true,
+};
 
 export interface ExpenseRecord {
   id: string;
@@ -779,7 +819,7 @@ export const INITIAL_MADRASA_COURSES: Omit<MadrasaCourse, 'createdAt' | 'updated
     durationMonths: 24,
     totalLessons: 120,
     monthlyFeeInr: 2500,
-    admissionFeeInr: 1000,
+    admissionFeeInr: 500,
     gradingCriteria: 'Sabak retention (40%), Sabqi accuracy (35%), Manzil Dhor exam (25%)',
     syllabusTopics: [
       'Juz 30 & Juz 29 Foundation Hifz',

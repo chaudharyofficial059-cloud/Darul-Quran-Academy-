@@ -1,0 +1,11 @@
+node_modules
+dist
+android-parent-app/.gradle
+android-parent-app/**/build
+.academy-uploads
+.academy-sms-schedule.json
+.env*
+!.env.example
+*.jks
+*.keystore
+*.log

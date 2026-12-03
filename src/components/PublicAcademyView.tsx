@@ -11,27 +11,34 @@ import {
   Lock,
   Search,
   ShieldCheck,
-  UserCheck,
   UserPlus,
   Users,
   X,
 } from 'lucide-react';
 import { signInWithGoogle, signOutUser } from '../firebase';
 import {
+  consumeLastPortalAuthError,
+  consumePendingAuthPortalTarget,
+  ensureMadrasaUser,
   lookupAdmissionStatus,
   registerUserWithEmail,
   resetUserPassword,
+  setLastPortalAuthError,
+  setPendingAuthPortalTarget,
   setPendingPortalHint,
   signInUserWithEmail,
   submitAdmissionApplication,
+  subscribeFeeSettings,
   uploadAcademyFile,
   verifyCertificatePublic,
 } from '../services/madrasaService';
 import {
+  AcademyFeeSettings,
   AdmissionApplication,
   AdmissionTracking,
   BOOTSTRAP_ADMIN_EMAIL,
   CertificateRecord,
+  DEFAULT_FEE_SETTINGS,
   GenderType,
   INITIAL_MADRASA_COURSES,
   MadrasaCourse,
@@ -60,6 +67,12 @@ export function PublicAcademyView({
   onNavigateRoute,
 }: PublicAcademyViewProps) {
   const displayCourses = courses.length > 0 ? courses : INITIAL_MADRASA_COURSES;
+  const [feeSettings, setFeeSettings] = useState<AcademyFeeSettings>(DEFAULT_FEE_SETTINGS);
+
+  useEffect(() => {
+    const unsub = subscribeFeeSettings(setFeeSettings);
+    return () => unsub();
+  }, []);
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [selectedPortal, setSelectedPortal] = useState<PortalType>(dedicatedPortal || 'student');
@@ -99,9 +112,21 @@ export function PublicAcademyView({
   };
 
   useEffect(() => {
+    const savedError = consumeLastPortalAuthError();
     if (dedicatedPortal) {
       configurePortalState(dedicatedPortal, 'signin');
       setAuthModalOpen(false);
+      if (savedError && savedError.portal === dedicatedPortal) {
+        setAuthErr(savedError.message);
+      } else if (savedError) {
+        setAuthErr(savedError.message);
+      }
+      return;
+    }
+    if (savedError) {
+      configurePortalState(savedError.portal, 'signin');
+      setAuthModalOpen(true);
+      setAuthErr(savedError.message);
       return;
     }
     const p = new URLSearchParams(window.location.search).get('portal');
@@ -144,10 +169,13 @@ export function PublicAcademyView({
   const [certError, setCertError] = useState('');
 
   const handleGoogleLogin = async () => {
+    const targetPortal = dedicatedPortal || selectedPortal;
     setAuthErr('');
+    setAuthMsg('');
     setAuthBusy(true);
     try {
-      if (selectedPortal !== 'admin') {
+      setPendingAuthPortalTarget(targetPortal);
+      if (targetPortal !== 'admin') {
         setPendingPortalHint({
           role: authRole,
           gender: authGender,
@@ -155,11 +183,32 @@ export function PublicAcademyView({
       } else {
         setPendingPortalHint(null);
       }
-      await signInWithGoogle();
+
+      const cred = await signInWithGoogle();
+      const profile = await ensureMadrasaUser(cred.user, undefined, targetPortal);
+      const actualPortal = getPortalForRole(profile.role);
+
+      if (actualPortal !== targetPortal) {
+        const errMsg = `Access denied for ${targetPortal.toUpperCase()} Portal: ${profile.email} belongs to the ${actualPortal.toUpperCase()} Portal. Please use a dedicated ${targetPortal} email or open /${actualPortal}.`;
+        setLastPortalAuthError({ portal: targetPortal, message: errMsg });
+        consumePendingAuthPortalTarget();
+        await signOutUser();
+        setAuthErr(errMsg);
+        return;
+      }
+
+      consumePendingAuthPortalTarget();
       setAuthModalOpen(false);
     } catch (err) {
       setPendingPortalHint(null);
-      setAuthErr(err instanceof Error ? err.message : 'Google Sign-In failed.');
+      consumePendingAuthPortalTarget();
+      const rawMsg = err instanceof Error ? err.message : 'Google Sign-In failed.';
+      const cleanMsg = rawMsg.replace(/^ADMIN_PORTAL_UNAUTHORIZED:\s*/i, '');
+      if (rawMsg.includes('ADMIN_PORTAL_UNAUTHORIZED')) {
+        setLastPortalAuthError({ portal: targetPortal, message: cleanMsg });
+        await signOutUser().catch(() => {});
+      }
+      setAuthErr(cleanMsg);
     } finally {
       setAuthBusy(false);
     }
@@ -167,18 +216,19 @@ export function PublicAcademyView({
 
   const handleEmailAuth = async (e: FormEvent) => {
     e.preventDefault();
+    const targetPortal = dedicatedPortal || selectedPortal;
     setAuthErr('');
     setAuthMsg('');
     const cleanEmail = authEmail.trim().toLowerCase();
 
     // Prevent Bootstrap Admin email from signing in inside Teacher/Student/Parent login UI
     if (
-      authTab === 'signin' &&
-      selectedPortal !== 'admin' &&
+      authTab !== 'reset' &&
+      targetPortal !== 'admin' &&
       cleanEmail === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()
     ) {
       setAuthErr(
-        `Admin email (${cleanEmail}) is only authorized for /admin. Please sign in at /admin or use a dedicated ${selectedPortal} account.`
+        `Admin email (${cleanEmail}) is only authorized for /admin. Please sign in at /admin or use a dedicated ${targetPortal} account.`
       );
       return;
     }
@@ -186,21 +236,28 @@ export function PublicAcademyView({
     setAuthBusy(true);
     try {
       if (authTab === 'signin') {
+        setPendingAuthPortalTarget(targetPortal);
         const cred = await signInUserWithEmail(authEmail, authPassword);
-        const { ensureMadrasaUser } = await import('../services/madrasaService');
-        const profile = await ensureMadrasaUser(cred.user);
+        const profile = await ensureMadrasaUser(cred.user, undefined, targetPortal);
         const actualPortal = getPortalForRole(profile.role);
-        if (dedicatedPortal && actualPortal !== dedicatedPortal) {
+        if (actualPortal !== targetPortal) {
+          const errMsg = `Access denied for ${targetPortal.toUpperCase()} Portal: ${cleanEmail} belongs to the ${actualPortal.toUpperCase()} Portal. Please use a dedicated ${targetPortal} email or open /${actualPortal}.`;
+          setLastPortalAuthError({ portal: targetPortal, message: errMsg });
+          consumePendingAuthPortalTarget();
           await signOutUser();
-          setAuthErr(
-            `Access denied on /${dedicatedPortal}: ${cleanEmail} belongs to the ${actualPortal.toUpperCase()} Portal. Please use a ${dedicatedPortal} email or open /${actualPortal}.`
-          );
+          setAuthErr(errMsg);
           return;
         }
+        consumePendingAuthPortalTarget();
         setAuthModalOpen(false);
       } else if (authTab === 'register') {
-        if (selectedPortal === 'admin') {
+        if (targetPortal === 'admin') {
           setAuthErr('Admin accounts cannot self-register.');
+          return;
+        }
+        const expectedRolePortal = getPortalForRole(authRole);
+        if (expectedRolePortal !== targetPortal) {
+          setAuthErr(`Selected account role must match the ${targetPortal} portal.`);
           return;
         }
         await registerUserWithEmail({
@@ -211,14 +268,21 @@ export function PublicAcademyView({
           role: authRole,
           phone: authPhone,
         });
+        consumePendingAuthPortalTarget();
         setAuthModalOpen(false);
       } else {
         await resetUserPassword(authEmail);
         setAuthMsg('Password reset link sent to ' + authEmail);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Authentication failed.';
-      if (msg.includes('operation-not-allowed')) {
+      consumePendingAuthPortalTarget();
+      const rawMsg = err instanceof Error ? err.message : 'Authentication failed.';
+      const msg = rawMsg.replace(/^ADMIN_PORTAL_UNAUTHORIZED:\s*/i, '');
+      if (rawMsg.includes('ADMIN_PORTAL_UNAUTHORIZED')) {
+        setLastPortalAuthError({ portal: targetPortal, message: msg });
+        await signOutUser().catch(() => {});
+        setAuthErr(msg);
+      } else if (msg.includes('operation-not-allowed')) {
         setAuthErr(
           'Email/Password login is not enabled in Firebase Console yet. Click "Continue with Google" below for instant access, or enable Email/Password in Firebase Console -> Authentication -> Sign-in method.'
         );
@@ -282,7 +346,7 @@ export function PublicAcademyView({
         ...(photoUrl ? { photoUrl } : {}),
         ...(documentUrl ? { documentUrl } : {}),
         parentConsent,
-        admissionFeeInr: selectedCourse.admissionFeeInr,
+        admissionFeeInr: feeSettings.admissionFeeInr,
         ...(currentUid ? { submittedByUid: currentUid } : {}),
       });
 
@@ -307,7 +371,7 @@ export function PublicAcademyView({
         teacherGenderPref,
         parentConsent: true,
         status: 'pending',
-        admissionFeeInr: selectedCourse.admissionFeeInr,
+        admissionFeeInr: feeSettings.admissionFeeInr,
       });
     } catch (err) {
       setAdmError(err instanceof Error ? err.message : 'Unable to submit admission.');
@@ -320,18 +384,26 @@ export function PublicAcademyView({
     e.preventDefault();
     setTrackError('');
     setTrackResult(null);
-    const res = await lookupAdmissionStatus(trackCode);
-    if (!res) setTrackError('No application found for ' + trackCode);
-    else setTrackResult(res);
+    try {
+      const res = await lookupAdmissionStatus(trackCode);
+      if (!res) setTrackError('No application found for ' + trackCode);
+      else setTrackResult(res);
+    } catch (err) {
+      setTrackError(err instanceof Error ? err.message : 'Unable to check application status.');
+    }
   };
 
   const handleCertLookup = async (e: FormEvent) => {
     e.preventDefault();
     setCertError('');
     setCertResult(null);
-    const res = await verifyCertificatePublic(certCode);
-    if (!res) setCertError('No active certificate found for code ' + certCode);
-    else setCertResult(res);
+    try {
+      const res = await verifyCertificatePublic(certCode);
+      if (!res) setCertError('No active certificate found for code ' + certCode);
+      else setCertResult(res);
+    } catch (err) {
+      setCertError(err instanceof Error ? err.message : 'Unable to verify certificate code.');
+    }
   };
 
   const originUrl = typeof window !== 'undefined' ? window.location.origin : '';
@@ -348,17 +420,17 @@ export function PublicAcademyView({
       {!isLockedRoute && (
         <div>
           <div className="text-[11px] font-semibold text-slate-500 mb-1.5">Select Portal</div>
-          <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 rounded-lg text-[11px] font-semibold">
-            {(['student', 'teacher', 'parent', 'admin'] as const).map((p) => (
+          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg text-[11px] font-semibold">
+            {(['student', 'parent'] as const).map((p) => (
               <button
                 key={p}
                 type="button"
-                onClick={() => openPortalAuth(p, authTab === 'register' && p !== 'admin' ? 'register' : 'signin')}
+                onClick={() => openPortalAuth(p, authTab === 'register' ? 'register' : 'signin')}
                 className={`py-1.5 rounded-md capitalize cursor-pointer ${
                   selectedPortal === p ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                 }`}
               >
-                {p}
+                {p === 'student' ? 'Student Portal' : 'Parent Portal'}
               </button>
             ))}
           </div>
@@ -384,48 +456,59 @@ export function PublicAcademyView({
         ))}
       </div>
 
-      {selectedPortal !== 'admin' && (
-        <div className="grid grid-cols-2 gap-3 bg-slate-50 border border-slate-200 rounded-lg p-3">
-          <div>
-            <label className="block text-[11px] font-medium text-slate-700 mb-1">Portal Role</label>
-            <select
-              value={authRole}
-              onChange={(e) => {
-                const r = e.target.value as typeof authRole;
-                setAuthRole(r);
-                if (r.startsWith('female')) setAuthGender('female');
-                if (r.startsWith('male')) setAuthGender('male');
-              }}
-              className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
-            >
-              {selectedPortal === 'student' && (
-                <>
-                  <option value="male_student">Male Student</option>
-                  <option value="female_student">Female Student</option>
-                </>
-              )}
-              {selectedPortal === 'teacher' && (
-                <>
-                  <option value="male_teacher">Male Teacher (Ustadh)</option>
-                  <option value="female_teacher">Female Teacher (Ustadha)</option>
-                </>
-              )}
-              {selectedPortal === 'parent' && (
-                <option value="parent">Parent / Guardian</option>
-              )}
-            </select>
+      {selectedPortal !== 'admin' ? (
+        <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2">
+          <div className="text-[11px] text-slate-500">
+            {authTab === 'register'
+              ? 'Select your portal role & gender for this new account:'
+              : 'Existing accounts always verify their database role; below applies only to first-time Google sign-ups:'}
           </div>
-          <div>
-            <label className="block text-[11px] font-medium text-slate-700 mb-1">Gender</label>
-            <select
-              value={authGender}
-              onChange={(e) => setAuthGender(e.target.value as GenderType)}
-              className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
-            >
-              <option value="male">Male</option>
-              <option value="female">Female</option>
-            </select>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">Portal Role</label>
+              <select
+                value={authRole}
+                onChange={(e) => {
+                  const r = e.target.value as typeof authRole;
+                  setAuthRole(r);
+                  if (r.startsWith('female')) setAuthGender('female');
+                  if (r.startsWith('male')) setAuthGender('male');
+                }}
+                className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+              >
+                {selectedPortal === 'student' && (
+                  <>
+                    <option value="male_student">Male Student</option>
+                    <option value="female_student">Female Student</option>
+                  </>
+                )}
+                {selectedPortal === 'teacher' && (
+                  <>
+                    <option value="male_teacher">Male Teacher (Ustadh)</option>
+                    <option value="female_teacher">Female Teacher (Ustadha)</option>
+                  </>
+                )}
+                {selectedPortal === 'parent' && (
+                  <option value="parent">Parent / Guardian</option>
+                )}
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">Gender</label>
+              <select
+                value={authGender}
+                onChange={(e) => setAuthGender(e.target.value as GenderType)}
+                className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
+              >
+                <option value="male">Male</option>
+                <option value="female">Female</option>
+              </select>
+            </div>
           </div>
+        </div>
+      ) : (
+        <div className="bg-purple-50 border border-purple-200 rounded-lg p-2.5 text-[11px] text-purple-900">
+          Authorized Academy Administration only. Teachers, Students, and Parents must sign in using their separate accounts on their own portals.
         </div>
       )}
 
@@ -568,27 +651,9 @@ export function PublicAcademyView({
             <ArrowLeft className="w-4 h-4" />
             <span>Back to DARUL QURAN ACADEMY Home</span>
           </button>
-          <div className="flex flex-wrap items-center gap-2 text-[11px]">
-            {(['student', 'teacher', 'parent', 'admin'] as const).map((p) => (
-              <a
-                key={p}
-                href={`/${p}`}
-                onClick={(e) => {
-                  if (onNavigateRoute) {
-                    e.preventDefault();
-                    onNavigateRoute(`/${p}`);
-                  }
-                }}
-                className={`px-2.5 py-1 rounded-md border capitalize ${
-                  dedicatedPortal === p
-                    ? 'bg-amber-400 text-slate-950 border-amber-300 font-bold'
-                    : 'bg-white/10 text-white border-white/15 hover:bg-white/20'
-                }`}
-              >
-                /{p}
-              </a>
-            ))}
-          </div>
+          <span className="px-2.5 py-1 rounded-md border border-white/15 bg-white/10 text-[11px] font-mono text-amber-200">
+            Role-Locked Access · /{dedicatedPortal}
+          </span>
         </header>
 
         <main className="flex-1 flex items-center justify-center p-4 sm:p-8">
@@ -625,7 +690,7 @@ export function PublicAcademyView({
 
           <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-slate-200">
             <a href="#portals" className="hover:text-amber-300 transition-colors whitespace-nowrap shrink-0">
-              4 Portals
+              Student &amp; Parent
             </a>
             <a href="#programs" className="hover:text-amber-300 transition-colors whitespace-nowrap shrink-0">
               Programs
@@ -644,7 +709,7 @@ export function PublicAcademyView({
               onClick={() => openPortalAuth('student', 'signin')}
               className="px-4 py-2 text-xs font-semibold text-[#0A1931] bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              Portal Sign In
+              Student / Parent Sign In
             </button>
           </div>
         </div>
@@ -683,7 +748,7 @@ export function PublicAcademyView({
                     className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-white/10 hover:bg-white/20 border border-white/20 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <Lock className="w-4 h-4" />
-                    <span>Student · Teacher · Parent · Admin Login</span>
+                    <span>Student &amp; Parent Portal Login</span>
                   </button>
                 </div>
               </div>
@@ -720,8 +785,8 @@ export function PublicAcademyView({
                 </div>
               </div>
               <div>
-                <div className="text-slate-300 mb-1">Unified Portals</div>
-                <div className="text-lg font-bold text-white">Student · Teacher · Parent · Admin</div>
+                <div className="text-slate-300 mb-1">Family &amp; Learning Access</div>
+                <div className="text-lg font-bold text-white">Student Portal · Parent App</div>
               </div>
               <div>
                 <div className="text-slate-300 mb-1">Admissions Desk</div>
@@ -731,22 +796,22 @@ export function PublicAcademyView({
           </div>
         </section>
 
-        {/* Dedicated 4 Portals Entry Section */}
+        {/* Public Student & Parent Portal Access Section (Admin & Teacher stay isolated at direct URLs) */}
         <section id="portals" className="bg-white border-b border-slate-200 py-12">
           <div className="max-w-7xl mx-auto px-6">
             <div className="mb-7">
-              <div className="text-xs font-semibold text-amber-700 mb-1">DEDICATED ROLE PORTALS</div>
+              <div className="text-xs font-semibold text-amber-700 mb-1">STUDENT &amp; PARENT ACCESS</div>
               <h2 className="text-2xl sm:text-3xl font-bold text-[#0F2547]">
-                Choose Your Portal to Sign In or Register
+                Sign In to Your Student or Parent Portal
               </h2>
               <p className="text-xs text-slate-600 mt-1">
-                Separate secure dashboards for Students, Teachers (Ustadh/Ustadha), Parents/Guardians, and Academy Administration.
+                Students join Live Zoom Sabak and submit Audio Sabak in Google Chrome. Parents manage admissions, fees, and child progress via the Parent Portal or Android App.
               </p>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
               {/* Student Portal */}
-              <div className="rounded-xl border border-blue-200 bg-gradient-to-b from-[#0A1931] to-[#133262] text-white p-5 flex flex-col justify-between gap-4">
+              <div className="rounded-xl border border-blue-200 bg-gradient-to-b from-[#0A1931] to-[#133262] text-white p-6 flex flex-col justify-between gap-4">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <div className="w-10 h-10 rounded-lg bg-amber-400/15 border border-amber-300/40 flex items-center justify-center text-amber-300">
@@ -754,9 +819,9 @@ export function PublicAcademyView({
                     </div>
                     <span className="text-[11px] font-mono text-amber-200/90">/student</span>
                   </div>
-                  <h3 className="text-base font-bold text-amber-300">Student Portal</h3>
+                  <h3 className="text-base font-bold text-amber-300">Student Portal (Web / Chrome)</h3>
                   <p className="text-xs text-slate-200 leading-relaxed">
-                    Join Live Sabak, record &amp; submit Quran Audio Sabak, view homework, attendance, exams, and certificates.
+                    Activated automatically after Admin approval and verified admission fee payment. Join Live Sabak, record &amp; submit Quran Audio Sabak, view homework, attendance, exams, and certificates.
                   </p>
                 </div>
                 <div className="space-y-2">
@@ -792,69 +857,22 @@ export function PublicAcademyView({
                 </div>
               </div>
 
-              {/* Teacher Portal */}
-              <div className="rounded-xl border border-emerald-200 bg-gradient-to-b from-[#043629] to-[#065F46] text-white p-5 flex flex-col justify-between gap-4">
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="w-10 h-10 rounded-lg bg-amber-400/15 border border-amber-300/40 flex items-center justify-center text-amber-300">
-                      <GraduationCap className="w-5 h-5" />
-                    </div>
-                    <span className="text-[11px] font-mono text-amber-200/90">/teacher</span>
-                  </div>
-                  <h3 className="text-base font-bold text-amber-300">Teacher Portal</h3>
-                  <p className="text-xs text-emerald-100 leading-relaxed">
-                    Ustadh &amp; Ustadha workspace: manage batches, live classes, mark attendance, review audio recitations &amp; grade work.
-                  </p>
-                </div>
-                <div className="space-y-2">
-                  <div className="flex gap-2">
-                    <a
-                      href="/teacher"
-                      onClick={(e) => {
-                        if (onNavigateRoute) {
-                          e.preventDefault();
-                          onNavigateRoute('/teacher');
-                        }
-                      }}
-                      className="flex-1 py-2 text-center text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-[#043629] rounded-lg"
-                    >
-                      Open /teacher
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => openPortalAuth('teacher', 'register')}
-                      className="px-3 py-2 text-xs font-medium bg-white/10 hover:bg-white/20 text-white rounded-lg cursor-pointer"
-                    >
-                      Register
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => copyUrl('/teacher')}
-                    className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 text-[11px] text-emerald-100 bg-white/5 hover:bg-white/15 rounded-md cursor-pointer"
-                  >
-                    <Copy className="w-3 h-3" />
-                    <span>{copiedPortalUrl === '/teacher' ? 'Copied /teacher URL!' : 'Copy Teacher Portal URL'}</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Parent Portal */}
-              <div className="rounded-xl border border-sky-200 bg-gradient-to-b from-[#172554] to-[#1D4ED8] text-white p-5 flex flex-col justify-between gap-4">
+              {/* Parent Portal & Android App */}
+              <div className="rounded-xl border border-sky-200 bg-gradient-to-b from-[#172554] to-[#1D4ED8] text-white p-6 flex flex-col justify-between gap-4">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <div className="w-10 h-10 rounded-lg bg-amber-400/15 border border-amber-300/40 flex items-center justify-center text-amber-300">
                       <Users className="w-5 h-5" />
                     </div>
-                    <span className="text-[11px] font-mono text-amber-200/90">/parent</span>
+                    <span className="text-[11px] font-mono text-amber-200/90">/parent · Android App</span>
                   </div>
-                  <h3 className="text-base font-bold text-amber-300">Parent Portal</h3>
+                  <h3 className="text-base font-bold text-amber-300">Parent Portal &amp; Android App</h3>
                   <p className="text-xs text-blue-100 leading-relaxed">
-                    Monitor children&apos;s Quran progress, attendance alerts, open My Child&apos;s Portal link, and pay monthly fees online.
+                    Submit child admissions, monitor attendance &amp; Quran progress, open Student Portal activation links after verified fee payment, and pay monthly fees via Razorpay or UPI QR.
                   </p>
                 </div>
                 <div className="space-y-2">
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
                     <a
                       href="/parent"
                       onClick={(e) => {
@@ -863,9 +881,16 @@ export function PublicAcademyView({
                           onNavigateRoute('/parent');
                         }
                       }}
-                      className="flex-1 py-2 text-center text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-[#172554] rounded-lg"
+                      className="flex-1 py-2 text-center text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-[#172554] rounded-lg min-w-[120px]"
                     >
                       Open /parent
+                    </a>
+                    <a
+                      href="/downloads/darul-quran-parent-release.apk"
+                      download="darul-quran-parent-release.apk"
+                      className="px-3 py-2 text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-lg"
+                    >
+                      Download Android APK
                     </a>
                     <button
                       type="button"
@@ -885,58 +910,17 @@ export function PublicAcademyView({
                   </button>
                 </div>
               </div>
-
-              {/* Admin Portal */}
-              <div className="rounded-xl border border-purple-200 bg-gradient-to-b from-[#2E064F] to-[#4C1D95] text-white p-5 flex flex-col justify-between gap-4">
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="w-10 h-10 rounded-lg bg-amber-400/15 border border-amber-300/40 flex items-center justify-center text-amber-300">
-                      <UserCheck className="w-5 h-5" />
-                    </div>
-                    <span className="text-[11px] font-mono text-amber-200/90">/admin</span>
-                  </div>
-                  <h3 className="text-base font-bold text-amber-300">Admin Portal</h3>
-                  <p className="text-xs text-purple-100 leading-relaxed">
-                    Admissions approval, Demo Test Environment, Student/Teacher/Parent accounts, batches, fees &amp; audit logs.
-                  </p>
-                </div>
-                <div className="space-y-2">
-                  <a
-                    href="/admin"
-                    onClick={(e) => {
-                      if (onNavigateRoute) {
-                        e.preventDefault();
-                        onNavigateRoute('/admin');
-                      }
-                    }}
-                    className="block w-full py-2 text-center text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-[#2E064F] rounded-lg"
-                  >
-                    Open /admin
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() => copyUrl('/admin')}
-                    className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 text-[11px] text-purple-100 bg-white/5 hover:bg-white/15 rounded-md cursor-pointer"
-                  >
-                    <Copy className="w-3 h-3" />
-                    <span>{copiedPortalUrl === '/admin' ? 'Copied /admin URL!' : 'Copy Admin Portal URL'}</span>
-                  </button>
-                </div>
-              </div>
             </div>
 
             {/* Live Environment URLs Notice */}
             <div className="mt-6 bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
               <div className="space-y-0.5">
                 <div className="font-semibold text-slate-900">
-                  Portal Access URLs (Role-Isolated Login)
+                  Public Portal URLs (Role-Isolated Login)
                 </div>
                 <div className="text-slate-600">
-                  Each role must sign in with its own separate email on its dedicated URL:{' '}
-                  <span className="font-mono text-slate-800">{originUrl}/student</span>,{' '}
-                  <span className="font-mono text-slate-800">{originUrl}/teacher</span>,{' '}
-                  <span className="font-mono text-slate-800">{originUrl}/parent</span>,{' '}
-                  <span className="font-mono text-slate-800">{originUrl}/admin</span>.
+                  Student Portal: <span className="font-mono text-slate-800">{originUrl}/student</span> · Parent Portal:{' '}
+                  <span className="font-mono text-slate-800">{originUrl}/parent</span>.
                 </div>
               </div>
               <a

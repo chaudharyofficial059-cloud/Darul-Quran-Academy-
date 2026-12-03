@@ -3,6 +3,7 @@ import { User } from 'firebase/auth';
 import { Bell, CheckCircle2, KeyRound, Mail, MessageSquare, ShieldCheck } from 'lucide-react';
 import {
   changeCurrentUserPassword,
+  markAllNotificationsRead,
   markNotificationRead,
   resendVerificationEmail,
   updateOwnUserProfile,
@@ -319,19 +320,49 @@ export function ProfileSettingsPanel({
   );
 }
 
-export function NotificationsPanel({ notifications }: { notifications: MadrasaNotification[] }) {
+export function NotificationsPanel({
+  notifications,
+  onOpenLinkTab,
+}: {
+  notifications: MadrasaNotification[];
+  onOpenLinkTab?: (tabId: string) => void;
+}) {
+  const [markingAll, setMarkingAll] = useState(false);
+  const unreadCount = notifications.filter((n) => !n.isRead).length;
+
   return (
     <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-      <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
+      <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-bold text-slate-900">Notifications Center</h2>
           <p className="text-xs text-slate-500">
             Real-time academic, attendance, fee, and assessment alerts
           </p>
         </div>
-        <span className="text-xs font-mono tabular-nums text-slate-500">
-          {notifications.filter((n) => !n.isRead).length} unread
-        </span>
+        <div className="flex items-center gap-3">
+          <span className="text-xs font-mono tabular-nums text-slate-500">
+            {unreadCount} unread
+          </span>
+          {unreadCount > 0 && (
+            <button
+              type="button"
+              disabled={markingAll}
+              onClick={async () => {
+                setMarkingAll(true);
+                try {
+                  await markAllNotificationsRead(notifications);
+                } catch {
+                  // surfaced via console in service if needed
+                } finally {
+                  setMarkingAll(false);
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
+            >
+              {markingAll ? 'Marking...' : 'Mark all as read'}
+            </button>
+          )}
+        </div>
       </div>
 
       {notifications.length === 0 ? (
@@ -358,15 +389,31 @@ export function NotificationsPanel({ notifications }: { notifications: MadrasaNo
                 <div className="text-sm font-semibold text-slate-900">{n.title}</div>
                 <p className="text-xs text-slate-600 mt-0.5">{n.message}</p>
               </div>
-              {!n.isRead && (
-                <button
-                  type="button"
-                  onClick={() => void markNotificationRead(n.id)}
-                  className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 hover:bg-slate-50 rounded-lg shrink-0 cursor-pointer"
-                >
-                  Mark Read
-                </button>
-              )}
+              <div className="flex items-center gap-2 shrink-0">
+                {n.linkTab && onOpenLinkTab && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!n.isRead) {
+                        void markNotificationRead(n.id).catch(() => {});
+                      }
+                      onOpenLinkTab(n.linkTab!);
+                    }}
+                    className="px-3 py-1.5 text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800 rounded-lg cursor-pointer"
+                  >
+                    Open
+                  </button>
+                )}
+                {!n.isRead && (
+                  <button
+                    type="button"
+                    onClick={() => void markNotificationRead(n.id).catch(() => {})}
+                    className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
+                  >
+                    Mark Read
+                  </button>
+                )}
+              </div>
             </div>
           ))}
         </div>

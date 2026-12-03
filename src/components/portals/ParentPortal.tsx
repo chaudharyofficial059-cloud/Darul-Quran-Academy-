@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react';
 import { User } from 'firebase/auth';
+import QRCode from 'qrcode';
 import {
   AlertCircle,
   Award,
@@ -22,9 +23,11 @@ import {
   HelpCircle,
   LayoutDashboard,
   Link2,
+  Lock,
   MessageSquare,
   MessageSquareHeart,
   Printer,
+  QrCode,
   Receipt,
   RefreshCw,
   Settings,
@@ -39,22 +42,32 @@ import {
 import { doc, serverTimestamp, setDoc } from 'firebase/firestore';
 import { db } from '../../firebase';
 import {
+  activateChildStudentAccount,
+  buildDynamicUpiUri,
+  computeEffectiveFeeStatus,
   downloadCsvReport,
+  getDocTimestampMs,
+  isSafeAcademyUrl,
+  markAllNotificationsRead,
   recordLoginActivity,
   replySupportThread,
+  resubmitCorrectionAdmission,
   sanitizeId,
   sendInAppNotification,
   sendTeacherParentMessage,
   submitAdmissionApplication,
+  subscribeFeeSettings,
   subscribeWhere,
   syncZoomSessionRecordings,
   uploadAcademyFile,
 } from '../../services/madrasaService';
 import {
+  AcademyFeeSettings,
   AdmissionApplication,
   AttendanceRecord,
   AudioSubmission,
   CertificateRecord,
+  DEFAULT_FEE_SETTINGS,
   ExamResult,
   FeeRecord,
   GenderType,
@@ -165,18 +178,24 @@ export function ParentPortal({
   const [admTeacherPref, setAdmTeacherPref] = useState<GenderType>('male');
   const [admPhotoFile, setAdmPhotoFile] = useState<File | null>(null);
   const [admDocFile, setAdmDocFile] = useState<File | null>(null);
+  const [admFileKey, setAdmFileKey] = useState(0);
   const [admConsent, setAdmConsent] = useState(false);
   const [submittingAdm, setSubmittingAdm] = useState(false);
   const [admError, setAdmError] = useState('');
   const [admSuccess, setAdmSuccess] = useState<AdmissionApplication | null>(null);
+  const [editingCorrectionAdm, setEditingCorrectionAdm] = useState<AdmissionApplication | null>(null);
 
   const [payingFee, setPayingFee] = useState<FeeRecord | null>(null);
   const [printableDoc, setPrintableDoc] = useState<PrintableDocPayload | null>(null);
   const [paymentToast, setPaymentToast] = useState('');
+  const [feeSettings, setFeeSettings] = useState<AcademyFeeSettings>(DEFAULT_FEE_SETTINGS);
+  const [inlineQrByFeeId, setInlineQrByFeeId] = useState<Record<string, { dataUrl: string; uri: string }>>({});
+  const [activatingAdmId, setActivatingAdmId] = useState<string | null>(null);
+  const [activationError, setActivationError] = useState('');
   const [videoSearch, setVideoSearch] = useState('');
   const [feeScopeFilter, setFeeScopeFilter] = useState<'selected' | 'all'>('selected');
   const [feeStatusFilter, setFeeStatusFilter] = useState<
-    'all' | 'pending' | 'paid' | 'verified' | 'rejected' | 'refunded'
+    'all' | 'pending' | 'overdue' | 'paid' | 'verified' | 'rejected' | 'refunded'
   >('all');
 
   // Live Zoom & Recording Check State
@@ -244,9 +263,35 @@ export function ParentPortal({
       subscribeWhere<MadrasaLiveSession>('live_sessions', 'linkedParentUids', 'array-contains', parent.uid, setLiveSessions),
       subscribeWhere<RecordedLesson>('recorded_lessons', 'isPublished', '==', true, setRecordedLessons),
       subscribeWhere<MadrasaAnnouncement>('announcements', 'targetAudience', 'in', ['all', 'students', 'teachers', 'parents'], setAnnouncements),
+      subscribeFeeSettings(setFeeSettings),
     ];
     return () => unsubs.forEach((u) => u());
   }, [parent.uid]);
+
+  useEffect(() => {
+    setAdmParentName(parent.displayName || '');
+    setAdmMobile(parent.phone || '');
+    setAdmWhatsapp(parent.whatsapp || parent.phone || '');
+    setAdmAddress(parent.address || '');
+    setAdmLanguage(parent.preferredLanguage || 'English');
+    setEditingCorrectionAdm(null);
+  }, [parent.uid]);
+
+  const sortedMyAdmissions = useMemo(
+    () =>
+      [...myAdmissions].sort(
+        (a, b) => getDocTimestampMs(b.createdAt, b.id) - getDocTimestampMs(a.createdAt, a.id)
+      ),
+    [myAdmissions]
+  );
+
+  const sortedNotifications = useMemo(
+    () =>
+      [...notifications].sort(
+        (a, b) => getDocTimestampMs(b.createdAt, b.id) - getDocTimestampMs(a.createdAt, a.id)
+      ),
+    [notifications]
+  );
 
   const parentQueryCourseIds = useMemo(() => {
     const ids = Array.from(
@@ -497,6 +542,9 @@ export function ParentPortal({
     recipientUid?: string;
     recipientName?: string;
   }) => {
+    if (parent.uid !== firebaseUser.uid) {
+      throw new Error('Admin Sandbox Preview is read-only when inspecting another parent account.');
+    }
     const id = sanitizeId(`tkt-${parent.uid.slice(0, 12)}-${Date.now()}`);
     await setDoc(doc(db, 'support_tickets', id), {
       id,
@@ -545,6 +593,44 @@ export function ParentPortal({
     setAdmError('');
     setAdmSuccess(null);
 
+    if (!firebaseUser?.uid) {
+      setAdmError('Your session has expired. Please sign in again before submitting.');
+      return;
+    }
+
+    const cleanStudentName = admStudentName.trim();
+    const cleanParentName = (admParentName || parent.displayName || '').trim();
+    const cleanMobile = (admMobile || parent.phone || '').trim();
+    const cleanWhatsapp = (admWhatsapp || cleanMobile).trim();
+    const cleanEmail = admChildEmail.trim().toLowerCase();
+    const cleanAddress = (admAddress || parent.address || '').trim();
+
+    if (cleanStudentName.length < 2) {
+      setAdmError('Child full name must be at least 2 characters.');
+      return;
+    }
+    if (cleanParentName.length < 2) {
+      setAdmError('Parent / Guardian name must be at least 2 characters.');
+      return;
+    }
+    if (cleanMobile.length < 5 || cleanMobile.length > 30) {
+      setAdmError('Please enter a valid mobile number (5 to 30 characters).');
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      setAdmError('Please enter a valid Child / Student login email address.');
+      return;
+    }
+    if (parent.email && cleanEmail === parent.email.trim().toLowerCase()) {
+      setAdmError(
+        'Child / Student login email must be unique and different from your Parent login email.'
+      );
+      return;
+    }
+    if (cleanAddress.length < 3) {
+      setAdmError('Please enter a complete residential address.');
+      return;
+    }
     if (!admConsent) {
       setAdmError('Parent / Guardian consent is required before submitting.');
       return;
@@ -562,10 +648,15 @@ export function ParentPortal({
     try {
       const selectedCourse =
         displayCourses.find((c) => c.id === admCourseId) || displayCourses[0];
-      const folder = `admissions/${sanitizeId(parent.uid, 40)}-${Date.now()}`;
+      if (!selectedCourse) {
+        throw new Error('No course selected. Please refresh and choose a course.');
+      }
 
-      let photoUrl = '';
-      let documentUrl = '';
+      const resolvedUid = parent.uid === firebaseUser.uid ? firebaseUser.uid : parent.uid;
+      const folder = `admissions/${sanitizeId(resolvedUid, 40)}-${Date.now()}`;
+
+      let photoUrl = editingCorrectionAdm?.photoUrl || '';
+      let documentUrl = editingCorrectionAdm?.documentUrl || '';
       if (admPhotoFile) {
         const res = await uploadAcademyFile(folder, admPhotoFile);
         photoUrl = res.downloadUrl;
@@ -576,56 +667,107 @@ export function ParentPortal({
       }
 
       const resolvedTeacherPref = policy.enforceGenderSeparation ? admGender : admTeacherPref;
-      const { admissionId, applicationNumber } = await submitAdmissionApplication({
-        studentName: admStudentName,
-        arabicName: admArabicName,
-        dateOfBirth: admDob,
-        gender: admGender,
-        parentName: admParentName || parent.displayName,
-        mobile: admMobile || parent.phone || '',
-        whatsapp: admWhatsapp || admMobile || parent.phone || '',
-        email: admChildEmail,
-        address: admAddress || parent.address || '',
-        previousEducation: admPrevEd,
-        quranExperience: admQuranExp,
-        courseId: selectedCourse.id,
-        courseTitle: selectedCourse.title,
-        preferredLanguage: admLanguage,
-        preferredTiming: admTiming,
-        teacherGenderPref: resolvedTeacherPref,
-        ...(photoUrl ? { photoUrl } : {}),
-        ...(documentUrl ? { documentUrl } : {}),
-        parentConsent: true,
-        admissionFeeInr: selectedCourse.admissionFeeInr,
-        submittedByUid: parent.uid,
-      });
 
-      setAdmSuccess({
-        id: admissionId,
-        applicationNumber,
-        studentName: admStudentName,
-        arabicName: admArabicName,
-        dateOfBirth: admDob,
-        gender: admGender,
-        parentName: admParentName || parent.displayName,
-        mobile: admMobile || parent.phone || '',
-        whatsapp: admWhatsapp || admMobile || parent.phone || '',
-        email: admChildEmail.trim().toLowerCase(),
-        address: admAddress || parent.address || '',
-        previousEducation: admPrevEd,
-        quranExperience: admQuranExp,
-        courseId: selectedCourse.id,
-        courseTitle: selectedCourse.title,
-        preferredLanguage: admLanguage,
-        preferredTiming: admTiming,
-        teacherGenderPref: resolvedTeacherPref,
-        ...(photoUrl ? { photoUrl } : {}),
-        ...(documentUrl ? { documentUrl } : {}),
-        parentConsent: true,
-        status: 'pending',
-        admissionFeeInr: selectedCourse.admissionFeeInr,
-        submittedByUid: parent.uid,
-      });
+      if (editingCorrectionAdm) {
+        await resubmitCorrectionAdmission({
+          admission: editingCorrectionAdm,
+          updates: {
+            studentName: cleanStudentName,
+            arabicName: admArabicName.trim(),
+            dateOfBirth: admDob,
+            gender: admGender,
+            parentName: cleanParentName,
+            mobile: cleanMobile,
+            whatsapp: cleanWhatsapp,
+            email: cleanEmail,
+            address: cleanAddress,
+            previousEducation: admPrevEd.trim(),
+            quranExperience: admQuranExp,
+            courseId: selectedCourse.id,
+            courseTitle: selectedCourse.title,
+            preferredLanguage: admLanguage,
+            preferredTiming: admTiming,
+            teacherGenderPref: resolvedTeacherPref,
+            ...(photoUrl ? { photoUrl } : {}),
+            ...(documentUrl ? { documentUrl } : {}),
+          },
+        });
+
+        setAdmSuccess({
+          ...editingCorrectionAdm,
+          studentName: cleanStudentName,
+          arabicName: admArabicName.trim(),
+          dateOfBirth: admDob,
+          gender: admGender,
+          parentName: cleanParentName,
+          mobile: cleanMobile,
+          whatsapp: cleanWhatsapp,
+          email: cleanEmail,
+          address: cleanAddress,
+          previousEducation: admPrevEd.trim(),
+          quranExperience: admQuranExp,
+          courseId: selectedCourse.id,
+          courseTitle: selectedCourse.title,
+          preferredLanguage: admLanguage,
+          preferredTiming: admTiming,
+          teacherGenderPref: resolvedTeacherPref,
+          ...(photoUrl ? { photoUrl } : {}),
+          ...(documentUrl ? { documentUrl } : {}),
+          status: 'pending',
+        });
+        setEditingCorrectionAdm(null);
+      } else {
+        const { admissionId, applicationNumber } = await submitAdmissionApplication({
+          studentName: cleanStudentName,
+          arabicName: admArabicName.trim(),
+          dateOfBirth: admDob,
+          gender: admGender,
+          parentName: cleanParentName,
+          mobile: cleanMobile,
+          whatsapp: cleanWhatsapp,
+          email: cleanEmail,
+          address: cleanAddress,
+          previousEducation: admPrevEd.trim(),
+          quranExperience: admQuranExp,
+          courseId: selectedCourse.id,
+          courseTitle: selectedCourse.title,
+          preferredLanguage: admLanguage,
+          preferredTiming: admTiming,
+          teacherGenderPref: resolvedTeacherPref,
+          ...(photoUrl ? { photoUrl } : {}),
+          ...(documentUrl ? { documentUrl } : {}),
+          parentConsent: true,
+          admissionFeeInr: feeSettings.admissionFeeInr,
+          submittedByUid: resolvedUid,
+        });
+
+        setAdmSuccess({
+          id: admissionId,
+          applicationNumber,
+          studentName: cleanStudentName,
+          arabicName: admArabicName.trim(),
+          dateOfBirth: admDob,
+          gender: admGender,
+          parentName: cleanParentName,
+          mobile: cleanMobile,
+          whatsapp: cleanWhatsapp,
+          email: cleanEmail,
+          address: cleanAddress,
+          previousEducation: admPrevEd.trim(),
+          quranExperience: admQuranExp,
+          courseId: selectedCourse.id,
+          courseTitle: selectedCourse.title,
+          preferredLanguage: admLanguage,
+          preferredTiming: admTiming,
+          teacherGenderPref: resolvedTeacherPref,
+          ...(photoUrl ? { photoUrl } : {}),
+          ...(documentUrl ? { documentUrl } : {}),
+          parentConsent: true,
+          status: 'pending',
+          admissionFeeInr: feeSettings.admissionFeeInr,
+          submittedByUid: resolvedUid,
+        });
+      }
 
       setAdmStudentName('');
       setAdmArabicName('');
@@ -634,9 +776,12 @@ export function ParentPortal({
       setAdmPrevEd('');
       setAdmPhotoFile(null);
       setAdmDocFile(null);
+      setAdmFileKey((k) => k + 1);
       setAdmConsent(false);
     } catch (err) {
-      setAdmError(err instanceof Error ? err.message : 'Unable to submit child admission.');
+      const message =
+        err instanceof Error ? err.message : 'Unable to submit child admission.';
+      setAdmError(message);
     } finally {
       setSubmittingAdm(false);
     }
@@ -705,21 +850,308 @@ export function ParentPortal({
     );
   };
 
-  const renderMyChildPortalCard = () => {
-    const approvedPendingAdm = myAdmissions.find(
-      (a) =>
-        a.status === 'approved' &&
-        !childrenList.some(
-          (c) =>
-            c.studentCode === a.assignedStudentCode ||
-            c.email.toLowerCase() === a.email.toLowerCase()
-        )
+  // Generate lightweight inline dynamic UPI QR data URLs for any approved unpaid admission invoices
+  useEffect(() => {
+    const unpaidAdmFees = feeRecords.filter(
+      (f) => f.feeType === 'admission' && !isFeeSettledStatus(f.status) && f.totalAmountInr > (f.paidAmountInr || 0)
     );
-    const childName = selectedChild?.displayName || approvedPendingAdm?.studentName || '';
-    const childCode = selectedChild?.studentCode || approvedPendingAdm?.assignedStudentCode || '';
-    const childEmail = selectedChild?.email || approvedPendingAdm?.email || '';
+    if (unpaidAdmFees.length === 0) return;
+    let active = true;
+    void (async () => {
+      const next: Record<string, { dataUrl: string; uri: string }> = {};
+      for (const f of unpaidAdmFees) {
+        const due = Math.max(0, f.totalAmountInr - (f.paidAmountInr || 0));
+        const uri = buildDynamicUpiUri({
+          upiId: feeSettings.upiId,
+          payeeName: feeSettings.upiPayeeName,
+          amountInr: due,
+          feeId: f.id,
+          note: `DQA Admission - ${f.studentName}`,
+        });
+        const dataUrl = await QRCode.toDataURL(uri, { width: 180, margin: 1 }).catch(() => '');
+        if (dataUrl) next[f.id] = { dataUrl, uri };
+      }
+      if (active && Object.keys(next).length > 0) {
+        setInlineQrByFeeId((prev) => ({ ...prev, ...next }));
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [feeRecords, feeSettings.upiId, feeSettings.upiPayeeName]);
+
+  const resolveAdmissionAccess = (
+    adm?: AdmissionApplication | null,
+    child?: MadrasaUser | null
+  ): {
+    stage: 'not_approved' | 'payment_required' | 'ready_to_activate' | 'activated';
+    adm: AdmissionApplication | null;
+    child: MadrasaUser | null;
+    admissionFee: FeeRecord | null;
+    feeAmountInr: number;
+    feePaid: boolean;
+  } => {
+    const matchedAdm =
+      adm ||
+      (child
+        ? myAdmissions.find(
+            (a) =>
+              (child.admissionId && a.id === child.admissionId) ||
+              (child.studentCode && a.assignedStudentCode === child.studentCode) ||
+              a.email.toLowerCase() === child.email.toLowerCase()
+          ) || null
+        : null);
+
+    const matchedChild =
+      child ||
+      (matchedAdm
+        ? childrenList.find(
+            (c) =>
+              (matchedAdm.id && c.admissionId === matchedAdm.id) ||
+              (matchedAdm.assignedStudentCode && c.studentCode === matchedAdm.assignedStudentCode) ||
+              c.email.toLowerCase() === matchedAdm.email.toLowerCase()
+          ) || null
+        : null);
+
+    const admissionFee =
+      (matchedAdm?.admissionFeeId
+        ? feeRecords.find((f) => f.id === matchedAdm.admissionFeeId)
+        : undefined) ||
+      feeRecords.find(
+        (f) =>
+          f.feeType === 'admission' &&
+          ((matchedAdm && (f.admissionId === matchedAdm.id || f.id === sanitizeId(`fee-adm-${matchedAdm.id}`))) ||
+            (matchedChild && f.studentUid === matchedChild.uid))
+      ) ||
+      null;
+
+    if (matchedAdm) {
+      if (matchedAdm.status !== 'approved') {
+        return {
+          stage: 'not_approved',
+          adm: matchedAdm,
+          child: matchedChild,
+          admissionFee,
+          feeAmountInr: Number(matchedAdm.admissionFeeInr ?? feeSettings.admissionFeeInr ?? 500),
+          feePaid: false,
+        };
+      }
+      const feeAmountInr = admissionFee
+        ? Math.max(0, Number(admissionFee.totalAmountInr || 0) - Number(admissionFee.paidAmountInr || 0))
+        : Number(matchedAdm.admissionFeeInr ?? 0);
+      const feePaid =
+        (admissionFee ? isFeeSettledStatus(admissionFee.status) || admissionFee.totalAmountInr === 0 : false) ||
+        feeAmountInr === 0 ||
+        matchedAdm.admissionFeeStatus === 'paid' ||
+        matchedAdm.admissionFeeStatus === 'verified' ||
+        matchedAdm.admissionFeeStatus === 'waived';
+
+      if (!feePaid) {
+        return {
+          stage: 'payment_required',
+          adm: matchedAdm,
+          child: matchedChild,
+          admissionFee,
+          feeAmountInr,
+          feePaid: false,
+        };
+      }
+
+      const isActivated =
+        matchedAdm.studentActivated === true ||
+        matchedChild?.studentActivated === true ||
+        (matchedAdm.studentActivated === undefined && matchedChild !== null);
+      return {
+        stage: isActivated ? 'activated' : 'ready_to_activate',
+        adm: matchedAdm,
+        child: matchedChild,
+        admissionFee,
+        feeAmountInr,
+        feePaid: true,
+      };
+    }
+
+    // Legacy or Direct Admin Student without a Parent-submitted Admission record
+    if (matchedChild) {
+      if (matchedChild.studentActivated === false) {
+        const due = admissionFee
+          ? Math.max(0, admissionFee.totalAmountInr - (admissionFee.paidAmountInr || 0))
+          : 0;
+        const paid = !admissionFee || isFeeSettledStatus(admissionFee.status) || due === 0;
+        return {
+          stage: paid ? 'ready_to_activate' : 'payment_required',
+          adm: null,
+          child: matchedChild,
+          admissionFee,
+          feeAmountInr: due,
+          feePaid: paid,
+        };
+      }
+      if (admissionFee && !isFeeSettledStatus(admissionFee.status) && admissionFee.totalAmountInr > 0) {
+        return {
+          stage: 'payment_required',
+          adm: null,
+          child: matchedChild,
+          admissionFee,
+          feeAmountInr: Math.max(0, admissionFee.totalAmountInr - (admissionFee.paidAmountInr || 0)),
+          feePaid: false,
+        };
+      }
+      return {
+        stage: 'activated',
+        adm: null,
+        child: matchedChild,
+        admissionFee,
+        feeAmountInr: 0,
+        feePaid: true,
+      };
+    }
+
+    return {
+      stage: 'not_approved',
+      adm: null,
+      child: null,
+      admissionFee: null,
+      feeAmountInr: feeSettings.admissionFeeInr,
+      feePaid: false,
+    };
+  };
+
+  const handleActivateStudentPortal = async (
+    adm: AdmissionApplication,
+    linkedStudent?: MadrasaUser | null
+  ) => {
+    setActivatingAdmId(adm.id);
+    setActivationError('');
+    try {
+      await activateChildStudentAccount({ admission: adm, linkedStudent });
+      setPaymentToast(
+        `${adm.studentName}'s Student Portal account is now active! They can sign in at /student with ${adm.email}.`
+      );
+    } catch (err) {
+      setActivationError(err instanceof Error ? err.message : 'Unable to activate Student Portal account.');
+    } finally {
+      setActivatingAdmId(null);
+    }
+  };
+
+  const renderMyChildPortalCard = () => {
+    const primaryAdm =
+      sortedMyAdmissions.find((a) =>
+        selectedChild
+          ? (selectedChild.admissionId && a.id === selectedChild.admissionId) ||
+            (selectedChild.studentCode && a.assignedStudentCode === selectedChild.studentCode) ||
+            a.email.toLowerCase() === selectedChild.email.toLowerCase()
+          : a.status === 'approved'
+      ) || sortedMyAdmissions[0] || null;
+
+    const access = resolveAdmissionAccess(primaryAdm, selectedChild);
+    const childName = selectedChild?.displayName || access.adm?.studentName || '';
+    const childCode = selectedChild?.studentCode || access.adm?.assignedStudentCode || '';
+    const childEmail = selectedChild?.email || access.adm?.email || '';
     const studentPortalUrl =
       typeof window !== 'undefined' ? `${window.location.origin}/student` : '/student';
+
+    if (access.stage !== 'activated') {
+      const admFee = access.admissionFee;
+      const inlineQr = admFee ? inlineQrByFeeId[admFee.id] : undefined;
+      return (
+        <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                <Lock className="w-3.5 h-3.5 text-amber-700" />
+                <span>STUDENT PORTAL ACCESS LOCKED</span>
+              </div>
+              <h3 className="text-base font-bold text-slate-900 mt-0.5">
+                {childName ? `${childName} — Activation Status` : 'Child Student Portal Activation'}
+              </h3>
+              <p className="text-xs text-slate-600 mt-0.5">
+                {access.stage === 'not_approved'
+                  ? 'Student Portal link is generated only after Admin approves the admission and the Admission Fee is verified.'
+                  : access.stage === 'payment_required'
+                    ? `Admin approved this application! Pay the ₹${access.feeAmountInr.toLocaleString('en-IN')} Admission Fee using the dynamic UPI QR below to unlock Student Portal activation.`
+                    : 'Admission Fee payment is verified! Click below to activate your child’s Student Portal account and generate their login link.'}
+              </p>
+            </div>
+
+            {access.stage === 'ready_to_activate' && access.adm && (
+              <button
+                type="button"
+                disabled={activatingAdmId === access.adm.id}
+                onClick={() => void handleActivateStudentPortal(access.adm!, access.child)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              >
+                <UserCheck className="w-4 h-4" />
+                <span>
+                  {activatingAdmId === access.adm.id
+                    ? 'Activating Account...'
+                    : 'Activate Child Account & Generate Student Link'}
+                </span>
+              </button>
+            )}
+
+            {access.stage === 'not_approved' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('admissions')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#1E40AF] text-white rounded-lg hover:bg-[#1D4ED8] cursor-pointer whitespace-nowrap"
+              >
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>{access.adm ? 'View Application Status' : 'Submit Child Admission'}</span>
+              </button>
+            )}
+          </div>
+
+          {activationError && (
+            <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+              {activationError}
+            </div>
+          )}
+
+          {access.stage === 'payment_required' && admFee && (
+            <div className="bg-blue-50/50 border border-blue-200 rounded-xl p-4 flex flex-col sm:flex-row items-center gap-4 text-xs">
+              {inlineQr?.dataUrl && (
+                <div className="w-36 h-36 bg-white border border-slate-200 rounded-lg p-2 shrink-0 flex items-center justify-center">
+                  <img
+                    src={inlineQr.dataUrl}
+                    alt={`Admission Fee UPI QR ₹${access.feeAmountInr}`}
+                    className="w-full h-full object-contain"
+                  />
+                </div>
+              )}
+              <div className="flex-1 space-y-2">
+                <div className="font-bold text-sm text-slate-900">
+                  Admission Fee Due: <span className="font-mono tabular-nums">₹{access.feeAmountInr.toLocaleString('en-IN')}</span>
+                </div>
+                <p className="text-slate-600 leading-relaxed">
+                  Scan this dynamic QR (amount ₹{access.feeAmountInr} pre-filled) via any UPI app, or click below to pay via Razorpay / submit your UPI UTR reference for verification.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setPayingFee(admFee)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1E40AF] hover:bg-[#1D4ED8] text-white font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+                  >
+                    <QrCode className="w-3.5 h-3.5" />
+                    <span>Pay Fee / Submit UPI UTR</span>
+                  </button>
+                  {inlineQr?.uri && (
+                    <a
+                      href={inlineQr.uri}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded-lg whitespace-nowrap"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>Open UPI App</span>
+                    </a>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      );
+    }
 
     return (
       <div className="bg-gradient-to-br from-[#0B193D] via-[#102657] to-[#1E3A8A] text-white rounded-xl p-5 border border-[#C69749]/40 shadow-sm space-y-4">
@@ -727,13 +1159,13 @@ export function ParentPortal({
           <div>
             <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300">
               <Smartphone className="w-3.5 h-3.5" />
-              <span>MY CHILD&apos;S PORTAL</span>
+              <span>ACTIVATED STUDENT PORTAL</span>
             </div>
             <h3 className="text-base sm:text-lg font-bold text-white mt-0.5">
               {childName ? `${childName} — Dedicated Student Login` : 'Dedicated Child Student Portal'}
             </h3>
             <p className="text-xs text-blue-100 mt-0.5">
-              Give your child this dedicated Student Portal URL and their unique Student Email &amp; Password to join live Zoom classes and submit Audio Sabak.
+              Admission approved and verified! Share this Student Portal URL and your child&apos;s Student Email so they can attend live Zoom classes and submit Sabak.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -741,7 +1173,7 @@ export function ParentPortal({
               href="/student"
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-amber-400 text-slate-950 rounded-lg hover:bg-amber-300"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-amber-400 text-slate-950 rounded-lg hover:bg-amber-300 whitespace-nowrap"
             >
               <ExternalLink className="w-3.5 h-3.5" />
               <span>Open Student Portal</span>
@@ -753,7 +1185,7 @@ export function ParentPortal({
                 setCopiedChildUid(selectedChild?.uid || 'student-portal-link');
                 setTimeout(() => setCopiedChildUid(''), 2500);
               }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-white/15 hover:bg-white/25 text-white rounded-lg cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-white/15 hover:bg-white/25 text-white rounded-lg cursor-pointer whitespace-nowrap"
             >
               <Copy className="w-3.5 h-3.5" />
               <span>
@@ -768,20 +1200,16 @@ export function ParentPortal({
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <div className="bg-white/10 border border-white/15 rounded-lg p-3">
             <div className="text-blue-200 text-[11px]">Student Name &amp; ID</div>
-            <div className="font-bold text-white mt-0.5">
-              {childName || 'Awaiting Admission Confirmation'}
-            </div>
+            <div className="font-bold text-white mt-0.5">{childName}</div>
             <div className="font-mono text-[11px] text-amber-300 mt-0.5">
-              {childCode || 'ID assigned on Admin approval'}
+              {childCode || 'ID Assigned'}
             </div>
           </div>
           <div className="bg-white/10 border border-white/15 rounded-lg p-3">
             <div className="text-blue-200 text-[11px]">Student Login Email</div>
-            <div className="font-mono font-semibold text-white mt-0.5 break-all">
-              {childEmail || 'Set in Child Admission Form'}
-            </div>
+            <div className="font-mono font-semibold text-white mt-0.5 break-all">{childEmail}</div>
             <div className="text-[11px] text-blue-200 mt-0.5">
-              Separate login · Parents cannot use Parent email here
+              Separate student login · Use child email at /student
             </div>
           </div>
           <div className="bg-white/10 border border-white/15 rounded-lg p-3">
@@ -807,6 +1235,9 @@ export function ParentPortal({
       onSelectTab={setActiveTab}
       notifications={notifications}
       onOpenNotifications={() => setActiveTab('notifications')}
+      onMarkAllRead={async () => {
+        await markAllNotificationsRead(notifications);
+      }}
       onSignOut={onSignOut}
     >
       {parent.displayName.endsWith(' (Preview)') && (
@@ -1038,21 +1469,50 @@ export function ParentPortal({
       {activeTab === 'admissions' && (
         <div className="space-y-6">
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
-            <div>
-              <h2 className="text-base font-bold text-slate-900">
-                Child Online Admission Application
-              </h2>
-              <p className="text-xs text-slate-600 mt-1">
-                Complete your child&apos;s profile, upload photo &amp; documents, and click{' '}
-                <strong>Confirm &amp; Submit Admission</strong>. Academy Administration will confirm
-                or review your application directly in the Admin Portal.
-              </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-bold text-slate-900">
+                  Child Online Admission Application
+                </h2>
+                <p className="text-xs text-slate-600 mt-1">
+                  Complete your child&apos;s profile, upload photo &amp; documents, and click{' '}
+                  <strong>Confirm &amp; Submit Admission</strong>. Student Portal link unlocks after Admin approval &amp; Admission Fee payment.
+                </p>
+              </div>
+              <div className="px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs">
+                <div className="text-slate-500">Current Admission Fee</div>
+                <div className="font-mono font-bold tabular-nums text-slate-900">
+                  ₹{feeSettings.admissionFeeInr.toLocaleString('en-IN')}
+                </div>
+              </div>
             </div>
 
+            {editingCorrectionAdm && (
+              <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
+                <div>
+                  Editing Application{' '}
+                  <span className="font-mono font-bold">
+                    {editingCorrectionAdm.applicationNumber}
+                  </span>{' '}
+                  for correction resubmission.
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setEditingCorrectionAdm(null)}
+                  className="px-2.5 py-1 bg-white border border-amber-300 rounded font-medium cursor-pointer"
+                >
+                  Cancel Edit
+                </button>
+              </div>
+            )}
+
             {admError && (
-              <div className="p-3 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-800">
+              <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-800">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{admError}</span>
+                <div>
+                  <div className="font-bold">Admission Submission Failed</div>
+                  <div className="mt-0.5 break-all">{admError}</div>
+                </div>
               </div>
             )}
 
@@ -1062,12 +1522,14 @@ export function ParentPortal({
                   <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
                   <div>
                     <div className="font-bold text-sm">
-                      Application Submitted for Admin Confirmation!
+                      Admission Application Saved &amp; Sent to Administration!
                     </div>
                     <div>
                       Application Number:{' '}
                       <span className="font-mono font-bold">{admSuccess.applicationNumber}</span> ·
-                      Student: <strong>{admSuccess.studentName}</strong>
+                      Student: <strong>{admSuccess.studentName}</strong> · Course:{' '}
+                      <strong>{admSuccess.courseTitle}</strong> · Status:{' '}
+                      <strong>Pending Admin Confirmation</strong>
                     </div>
                   </div>
                 </div>
@@ -1284,6 +1746,7 @@ export function ParentPortal({
                   Student Photograph (Max 10 MB)
                 </label>
                 <input
+                  key={`photo-${admFileKey}`}
                   type="file"
                   accept="image/*"
                   onChange={(e) => setAdmPhotoFile(e.target.files?.[0] || null)}
@@ -1296,6 +1759,7 @@ export function ParentPortal({
                   Required Document (Birth Certificate / ID / Previous Record, Max 10 MB)
                 </label>
                 <input
+                  key={`doc-${admFileKey}`}
                   type="file"
                   accept=".pdf,image/*"
                   onChange={(e) => setAdmDocFile(e.target.files?.[0] || null)}
@@ -1327,7 +1791,11 @@ export function ParentPortal({
                 >
                   <CheckCircle2 className="w-4 h-4" />
                   <span>
-                    {submittingAdm ? 'Uploading & Submitting...' : 'Confirm & Submit Admission'}
+                    {submittingAdm
+                      ? 'Uploading & Submitting...'
+                      : editingCorrectionAdm
+                        ? 'Resubmit Corrected Application'
+                        : 'Confirm & Submit Admission'}
                   </span>
                 </button>
               </div>
@@ -1352,100 +1820,237 @@ export function ParentPortal({
               </div>
             ) : (
               <div className="divide-y divide-slate-200">
-                {myAdmissions.map((adm) => (
-                  <div
-                    key={adm.id}
-                    className="p-6 flex flex-wrap items-start justify-between gap-4 text-xs"
-                  >
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-2 font-mono">
-                        <span className="font-semibold text-slate-700">{adm.applicationNumber}</span>
-                        <span
-                          className={`px-2 py-0.5 rounded font-bold uppercase text-[11px] ${
-                            adm.status === 'approved'
-                              ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                              : adm.status === 'rejected'
-                                ? 'bg-red-50 text-red-800 border border-red-200'
-                                : adm.status === 'correction_requested'
-                                  ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                                  : 'bg-blue-50 text-blue-800 border border-blue-200'
-                          }`}
-                        >
-                          {adm.status === 'pending'
-                            ? 'Pending Admin Confirmation'
-                            : adm.status === 'approved'
-                              ? 'Confirmed & Approved'
-                              : adm.status.replace('_', ' ')}
-                        </span>
-                        {adm.assignedStudentCode && (
-                          <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 font-bold">
-                            Student ID: {adm.assignedStudentCode}
-                          </span>
-                        )}
+                {sortedMyAdmissions.map((adm) => {
+                  const access = resolveAdmissionAccess(adm, null);
+                  const admFee = access.admissionFee;
+                  const inlineQr = admFee ? inlineQrByFeeId[admFee.id] : undefined;
+                  return (
+                    <div
+                      key={adm.id}
+                      className="p-6 space-y-4 text-xs"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-4">
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2 font-mono">
+                            <span className="font-semibold text-slate-700">{adm.applicationNumber}</span>
+                            <span
+                              className={`px-2 py-0.5 rounded font-bold uppercase text-[11px] ${
+                                adm.status === 'approved'
+                                  ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                  : adm.status === 'rejected' || adm.status === 'cancelled'
+                                    ? 'bg-red-50 text-red-800 border border-red-200'
+                                    : adm.status === 'correction_requested'
+                                      ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                                      : 'bg-blue-50 text-blue-800 border border-blue-200'
+                              }`}
+                            >
+                              {adm.status === 'pending'
+                                ? 'Pending Admin Confirmation'
+                                : adm.status === 'approved'
+                                  ? 'Confirmed & Approved'
+                                  : adm.status.replace('_', ' ')}
+                            </span>
+                            {adm.assignedStudentCode && (
+                              <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 font-bold">
+                                Student ID: {adm.assignedStudentCode}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-sm font-bold text-slate-900">
+                            {adm.studentName}{' '}
+                            {adm.arabicName && (
+                              <span className="font-arabic text-slate-600">({adm.arabicName})</span>
+                            )}
+                          </div>
+                          <div className="text-slate-600">
+                            Course: <strong>{adm.courseTitle}</strong> · Gender:{' '}
+                            <span className="capitalize">{adm.gender}</span> · Student Email: {adm.email}
+                          </div>
+                          {(adm.adminNotes || adm.cancelledReason) && (
+                            <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-700">
+                              <strong>Admin Note:</strong> {adm.cancelledReason || adm.adminNotes}
+                            </div>
+                          )}
+                          <div className="flex flex-wrap gap-3 pt-1">
+                            {isSafeAcademyUrl(adm.photoUrl) && (
+                              <a
+                                href={adm.photoUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-[#1E40AF] hover:underline font-medium"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Uploaded Photo</span>
+                              </a>
+                            )}
+                            {isSafeAcademyUrl(adm.documentUrl) && (
+                              <a
+                                href={adm.documentUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-[#1E40AF] hover:underline font-medium"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Uploaded Document</span>
+                              </a>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setPrintableDoc({ type: 'admission', admission: adm })}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            <span>Print Form</span>
+                          </button>
+                          {adm.status === 'correction_requested' && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingCorrectionAdm(adm);
+                                setAdmStudentName(adm.studentName || '');
+                                setAdmArabicName(adm.arabicName || '');
+                                setAdmDob(adm.dateOfBirth || '');
+                                setAdmGender(adm.gender || 'male');
+                                setAdmParentName(adm.parentName || '');
+                                setAdmMobile(adm.mobile || '');
+                                setAdmWhatsapp(adm.whatsapp || '');
+                                setAdmChildEmail(adm.email || '');
+                                setAdmAddress(adm.address || '');
+                                setAdmPrevEd(adm.previousEducation || '');
+                                setAdmQuranExp(adm.quranExperience || 'Beginner');
+                                setAdmCourseId(adm.courseId || displayCourses[0]?.id || '');
+                                setAdmLanguage(adm.preferredLanguage || 'English');
+                                setAdmTiming(adm.preferredTiming || 'Evening (5:00 PM – 8:00 PM)');
+                                setAdmTeacherPref(adm.teacherGenderPref || adm.gender || 'male');
+                                setAdmConsent(true);
+                                setAdmError('');
+                                setAdmSuccess(null);
+                              }}
+                              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-amber-600 text-white font-semibold rounded-lg hover:bg-amber-700 cursor-pointer"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>Edit &amp; Resubmit</span>
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <div className="text-sm font-bold text-slate-900">
-                        {adm.studentName}{' '}
-                        {adm.arabicName && (
-                          <span className="font-arabic text-slate-600">({adm.arabicName})</span>
-                        )}
-                      </div>
-                      <div className="text-slate-600">
-                        Course: <strong>{adm.courseTitle}</strong> · Gender:{' '}
-                        <span className="capitalize">{adm.gender}</span> · Student Email: {adm.email}
-                      </div>
-                      {adm.adminNotes && (
-                        <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-700">
-                          <strong>Admin Note:</strong> {adm.adminNotes}
+
+                      {/* Stage-Gated Admission Fee Payment & Student Activation Box */}
+                      {access.stage === 'payment_required' && admFee && (
+                        <div className="p-4 bg-blue-50/50 border border-blue-200 rounded-xl flex flex-col sm:flex-row items-center gap-4">
+                          {inlineQr?.dataUrl && (
+                            <div className="w-32 h-32 bg-white border border-slate-200 rounded-lg p-1.5 shrink-0 flex items-center justify-center">
+                              <img
+                                src={inlineQr.dataUrl}
+                                alt={`UPI QR ₹${access.feeAmountInr}`}
+                                className="w-full h-full object-contain"
+                              />
+                            </div>
+                          )}
+                          <div className="flex-1 space-y-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-bold text-slate-900">
+                                Step 2: Pay Admission Fee (₹{access.feeAmountInr.toLocaleString('en-IN')})
+                              </span>
+                              <span className="px-2 py-0.5 text-[10px] font-semibold uppercase bg-amber-100 text-amber-900 rounded">
+                                {getFeeStatusLabel(admFee.status)}
+                              </span>
+                            </div>
+                            <p className="text-slate-600 leading-relaxed">
+                              Student activation is locked until this ₹{access.feeAmountInr.toLocaleString('en-IN')} fee is verified. Scan the dynamic UPI QR (amount auto-filled) or click below to pay via Razorpay / submit UTR.
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setPayingFee(admFee)}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-[#1E40AF] text-white font-semibold rounded-lg hover:bg-[#1D4ED8] cursor-pointer whitespace-nowrap"
+                              >
+                                <QrCode className="w-3.5 h-3.5" />
+                                <span>Pay ₹{access.feeAmountInr.toLocaleString('en-IN')} / Enter UTR</span>
+                              </button>
+                              {inlineQr?.uri && (
+                                <a
+                                  href={inlineQr.uri}
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700 text-white font-semibold rounded-lg hover:bg-emerald-800 whitespace-nowrap"
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                  <span>Open UPI App</span>
+                                </a>
+                              )}
+                            </div>
+                          </div>
                         </div>
                       )}
-                      <div className="flex flex-wrap gap-3 pt-1">
-                        {adm.photoUrl && /^https:\/\//i.test(adm.photoUrl) && (
-                          <a
-                            href={adm.photoUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-[#1E40AF] hover:underline font-medium"
-                          >
-                            <ExternalLink className="w-3 h-3" />
-                            <span>Uploaded Photo</span>
-                          </a>
-                        )}
-                        {adm.documentUrl && /^https:\/\//i.test(adm.documentUrl) && (
-                          <a
-                            href={adm.documentUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-[#1E40AF] hover:underline font-medium"
-                          >
-                            <ExternalLink className="w-3 h-3" />
-                            <span>Uploaded Document</span>
-                          </a>
-                        )}
-                      </div>
-                    </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setPrintableDoc({ type: 'admission', admission: adm })}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
-                      >
-                        <Printer className="w-3.5 h-3.5" />
-                        <span>Print Form</span>
-                      </button>
-                      {adm.status === 'approved' && (
-                        <button
-                          type="button"
-                          onClick={() => setActiveTab('fees')}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-[#1E40AF] text-white font-semibold rounded-lg hover:bg-[#1D4ED8] cursor-pointer"
-                        >
-                          <CreditCard className="w-3.5 h-3.5" />
-                          <span>Pay Admission Fee</span>
-                        </button>
+                      {access.stage === 'ready_to_activate' && (
+                        <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
+                          <div className="space-y-0.5">
+                            <div className="font-bold text-emerald-950">
+                              Payment Verified — Ready to Activate Student Portal
+                            </div>
+                            <p className="text-emerald-900">
+                              Activate your child&apos;s Student Account to generate their dedicated Student Portal access link.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            disabled={activatingAdmId === adm.id}
+                            onClick={() => void handleActivateStudentPortal(adm, access.child)}
+                            className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                          >
+                            <UserCheck className="w-4 h-4" />
+                            <span>
+                              {activatingAdmId === adm.id
+                                ? 'Activating...'
+                                : 'Activate Child Account & Generate Link'}
+                            </span>
+                          </button>
+                        </div>
+                      )}
+
+                      {access.stage === 'activated' && (
+                        <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
+                          <div className="space-y-0.5">
+                            <div className="font-bold text-emerald-950">
+                              Student Account Activated · Sign in at /student ({adm.email})
+                            </div>
+                            <div className="font-mono text-[11px] text-emerald-800">
+                              {typeof window !== 'undefined' ? `${window.location.origin}/student` : '/student'}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <a
+                              href="/student"
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#1E40AF] text-white font-semibold rounded-lg hover:bg-[#1D4ED8] whitespace-nowrap"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              <span>Open Student Portal</span>
+                            </a>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const link = `${window.location.origin}/student`;
+                                void navigator.clipboard?.writeText(link);
+                                setCopiedChildUid(adm.id);
+                                setTimeout(() => setCopiedChildUid(''), 2500);
+                              }}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-emerald-300 text-emerald-900 font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>{copiedChildUid === adm.id ? 'Link Copied!' : 'Copy Student Link'}</span>
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1501,6 +2106,7 @@ export function ParentPortal({
             {childrenList.map((child) => {
               const cCourse = courses.find((c) => c.id === child.currentCourseId);
               const isSelected = selectedChild?.uid === child.uid;
+              const access = resolveAdmissionAccess(null, child);
               return (
                 <div
                   key={child.uid}
@@ -1538,36 +2144,72 @@ export function ParentPortal({
                       Language: <strong>{child.preferredLanguage || 'English'}</strong> · Batches:{' '}
                       <strong className="font-mono">{child.assignedBatchIds?.length || 0}</strong>
                     </div>
-                    <div className="bg-blue-50/70 border border-blue-200 rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <div className="font-semibold text-[#1E40AF]">Child Student Portal Access</div>
-                        <div className="text-[11px] text-slate-600 font-mono">{child.email}</div>
+                    {access.stage === 'activated' ? (
+                      <div className="bg-blue-50/70 border border-blue-200 rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-[#1E40AF]">Child Student Portal Access</div>
+                          <div className="text-[11px] text-slate-600 font-mono">{child.email}</div>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <a
+                            href="/student"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#1E40AF] text-white rounded-lg font-medium hover:bg-[#1D4ED8] whitespace-nowrap"
+                          >
+                            <ExternalLink className="w-3 h-3" />
+                            <span>Open Student Portal</span>
+                          </a>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const link = `${window.location.origin}/student`;
+                              void navigator.clipboard?.writeText(link);
+                              setCopiedChildUid(child.uid);
+                              setTimeout(() => setCopiedChildUid(''), 2500);
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-blue-200 text-[#1E40AF] rounded-lg font-medium hover:bg-blue-50 cursor-pointer whitespace-nowrap"
+                          >
+                            <Copy className="w-3 h-3" />
+                            <span>{copiedChildUid === child.uid ? 'Link Copied!' : 'Copy Student Link'}</span>
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-1.5">
-                        <a
-                          href="/student"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#1E40AF] text-white rounded-lg font-medium hover:bg-[#1D4ED8]"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                          <span>Open Student Portal</span>
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const link = `${window.location.origin}/student`;
-                            void navigator.clipboard?.writeText(link);
-                            setCopiedChildUid(child.uid);
-                            setTimeout(() => setCopiedChildUid(''), 2500);
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-blue-200 text-[#1E40AF] rounded-lg font-medium hover:bg-blue-50 cursor-pointer"
-                        >
-                          <Copy className="w-3 h-3" />
-                          <span>{copiedChildUid === child.uid ? 'Link Copied!' : 'Copy Student Link'}</span>
-                        </button>
+                    ) : (
+                      <div className="bg-amber-50 border border-amber-200 rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-amber-900">
+                            {access.stage === 'payment_required'
+                              ? `Admission Fee Due (₹${access.feeAmountInr.toLocaleString('en-IN')})`
+                              : access.stage === 'ready_to_activate'
+                                ? 'Payment Verified — Ready to Activate'
+                                : 'Portal Access Locked'}
+                          </div>
+                          <div className="text-[11px] text-amber-800">
+                            Student link unlocks after verified Admission Fee &amp; activation.
+                          </div>
+                        </div>
+                        {access.stage === 'payment_required' && access.admissionFee && (
+                          <button
+                            type="button"
+                            onClick={() => setPayingFee(access.admissionFee)}
+                            className="px-2.5 py-1.5 bg-[#1E40AF] text-white rounded-lg font-medium cursor-pointer whitespace-nowrap"
+                          >
+                            Pay via UPI QR
+                          </button>
+                        )}
+                        {access.stage === 'ready_to_activate' && access.adm && (
+                          <button
+                            type="button"
+                            disabled={activatingAdmId === access.adm.id}
+                            onClick={() => void handleActivateStudentPortal(access.adm!, child)}
+                            className="px-2.5 py-1.5 bg-emerald-700 text-white rounded-lg font-medium cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                          >
+                            {activatingAdmId === access.adm.id ? 'Activating...' : 'Activate Account'}
+                          </button>
+                        )}
                       </div>
-                    </div>
+                    )}
                   </div>
                 </div>
               );
@@ -1645,46 +2287,91 @@ export function ParentPortal({
                 </div>
               </div>
 
-              <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
-                <div className="space-y-1">
-                  <div className="flex items-center gap-1.5 font-bold text-[#1E40AF]">
-                    <Link2 className="w-4 h-4" />
-                    <span>Student Mobile Login &amp; Portal Link</span>
+              {(() => {
+                const profileAccess = resolveAdmissionAccess(null, selectedChild);
+                if (profileAccess.stage === 'activated') {
+                  return (
+                    <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-1.5 font-bold text-[#1E40AF]">
+                          <Link2 className="w-4 h-4" />
+                          <span>Student Mobile Login &amp; Portal Link</span>
+                        </div>
+                        <p className="text-slate-600">
+                          Share this link with {selectedChild.displayName} to open their Student Portal on their phone/tablet using{' '}
+                          <span className="font-mono font-semibold text-slate-900">{selectedChild.email}</span>{' '}
+                          (Student ID: <span className="font-mono">{selectedChild.studentCode || 'Pending'}</span>).
+                        </p>
+                        <div className="font-mono text-[11px] text-slate-500 break-all">
+                          {typeof window !== 'undefined' ? `${window.location.origin}/student` : '/student'}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <a
+                          href="/student"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-400 text-slate-950 font-semibold rounded-lg hover:bg-amber-300"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Open Student Portal</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const link = `${window.location.origin}/student`;
+                            void navigator.clipboard?.writeText(link);
+                            setCopiedChildUid(selectedChild.uid);
+                            setTimeout(() => setCopiedChildUid(''), 2500);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1E40AF] text-white font-semibold rounded-lg cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>{copiedChildUid === selectedChild.uid ? 'Student Link Copied' : 'Copy Student Portal Link'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-1.5 font-bold text-amber-900">
+                        <Lock className="w-4 h-4" />
+                        <span>Student Portal Activation Locked</span>
+                      </div>
+                      <p className="text-amber-800">
+                        {profileAccess.stage === 'payment_required'
+                          ? `Complete the ₹${profileAccess.feeAmountInr.toLocaleString('en-IN')} Admission Fee payment via UPI QR to unlock Student Portal activation.`
+                          : 'Payment is verified! Click Activate Account in the Admissions or Overview tab to generate the Student Portal link.'}
+                      </p>
+                    </div>
+                    {profileAccess.stage === 'payment_required' && profileAccess.admissionFee && (
+                      <button
+                        type="button"
+                        onClick={() => setPayingFee(profileAccess.admissionFee)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1E40AF] text-white font-semibold rounded-lg cursor-pointer whitespace-nowrap"
+                      >
+                        <QrCode className="w-3.5 h-3.5" />
+                        <span>Pay Admission Fee</span>
+                      </button>
+                    )}
+                    {profileAccess.stage === 'ready_to_activate' && profileAccess.adm && (
+                      <button
+                        type="button"
+                        disabled={activatingAdmId === profileAccess.adm.id}
+                        onClick={() => void handleActivateStudentPortal(profileAccess.adm!, selectedChild)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-700 text-white font-semibold rounded-lg cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                      >
+                        <UserCheck className="w-3.5 h-3.5" />
+                        <span>
+                          {activatingAdmId === profileAccess.adm.id ? 'Activating...' : 'Activate Child Account'}
+                        </span>
+                      </button>
+                    )}
                   </div>
-                  <p className="text-slate-600">
-                    Share this link with {selectedChild.displayName} to open their Student Portal on their phone/tablet using{' '}
-                    <span className="font-mono font-semibold text-slate-900">{selectedChild.email}</span>{' '}
-                    (Student ID: <span className="font-mono">{selectedChild.studentCode || 'Pending'}</span>).
-                  </p>
-                  <div className="font-mono text-[11px] text-slate-500 break-all">
-                    {typeof window !== 'undefined' ? `${window.location.origin}/student` : '/student'}
-                  </div>
-                </div>
-                <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  <a
-                    href="/student"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-400 text-slate-950 font-semibold rounded-lg hover:bg-amber-300"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                    <span>Open Student Portal</span>
-                  </a>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const link = `${window.location.origin}/student`;
-                      void navigator.clipboard?.writeText(link);
-                      setCopiedChildUid(selectedChild.uid);
-                      setTimeout(() => setCopiedChildUid(''), 2500);
-                    }}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1E40AF] text-white font-semibold rounded-lg cursor-pointer"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                    <span>{copiedChildUid === selectedChild.uid ? 'Student Link Copied' : 'Copy Student Portal Link'}</span>
-                  </button>
-                </div>
-              </div>
+                );
+              })()}
             </div>
           )}
         </div>
@@ -1876,7 +2563,7 @@ export function ParentPortal({
                         {typeof sub.tajweedScore === 'number' ? ` · ${sub.tajweedScore}/100` : ''}
                       </div>
                     </div>
-                    <AudioPlayer src={sub.studentAudioUrl} title="Student Recitation" />
+                    <AudioPlayer src={sub.studentAudioUrl} title="Student Recitation" knownDuration={sub.durationSeconds} />
                     {sub.teacherFeedback && (
                       <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900">
                         <strong>Teacher Feedback:</strong> {sub.teacherFeedback}
@@ -2237,7 +2924,7 @@ export function ParentPortal({
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
-                          {recUrl && /^https:\/\//i.test(recUrl) && (
+                          {recUrl && isSafeAcademyUrl(recUrl) && (
                             <a
                               href={recUrl}
                               target="_blank"
@@ -2248,7 +2935,7 @@ export function ParentPortal({
                             </a>
                           )}
                           {recFiles
-                            .filter((rf) => /^https:\/\//i.test(rf.playUrl || ''))
+                            .filter((rf) => isSafeAcademyUrl(rf.playUrl))
                             .map((rf, idx) => (
                               <a
                                 key={`${s.id}-rf-${idx}`}
@@ -2342,10 +3029,12 @@ export function ParentPortal({
       {activeTab === 'fees' && (() => {
         const scopedFees = feeScopeFilter === 'all' || !selectedChild ? feeRecords : childFees;
         const displayedFees = scopedFees.filter((f) => {
+          const eff = computeEffectiveFeeStatus(f, feeSettings.gracePeriodDays);
           if (feeStatusFilter === 'pending') {
-            return !isFeeSettledStatus(f.status) && f.status !== 'rejected' && f.status !== 'refunded';
+            return !isFeeSettledStatus(eff) && eff !== 'rejected' && eff !== 'refunded';
           }
-          if (feeStatusFilter !== 'all') return f.status === feeStatusFilter;
+          if (feeStatusFilter === 'overdue') return eff === 'overdue';
+          if (feeStatusFilter !== 'all') return eff === feeStatusFilter;
           return true;
         });
         const scopedInvoiced = scopedFees.reduce((sum, f) => sum + Number(f.totalAmountInr || 0), 0);
@@ -2392,10 +3081,10 @@ export function ParentPortal({
               <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <h2 className="text-base font-bold text-slate-900">
-                    Monthly &amp; Admission Fee Invoices
+                    Admission, Monthly, Books &amp; Additional Fee Invoices
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Pay securely online via Razorpay (server-verified HMAC signature) or download official PDF receipts
+                    Pay via Dynamic UPI QR (exact amount locked) or Razorpay Checkout and download official PDF receipts
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -2426,7 +3115,7 @@ export function ParentPortal({
                     </div>
                   )}
                   <div className="inline-flex flex-wrap border border-slate-200 rounded-lg overflow-hidden text-xs">
-                    {(['all', 'pending', 'paid', 'verified', 'rejected', 'refunded'] as const).map((statusOpt, idx) => (
+                    {(['all', 'pending', 'overdue', 'paid', 'verified', 'rejected', 'refunded'] as const).map((statusOpt, idx) => (
                       <button
                         key={statusOpt}
                         type="button"
@@ -2468,29 +3157,25 @@ export function ParentPortal({
                     </thead>
                     <tbody className="divide-y divide-slate-200">
                       {displayedFees.map((fee) => {
+                        const effectiveStatus = computeEffectiveFeeStatus(fee, feeSettings.gracePeriodDays);
                         const balance = Math.max(0, fee.totalAmountInr - (fee.paidAmountInr || 0));
-                        const settled = isFeeSettledStatus(fee.status);
+                        const settled = isFeeSettledStatus(effectiveStatus);
                         const statusStyles =
-                          fee.status === 'verified'
+                          effectiveStatus === 'verified'
                             ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
-                            : fee.status === 'paid'
+                            : effectiveStatus === 'paid'
                               ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                              : fee.status === 'rejected' || fee.status === 'overdue'
+                              : effectiveStatus === 'rejected' || effectiveStatus === 'overdue'
                                 ? 'bg-red-50 text-red-800 border-red-200'
-                                : fee.status === 'refunded'
+                                : effectiveStatus === 'refunded'
                                   ? 'bg-slate-100 text-slate-700 border-slate-300'
-                                  : fee.status === 'payment_initiated' || fee.status === 'partial'
+                                  : effectiveStatus === 'payment_initiated' || effectiveStatus === 'partial'
                                     ? 'bg-amber-50 text-amber-800 border-amber-200'
                                     : 'bg-blue-50 text-blue-800 border-blue-200';
                         return (
                           <tr key={fee.id} className="hover:bg-slate-50/70">
                             <td className="py-3.5 px-6 font-semibold text-slate-900">
                               {fee.studentName}
-                              {fee.paymentMethod === 'demo_simulated' && (
-                                <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 rounded">
-                                  DEMO SIMULATED
-                                </span>
-                              )}
                             </td>
                             <td className="py-3.5 px-6">
                               <div className="font-semibold text-slate-900">
@@ -2500,6 +3185,11 @@ export function ParentPortal({
                                 </span>
                               </div>
                               <div className="text-[11px] text-slate-500">{fee.courseTitle}</div>
+                              {(fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId) && (
+                                <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                                  Txn: {fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId}
+                                </div>
+                              )}
                               {(fee.rejectionReason || fee.refundReason) && (
                                 <div className="text-[11px] text-red-700 mt-0.5">
                                   {fee.rejectionReason || fee.refundReason}
@@ -2508,6 +3198,14 @@ export function ParentPortal({
                             </td>
                             <td className="py-3.5 px-6 text-[11px] text-slate-600 font-mono tabular-nums">
                               <div>Base: ₹{fee.baseAmountInr.toLocaleString('en-IN')}</div>
+                              {(fee.booksFeeInr || 0) > 0 && (
+                                <div>Books: +₹{(fee.booksFeeInr || 0).toLocaleString('en-IN')}</div>
+                              )}
+                              {(fee.additionalFeeInr || 0) > 0 && (
+                                <div>
+                                  {fee.additionalFeeLabel || 'Addl'}: +₹{(fee.additionalFeeInr || 0).toLocaleString('en-IN')}
+                                </div>
+                              )}
                               {(fee.discountInr || 0) > 0 && (
                                 <div className="text-emerald-700">
                                   Disc: -₹{fee.discountInr.toLocaleString('en-IN')}
@@ -2527,7 +3225,7 @@ export function ParentPortal({
                               <div className="text-[11px] text-slate-500">
                                 {settled
                                   ? `Paid: ₹${(fee.paidAmountInr || 0).toLocaleString('en-IN')}`
-                                  : fee.status === 'refunded'
+                                  : effectiveStatus === 'refunded'
                                     ? 'Refunded'
                                     : `Due: ₹${balance.toLocaleString('en-IN')}`}
                               </div>
@@ -2536,21 +3234,21 @@ export function ParentPortal({
                               <span
                                 className={`inline-block px-2 py-0.5 text-[11px] font-semibold uppercase border rounded-md ${statusStyles}`}
                               >
-                                {getFeeStatusLabel(fee.status)}
+                                {getFeeStatusLabel(effectiveStatus)}
                               </span>
                             </td>
                             <td className="py-3.5 px-6 text-right space-x-2 whitespace-nowrap">
-                              {!settled && fee.status !== 'refunded' && balance > 0 && (
+                              {!settled && effectiveStatus !== 'refunded' && balance > 0 && (
                                 <button
                                   type="button"
                                   onClick={() => setPayingFee(fee)}
                                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#1E40AF] hover:bg-[#1D4ED8] text-white rounded-lg cursor-pointer"
                                 >
-                                  <CreditCard className="w-3.5 h-3.5" />
-                                  <span>{fee.status === 'rejected' ? 'Retry Payment' : 'Pay Online'}</span>
+                                  <QrCode className="w-3.5 h-3.5" />
+                                  <span>{effectiveStatus === 'rejected' ? 'Retry Payment' : 'Pay / QR'}</span>
                                 </button>
                               )}
-                              {(fee.paidAmountInr || 0) > 0 && fee.status !== 'rejected' && (
+                              {(fee.paidAmountInr || 0) > 0 && effectiveStatus !== 'rejected' && (
                                 <button
                                   type="button"
                                   onClick={() => setPrintableDoc({ type: 'receipt', fee })}
@@ -2578,7 +3276,7 @@ export function ParentPortal({
             <div>
               <h2 className="text-base font-bold text-slate-900">Completed Payment History</h2>
               <p className="text-xs text-slate-500">
-                Verified Razorpay online transactions and Academy Office cash receipts
+                Verified online UPI QR / Razorpay transactions and Academy Office receipts
               </p>
             </div>
             <button
@@ -2586,7 +3284,7 @@ export function ParentPortal({
               onClick={() =>
                 downloadCsvReport(
                   'parent-payment-history.csv',
-                  ['Receipt', 'Student', 'Course', 'Period', 'Method', 'Transaction Ref', 'Paid INR', 'Status'],
+                  ['Receipt', 'Student', 'Course', 'Period', 'Type', 'Method', 'Transaction Ref', 'Paid Date', 'Paid INR', 'Status'],
                   feeRecords
                     .filter((f) => (f.paidAmountInr || 0) > 0)
                     .map((f) => [
@@ -2594,8 +3292,10 @@ export function ParentPortal({
                       f.studentName,
                       f.courseTitle,
                       f.billingMonth,
-                      f.paymentMethod || 'razorpay',
-                      f.razorpayPaymentId || 'N/A',
+                      f.feeType,
+                      f.paymentMethod || 'upi_qr',
+                      f.transactionId || f.upiTransactionRef || f.razorpayPaymentId || 'N/A',
+                      getDocTimestampMs(f.paidAt) ? new Date(getDocTimestampMs(f.paidAt)).toISOString().slice(0, 10) : f.dueDate,
                       f.paidAmountInr,
                       f.status,
                     ])
@@ -2617,7 +3317,8 @@ export function ParentPortal({
                     <th className="py-3 px-6">Receipt #</th>
                     <th className="py-3 px-6">Student</th>
                     <th className="py-3 px-6">Billing Period</th>
-                    <th className="py-3 px-6">Method &amp; Ref</th>
+                    <th className="py-3 px-6">Payment Date</th>
+                    <th className="py-3 px-6">Method &amp; Txn ID</th>
                     <th className="py-3 px-6 text-right">Amount Paid</th>
                     <th className="py-3 px-6 text-right">Receipt</th>
                   </tr>
@@ -2625,43 +3326,48 @@ export function ParentPortal({
                 <tbody className="divide-y divide-slate-200">
                   {feeRecords
                     .filter((f) => (f.paidAmountInr || 0) > 0)
-                    .map((fee) => (
-                      <tr key={fee.id} className="hover:bg-slate-50/70">
-                        <td className="py-3 px-6 font-mono font-semibold text-slate-900">
-                          {fee.receiptNumber || fee.id}
-                        </td>
-                        <td className="py-3 px-6 font-semibold">{fee.studentName}</td>
-                        <td className="py-3 px-6">
-                          <div>{fee.billingMonth}</div>
-                          <div className="text-[11px] text-slate-500">{fee.courseTitle}</div>
-                        </td>
-                        <td className="py-3 px-6">
-                          <div className="uppercase font-medium text-slate-800">
-                            {fee.paymentMethod === 'demo_simulated'
-                              ? 'Demo Simulated'
-                              : fee.paymentMethod || 'razorpay'}{' '}
-                            · {getFeeStatusLabel(fee.status)}
-                          </div>
-                          {fee.razorpayPaymentId && (
-                            <div className="font-mono text-[11px] text-slate-500">
-                              {fee.razorpayPaymentId}
+                    .map((fee) => {
+                      const paidMs = getDocTimestampMs(fee.paidAt || fee.verifiedAt || fee.updatedAt);
+                      const paidDateStr = paidMs ? new Date(paidMs).toLocaleDateString('en-IN') : fee.dueDate;
+                      const txnId = fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId || '';
+                      return (
+                        <tr key={fee.id} className="hover:bg-slate-50/70">
+                          <td className="py-3 px-6 font-mono font-semibold text-slate-900">
+                            {fee.receiptNumber || fee.id}
+                          </td>
+                          <td className="py-3 px-6 font-semibold">{fee.studentName}</td>
+                          <td className="py-3 px-6">
+                            <div>
+                              {fee.billingMonth}{' '}
+                              <span className="uppercase text-[10px] text-slate-500">({fee.feeType})</span>
                             </div>
-                          )}
-                        </td>
-                        <td className="py-3 px-6 text-right font-mono font-bold text-emerald-700">
-                          ₹{fee.paidAmountInr.toLocaleString('en-IN')}
-                        </td>
-                        <td className="py-3 px-6 text-right">
-                          <button
-                            type="button"
-                            onClick={() => setPrintableDoc({ type: 'receipt', fee })}
-                            className="px-3 py-1.5 text-xs font-medium bg-[#1E40AF] hover:bg-[#1D4ED8] text-white rounded-lg cursor-pointer"
-                          >
-                            Download PDF
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                            <div className="text-[11px] text-slate-500">{fee.courseTitle}</div>
+                          </td>
+                          <td className="py-3 px-6 font-mono text-slate-700">{paidDateStr}</td>
+                          <td className="py-3 px-6">
+                            <div className="uppercase font-medium text-slate-800">
+                              {fee.paymentMethod || 'razorpay'}{' '}
+                              · {getFeeStatusLabel(fee.status)}
+                            </div>
+                            {txnId && (
+                              <div className="font-mono text-[11px] text-slate-500">{txnId}</div>
+                            )}
+                          </td>
+                          <td className="py-3 px-6 text-right font-mono font-bold tabular-nums text-emerald-700">
+                            ₹{fee.paidAmountInr.toLocaleString('en-IN')}
+                          </td>
+                          <td className="py-3 px-6 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setPrintableDoc({ type: 'receipt', fee })}
+                              className="px-3 py-1.5 text-xs font-medium bg-[#1E40AF] hover:bg-[#1D4ED8] text-white rounded-lg cursor-pointer"
+                            >
+                              Download PDF
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
                 </tbody>
               </table>
             </div>
@@ -2671,7 +3377,10 @@ export function ParentPortal({
 
       {activeTab === 'notifications' && (
         <div className="space-y-6">
-          <NotificationsPanel notifications={notifications} />
+          <NotificationsPanel
+            notifications={sortedNotifications}
+            onOpenLinkTab={(tabId) => setActiveTab(tabId)}
+          />
           {announcements.length > 0 && (
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
               <h3 className="text-sm font-bold text-slate-900">Academy Announcements</h3>
@@ -2972,7 +3681,7 @@ export function ParentPortal({
                       <BookOpen className="w-3.5 h-3.5" />
                       <span>Read / Print PDF</span>
                     </button>
-                    {/^https:\/\//i.test(res.fileUrl || '') && (
+                    {isSafeAcademyUrl(res.fileUrl) && (
                       <a
                         href={res.fileUrl}
                         target="_blank"

@@ -43,7 +43,15 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isBootstrapAdmin() || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+      return isBootstrapAdmin() || (
+        isSignedIn() && (
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid)) || (
+            exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role in ['admin', 'super_admin'] &&
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true
+          )
+        )
+      );
     }
 
     function isApprovedTeacher() {
@@ -67,11 +75,23 @@ service cloud.firestore {
         ('linkedParentUids' in data && request.auth.uid in data.linkedParentUids);
     }
 
+    function isParentLinkedList(data) {
+      return data.parentUid == request.auth.uid ||
+        request.auth.uid in data.linkedParentUids;
+    }
+
     function isAuthorizedSessionViewer(data) {
       return data.teacherUid == request.auth.uid ||
         ('allowedStudentUids' in data && request.auth.uid in data.allowedStudentUids) ||
         ('targetStudentUids' in data && request.auth.uid in data.targetStudentUids) ||
         ('linkedParentUids' in data && request.auth.uid in data.linkedParentUids);
+    }
+
+    function isAuthorizedSessionViewerList(data) {
+      return data.teacherUid == request.auth.uid ||
+        request.auth.uid in data.allowedStudentUids ||
+        request.auth.uid in data.targetStudentUids ||
+        request.auth.uid in data.linkedParentUids;
     }
 
     function hasProvisionedAccount() {
@@ -95,6 +115,7 @@ service cloud.firestore {
           'address', 'dateOfBirth', 'gender', 'role', 'approvalStatus', 'isActive', 'photoURL',
           'linkedStudentIds', 'linkedParentUids', 'linkedParentNames', 'assignedBatchIds',
           'assignedTeacherUid', 'assignedTeacherName', 'currentCourseId', 'preferredLanguage',
+          'studentActivated', 'activatedAt', 'admissionId', 'admissionFeeId',
           'permissions', 'isDemo', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.uid) &&
@@ -106,6 +127,10 @@ service cloud.firestore {
         data.approvalStatus in ['approved', 'pending', 'deactivated'] &&
         data.isActive is bool &&
         (!('isDemo' in data) || data.isDemo is bool) &&
+        (!('studentActivated' in data) || data.studentActivated is bool) &&
+        (!('activatedAt' in data) || data.activatedAt is timestamp) &&
+        (!('admissionId' in data) || isBoundedStr(data.admissionId, 0, 128)) &&
+        (!('admissionFeeId' in data) || isBoundedStr(data.admissionFeeId, 0, 128)) &&
         (!('studentCode' in data) || isBoundedStr(data.studentCode, 0, 40)) &&
         (!('arabicName' in data) || isBoundedStr(data.arabicName, 0, 120)) &&
         (!('phone' in data) || isBoundedStr(data.phone, 0, 30)) &&
@@ -121,6 +146,7 @@ service cloud.firestore {
         (!('linkedParentUids' in data) || isBoundedStrList(data.linkedParentUids, 10)) &&
         (!('linkedParentNames' in data) || isBoundedStrList(data.linkedParentNames, 10)) &&
         (!('assignedBatchIds' in data) || isBoundedStrList(data.assignedBatchIds, 20)) &&
+        (!('permissions' in data) || isBoundedStrList(data.permissions, 20)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -146,9 +172,10 @@ service cloud.firestore {
           'gender', 'parentName', 'mobile', 'whatsapp', 'email', 'address',
           'previousEducation', 'quranExperience', 'courseId', 'courseTitle',
           'preferredLanguage', 'preferredTiming', 'teacherGenderPref',
-          'photoUrl', 'documentUrl', 'parentConsent', 'status', 'adminNotes',
+          'photoUrl', 'documentUrl', 'parentConsent', 'status', 'adminNotes', 'cancelledReason',
           'assignedStudentCode', 'assignedBatchId', 'assignedTeacherUid',
-          'admissionFeeInr', 'submittedByUid', 'isDemo', 'createdAt', 'updatedAt'
+          'admissionFeeInr', 'admissionFeeStatus', 'admissionFeeId',
+          'studentActivated', 'activatedAt', 'submittedByUid', 'isDemo', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         data.id == admissionId &&
@@ -161,14 +188,30 @@ service cloud.firestore {
         isValidId(data.courseId) &&
         isBoundedStr(data.courseTitle, 2, 160) &&
         data.parentConsent is bool &&
-        data.status in ['pending', 'approved', 'rejected', 'correction_requested'] &&
+        data.status in ['pending', 'approved', 'rejected', 'correction_requested', 'cancelled'] &&
         data.admissionFeeInr is number && data.admissionFeeInr >= 0 && data.admissionFeeInr <= 100000 &&
         (!('isDemo' in data) || data.isDemo is bool) &&
         (!('arabicName' in data) || isBoundedStr(data.arabicName, 0, 120)) &&
+        (!('dateOfBirth' in data) || isBoundedStr(data.dateOfBirth, 0, 20)) &&
+        (!('whatsapp' in data) || isBoundedStr(data.whatsapp, 0, 30)) &&
         (!('address' in data) || isBoundedStr(data.address, 0, 320)) &&
+        (!('previousEducation' in data) || isBoundedStr(data.previousEducation, 0, 160)) &&
+        (!('quranExperience' in data) || isBoundedStr(data.quranExperience, 0, 120)) &&
+        (!('preferredLanguage' in data) || isBoundedStr(data.preferredLanguage, 0, 60)) &&
+        (!('preferredTiming' in data) || isBoundedStr(data.preferredTiming, 0, 80)) &&
+        (!('teacherGenderPref' in data) || data.teacherGenderPref in ['male', 'female']) &&
         (!('photoUrl' in data) || isBoundedStr(data.photoUrl, 0, 1200)) &&
         (!('documentUrl' in data) || isBoundedStr(data.documentUrl, 0, 1200)) &&
         (!('adminNotes' in data) || isBoundedStr(data.adminNotes, 0, 500)) &&
+        (!('cancelledReason' in data) || isBoundedStr(data.cancelledReason, 0, 500)) &&
+        (!('admissionFeeStatus' in data) || data.admissionFeeStatus in ['pending', 'paid', 'verified', 'waived']) &&
+        (!('admissionFeeId' in data) || isBoundedStr(data.admissionFeeId, 0, 128)) &&
+        (!('studentActivated' in data) || data.studentActivated is bool) &&
+        (!('activatedAt' in data) || data.activatedAt is timestamp) &&
+        (!('submittedByUid' in data) || isValidId(data.submittedByUid)) &&
+        (!('assignedStudentCode' in data) || isBoundedStr(data.assignedStudentCode, 0, 40)) &&
+        (!('assignedBatchId' in data) || isBoundedStr(data.assignedBatchId, 0, 128)) &&
+        (!('assignedTeacherUid' in data) || isBoundedStr(data.assignedTeacherUid, 0, 128)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -180,7 +223,7 @@ service cloud.firestore {
         data.applicationNumber == appNumber &&
         isBoundedStr(data.studentName, 1, 120) &&
         isBoundedStr(data.courseTitle, 2, 160) &&
-        data.status in ['pending', 'approved', 'rejected', 'correction_requested'] &&
+        data.status in ['pending', 'approved', 'rejected', 'correction_requested', 'cancelled'] &&
         (!('remarks' in data) || isBoundedStr(data.remarks, 0, 500)) &&
         (!('assignedStudentCode' in data) || isBoundedStr(data.assignedStudentCode, 0, 40)) &&
         data.updatedAt is timestamp;
@@ -220,7 +263,8 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'name', 'courseId', 'courseTitle', 'teacherUid', 'teacherName',
           'teacherGender', 'studentGenderGroup', 'timingLabel', 'language',
-          'zoomMeetingNumber', 'studentUids', 'linkedParentUids', 'status', 'isDemo', 'createdAt', 'updatedAt'
+          'zoomMeetingNumber', 'meetingUrl', 'meetingProvider',
+          'studentUids', 'linkedParentUids', 'status', 'isDemo', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         data.id == batchId &&
@@ -231,6 +275,8 @@ service cloud.firestore {
         data.studentGenderGroup in ['male', 'female', 'mixed'] &&
         isBoundedStr(data.zoomMeetingNumber, 9, 15) &&
         data.zoomMeetingNumber.matches('^[0-9]+$') &&
+        (!('meetingUrl' in data) || isBoundedStr(data.meetingUrl, 0, 1200)) &&
+        (!('meetingProvider' in data) || data.meetingProvider in ['zoom', 'jitsi']) &&
         isBoundedStrList(data.studentUids, 100) &&
         (!('linkedParentUids' in data) || isBoundedStrList(data.linkedParentUids, 100)) &&
         (!('isDemo' in data) || data.isDemo is bool) &&
@@ -248,10 +294,13 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'batchId', 'batchName', 'courseId', 'courseTitle', 'subjectName',
           'teacherUid', 'teacherName', 'title', 'instructions', 'scheduledDate', 'scheduledTime',
-          'durationMinutes', 'zoomMeetingNumber', 'zoomUuid', 'zoomPasscode', 'status',
+          'durationMinutes', 'zoomMeetingNumber', 'zoomUuid', 'zoomPasscode',
+          'meetingUrl', 'joinUrl', 'startUrl', 'meetingProvider', 'status',
           'cancelledReason', 'targetStudentUids', 'allowedStudentUids', 'linkedParentUids',
-          'attendeeUids', 'recordingStatus', 'recordingUrl', 'recordingFiles',
-          'completedDurationMinutes', 'startedAt', 'endedAt', 'createdAt', 'updatedAt'
+          'attendeeUids', 'recordingStatus', 'recordingUrl', 'recordingAudioUrl', 'recordingFiles',
+          'recordingSource', 'recordingSizeBytes', 'recordingDurationSeconds', 'recordingPublished', 'recordingStatusNote',
+          'completedDurationMinutes', 'reminderSent30Min', 'reminderSentAt',
+          'reminderRecipientUids', 'reminderLastError', 'startedAt', 'endedAt', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         data.id == sessionId &&
@@ -272,15 +321,29 @@ service cloud.firestore {
         (!('instructions' in data) || isBoundedStr(data.instructions, 0, 600)) &&
         (!('zoomUuid' in data) || isBoundedStr(data.zoomUuid, 0, 160)) &&
         (!('zoomPasscode' in data) || isBoundedStr(data.zoomPasscode, 0, 32)) &&
+        (!('meetingUrl' in data) || isBoundedStr(data.meetingUrl, 0, 1200)) &&
+        (!('joinUrl' in data) || isBoundedStr(data.joinUrl, 0, 1200)) &&
+        (!('startUrl' in data) || isBoundedStr(data.startUrl, 0, 2000)) &&
+        (!('meetingProvider' in data) || data.meetingProvider in ['zoom', 'jitsi']) &&
         (!('cancelledReason' in data) || isBoundedStr(data.cancelledReason, 0, 300)) &&
         (!('targetStudentUids' in data) || isBoundedStrList(data.targetStudentUids, 100)) &&
         (!('allowedStudentUids' in data) || isBoundedStrList(data.allowedStudentUids, 100)) &&
         (!('linkedParentUids' in data) || isBoundedStrList(data.linkedParentUids, 100)) &&
         (!('attendeeUids' in data) || isBoundedStrList(data.attendeeUids, 100)) &&
-        (!('recordingStatus' in data) || data.recordingStatus in ['none', 'processing', 'completed']) &&
+        (!('recordingStatus' in data) || data.recordingStatus in ['none', 'processing', 'completed', 'no_cloud_recording']) &&
         (!('recordingUrl' in data) || isBoundedStr(data.recordingUrl, 0, 1200)) &&
+        (!('recordingAudioUrl' in data) || isBoundedStr(data.recordingAudioUrl, 0, 1200)) &&
         (!('recordingFiles' in data) || (data.recordingFiles is list && data.recordingFiles.size() <= 15)) &&
+        (!('recordingSource' in data) || data.recordingSource in ['browser_recorder', 'zoom_cloud', 'manual_upload']) &&
+        (!('recordingSizeBytes' in data) || (data.recordingSizeBytes is number && data.recordingSizeBytes >= 0 && data.recordingSizeBytes <= 200000000)) &&
+        (!('recordingDurationSeconds' in data) || (data.recordingDurationSeconds is number && data.recordingDurationSeconds >= 0 && data.recordingDurationSeconds <= 36000)) &&
+        (!('recordingPublished' in data) || data.recordingPublished is bool) &&
+        (!('recordingStatusNote' in data) || isBoundedStr(data.recordingStatusNote, 0, 400)) &&
         (!('completedDurationMinutes' in data) || (data.completedDurationMinutes is number && data.completedDurationMinutes >= 0 && data.completedDurationMinutes <= 480)) &&
+        (!('reminderSent30Min' in data) || data.reminderSent30Min is bool) &&
+        (!('reminderSentAt' in data) || isBoundedStr(data.reminderSentAt, 0, 64)) &&
+        (!('reminderRecipientUids' in data) || isBoundedStrList(data.reminderRecipientUids, 200)) &&
+        (!('reminderLastError' in data) || isBoundedStr(data.reminderLastError, 0, 300)) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
     }
@@ -322,11 +385,11 @@ service cloud.firestore {
           'totalAmountInr', 'paidAmountInr', 'dueDate', 'status', 'createdAt', 'updatedAt'
         ]) &&
         data.keys().hasOnly([
-          'id', 'studentUid', 'studentName', 'parentUid', 'linkedParentUids', 'teacherUid', 'courseId', 'courseTitle',
-          'feeType', 'billingMonth', 'baseAmountInr', 'discountInr', 'lateFeeInr',
+          'id', 'studentUid', 'studentName', 'parentUid', 'linkedParentUids', 'teacherUid', 'admissionId', 'courseId', 'courseTitle',
+          'feeType', 'billingMonth', 'baseAmountInr', 'booksFeeInr', 'additionalFeeInr', 'additionalFeeLabel', 'discountInr', 'lateFeeInr',
           'totalAmountInr', 'paidAmountInr', 'dueDate', 'status', 'receiptNumber',
-          'paymentMethod', 'razorpayOrderId', 'razorpayPaymentId', 'verifiedByUid', 'verifiedAt',
-          'rejectionReason', 'refundReason', 'isDemo', 'notes',
+          'paymentMethod', 'razorpayOrderId', 'razorpayPaymentId', 'razorpayQrId', 'transactionId', 'upiTransactionRef', 'paymentQrPayload',
+          'verifiedByUid', 'verifiedAt', 'rejectionReason', 'refundReason', 'isDemo', 'notes',
           'paidAt', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
@@ -336,11 +399,19 @@ service cloud.firestore {
         (!('parentUid' in data) || isBoundedStr(data.parentUid, 0, 128)) &&
         (!('linkedParentUids' in data) || isBoundedStrList(data.linkedParentUids, 10)) &&
         (!('teacherUid' in data) || isBoundedStr(data.teacherUid, 0, 128)) &&
-        data.feeType in ['admission', 'monthly', 'exam', 'other'] &&
+        (!('admissionId' in data) || isBoundedStr(data.admissionId, 0, 128)) &&
+        data.feeType in ['admission', 'monthly', 'books', 'additional', 'exam', 'other'] &&
+        (!('booksFeeInr' in data) || (data.booksFeeInr is number && data.booksFeeInr >= 0 && data.booksFeeInr <= 100000)) &&
+        (!('additionalFeeInr' in data) || (data.additionalFeeInr is number && data.additionalFeeInr >= 0 && data.additionalFeeInr <= 100000)) &&
+        (!('additionalFeeLabel' in data) || isBoundedStr(data.additionalFeeLabel, 0, 120)) &&
         data.totalAmountInr is number && data.totalAmountInr >= 0 && data.totalAmountInr <= 500000 &&
         data.paidAmountInr is number && data.paidAmountInr >= 0 && data.paidAmountInr <= 500000 &&
         data.status in ['pending', 'payment_initiated', 'paid', 'verified', 'rejected', 'refunded', 'unpaid', 'partial', 'overdue'] &&
-        (!('paymentMethod' in data) || data.paymentMethod in ['', 'razorpay', 'cash', 'demo_simulated']) &&
+        (!('paymentMethod' in data) || data.paymentMethod in ['', 'razorpay', 'upi_qr', 'razorpay_qr', 'cash']) &&
+        (!('razorpayQrId' in data) || isBoundedStr(data.razorpayQrId, 0, 128)) &&
+        (!('transactionId' in data) || isBoundedStr(data.transactionId, 0, 160)) &&
+        (!('upiTransactionRef' in data) || isBoundedStr(data.upiTransactionRef, 0, 160)) &&
+        (!('paymentQrPayload' in data) || isBoundedStr(data.paymentQrPayload, 0, 1200)) &&
         (!('isDemo' in data) || data.isDemo is bool) &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -369,8 +440,8 @@ service cloud.firestore {
       allow list: if isAdmin() || (
         isSignedIn() && (
           existing().uid == request.auth.uid ||
-          ('assignedTeacherUid' in existing() && existing().assignedTeacherUid == request.auth.uid) ||
-          ('linkedParentUids' in existing() && request.auth.uid in existing().linkedParentUids)
+          existing().assignedTeacherUid == request.auth.uid ||
+          request.auth.uid in existing().linkedParentUids
         )
       );
       allow create: if isSignedIn() &&
@@ -381,15 +452,32 @@ service cloud.firestore {
           isAdmin() || (
             isOwner(userId) &&
             incoming().isActive == true &&
-            (!('isDemo' in incoming()) || incoming().isDemo == false) && (
+            !('permissions' in incoming()) &&
+            (!('isDemo' in incoming()) || incoming().isDemo == false) &&
+            'email' in request.auth.token &&
+            request.auth.token.email is string &&
+            incoming().email.lower() == request.auth.token.email.lower() && (
               (
-                'email' in request.auth.token &&
-                request.auth.token.email is string &&
-                exists(/databases/$(database)/documents/provisioned_accounts/$(request.auth.token.email.lower())) &&
-                incoming().role == get(/databases/$(database)/documents/provisioned_accounts/$(request.auth.token.email.lower())).data.role
+                hasProvisionedAccount() &&
+                incoming().role == getProvisionedAccount().role &&
+                incoming().approvalStatus == 'approved' &&
+                (!('studentActivated' in getProvisionedAccount()) || incoming().studentActivated == getProvisionedAccount().studentActivated) &&
+                (!('admissionId' in getProvisionedAccount()) || incoming().admissionId == getProvisionedAccount().admissionId) &&
+                (!('admissionFeeId' in getProvisionedAccount()) || incoming().admissionFeeId == getProvisionedAccount().admissionFeeId)
               ) || (
-                incoming().role in ['male_student', 'female_student', 'parent', 'male_teacher', 'female_teacher'] &&
-                (
+                !('studentCode' in incoming()) &&
+                !('assignedBatchIds' in incoming()) &&
+                !('assignedTeacherUid' in incoming()) &&
+                !('assignedTeacherName' in incoming()) &&
+                !('currentCourseId' in incoming()) &&
+                !('linkedStudentIds' in incoming()) &&
+                !('linkedParentUids' in incoming()) &&
+                !('linkedParentNames' in incoming()) &&
+                !('studentActivated' in incoming()) &&
+                !('activatedAt' in incoming()) &&
+                !('admissionId' in incoming()) &&
+                !('admissionFeeId' in incoming()) &&
+                incoming().role in ['male_student', 'female_student', 'parent', 'male_teacher', 'female_teacher'] && (
                   (incoming().role in ['male_teacher', 'female_teacher'] && incoming().approvalStatus == 'pending') ||
                   (incoming().role in ['male_student', 'female_student', 'parent'] && incoming().approvalStatus == 'approved')
                 )
@@ -418,9 +506,13 @@ service cloud.firestore {
             incoming().role == existing().role &&
             incoming().approvalStatus == existing().approvalStatus &&
             incoming().isActive == existing().isActive &&
+            (!('studentActivated' in incoming()) || ('studentActivated' in existing() && incoming().studentActivated == existing().studentActivated) || ('studentActivated' in getProvisionedAccount() && incoming().studentActivated == getProvisionedAccount().studentActivated)) &&
+            (!('admissionId' in incoming()) || ('admissionId' in getProvisionedAccount() && incoming().admissionId == getProvisionedAccount().admissionId)) &&
+            (!('admissionFeeId' in incoming()) || ('admissionFeeId' in getProvisionedAccount() && incoming().admissionFeeId == getProvisionedAccount().admissionFeeId)) &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'studentCode', 'currentCourseId', 'assignedTeacherUid', 'assignedTeacherName',
-              'assignedBatchIds', 'linkedParentUids', 'linkedParentNames', 'updatedAt'
+              'assignedBatchIds', 'linkedParentUids', 'linkedParentNames',
+              'studentActivated', 'activatedAt', 'admissionId', 'admissionFeeId', 'updatedAt'
             ])
           ) || (
             hasProvisionedAccount() &&
@@ -433,6 +525,25 @@ service cloud.firestore {
             incoming().diff(existing()).affectedKeys().hasOnly([
               'linkedStudentIds', 'updatedAt'
             ])
+          ) || (
+            isSignedIn() &&
+            'linkedParentUids' in existing() &&
+            request.auth.uid in existing().linkedParentUids &&
+            incoming().role == existing().role &&
+            incoming().approvalStatus == existing().approvalStatus &&
+            incoming().isActive == existing().isActive &&
+            incoming().studentActivated == true &&
+            incoming().activatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'studentActivated', 'activatedAt', 'updatedAt'
+            ]) && (
+              !('admissionFeeId' in existing()) ||
+              existing().admissionFeeId == '' ||
+              (
+                exists(/databases/$(database)/documents/fee_records/$(existing().admissionFeeId)) &&
+                get(/databases/$(database)/documents/fee_records/$(existing().admissionFeeId)).data.status in ['paid', 'verified']
+              )
+            )
           )
         );
       allow delete: if isValidId(userId) && isAdmin();
@@ -442,14 +553,33 @@ service cloud.firestore {
     match /provisioned_accounts/{emailKey} {
       allow get: if isValidEmailKey(emailKey) && (
         isAdmin() || (
-          isSignedIn() &&
-          'email' in request.auth.token &&
-          request.auth.token.email is string &&
-          request.auth.token.email.lower() == emailKey
+          isSignedIn() && (
+            ('email' in request.auth.token && request.auth.token.email is string && request.auth.token.email.lower() == emailKey) ||
+            ('linkedParentUids' in existing() && request.auth.uid in existing().linkedParentUids)
+          )
         )
       );
       allow list: if isAdmin();
-      allow create, update: if isValidEmailKey(emailKey) && isAdmin() && incoming().updatedAt == request.time;
+      allow create: if isValidEmailKey(emailKey) && isAdmin() && incoming().updatedAt == request.time;
+      allow update: if isValidEmailKey(emailKey) && incoming().updatedAt == request.time && (
+        isAdmin() || (
+          isSignedIn() &&
+          'linkedParentUids' in existing() &&
+          request.auth.uid in existing().linkedParentUids &&
+          incoming().studentActivated == true &&
+          incoming().activatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'studentActivated', 'activatedAt', 'updatedAt'
+          ]) && (
+            !('admissionFeeId' in existing()) ||
+            existing().admissionFeeId == '' ||
+            (
+              exists(/databases/$(database)/documents/fee_records/$(existing().admissionFeeId)) &&
+              get(/databases/$(database)/documents/fee_records/$(existing().admissionFeeId)).data.status in ['paid', 'verified']
+            )
+          )
+        )
+      );
       allow delete: if isValidEmailKey(emailKey) && (
         isAdmin() || (
           isSignedIn() &&
@@ -481,20 +611,73 @@ service cloud.firestore {
         isAdmin() || (isSignedIn() && 'submittedByUid' in existing() && existing().submittedByUid == request.auth.uid)
       );
       allow list: if isAdmin() || (
-        isSignedIn() && 'submittedByUid' in existing() && existing().submittedByUid == request.auth.uid
+        isSignedIn() && existing().submittedByUid == request.auth.uid
       );
       allow create: if isValidId(admissionId) &&
         isValidAdmission(incoming(), admissionId) &&
         incoming().status == 'pending' &&
         incoming().parentConsent == true &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (isSignedIn() && 'submittedByUid' in incoming() && incoming().submittedByUid == request.auth.uid) ||
+          (!isSignedIn() && !('submittedByUid' in incoming()))
+        ) &&
+        (isAdmin() || (
+          !('assignedStudentCode' in incoming()) &&
+          !('assignedBatchId' in incoming()) &&
+          !('assignedTeacherUid' in incoming()) &&
+          !('adminNotes' in incoming()) &&
+          !('cancelledReason' in incoming()) &&
+          !('admissionFeeStatus' in incoming()) &&
+          !('admissionFeeId' in incoming()) &&
+          !('studentActivated' in incoming()) &&
+          !('activatedAt' in incoming())
+        ));
       allow update: if isValidId(admissionId) &&
         isValidAdmission(incoming(), admissionId) &&
-        isAdmin() &&
         incoming().id == existing().id &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isSignedIn() &&
+            'submittedByUid' in existing() &&
+            existing().submittedByUid == request.auth.uid &&
+            incoming().submittedByUid == existing().submittedByUid &&
+            existing().status == 'correction_requested' &&
+            incoming().status == 'pending' &&
+            incoming().parentConsent == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'studentName', 'arabicName', 'dateOfBirth', 'gender', 'parentName',
+              'mobile', 'whatsapp', 'email', 'address', 'previousEducation',
+              'quranExperience', 'courseId', 'courseTitle', 'preferredLanguage',
+              'preferredTiming', 'teacherGenderPref', 'photoUrl', 'documentUrl',
+              'parentConsent', 'status', 'updatedAt'
+            ])
+          ) || (
+            isSignedIn() &&
+            'submittedByUid' in existing() &&
+            existing().submittedByUid == request.auth.uid &&
+            incoming().submittedByUid == existing().submittedByUid &&
+            existing().status == 'approved' &&
+            incoming().status == 'approved' &&
+            incoming().studentActivated == true &&
+            incoming().activatedAt == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'studentActivated', 'activatedAt', 'updatedAt'
+            ]) && (
+              existing().admissionFeeInr == 0 ||
+              (
+                'admissionFeeId' in existing() &&
+                existing().admissionFeeId is string &&
+                existing().admissionFeeId.size() > 0 &&
+                exists(/databases/$(database)/documents/fee_records/$(existing().admissionFeeId)) &&
+                get(/databases/$(database)/documents/fee_records/$(existing().admissionFeeId)).data.status in ['paid', 'verified']
+              )
+            )
+          )
+        );
       allow delete: if isValidId(admissionId) && isAdmin();
     }
 
@@ -523,7 +706,7 @@ service cloud.firestore {
 
     match /subjects/{subjectId} {
       allow get: if isValidId(subjectId);
-      allow list: if isAdmin() || (isSignedIn() && isBoundedStr(existing().courseId, 1, 128));
+      allow list: if isSignedIn();
       allow create, update: if isValidId(subjectId) && isAdmin() && isBoundedStr(incoming().name, 1, 160);
       allow delete: if isValidId(subjectId) && isAdmin();
     }
@@ -542,7 +725,7 @@ service cloud.firestore {
         isSignedIn() && (
           existing().teacherUid == request.auth.uid ||
           request.auth.uid in existing().studentUids ||
-          ('linkedParentUids' in existing() && request.auth.uid in existing().linkedParentUids)
+          request.auth.uid in existing().linkedParentUids
         )
       );
       allow create: if isValidId(batchId) && isValidBatch(incoming(), batchId) && isAdmin() && incoming().createdAt == request.time && incoming().updatedAt == request.time;
@@ -572,7 +755,10 @@ service cloud.firestore {
 
     match /timetables/{entryId} {
       allow get: if isValidId(entryId) && isSignedIn();
-      allow list: if isAdmin() || (isSignedIn() && existing().dayOfWeek in ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']);
+      allow list: if isAdmin() || (isSignedIn() && (
+        existing().teacherUid == request.auth.uid ||
+        existing().dayOfWeek in ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
+      ));
       allow create, update: if isValidId(entryId) && (isAdmin() || (isApprovedTeacher() && incoming().teacherUid == request.auth.uid)) && isBoundedStr(incoming().batchId, 1, 128);
       allow delete: if isValidId(entryId) && (isAdmin() || (isApprovedTeacher() && existing().teacherUid == request.auth.uid));
     }
@@ -591,7 +777,7 @@ service cloud.firestore {
         (isSignedIn() && isAuthorizedSessionViewer(existing()))
       );
       allow list: if isAdmin() || (
-        isSignedIn() && isAuthorizedSessionViewer(existing())
+        isSignedIn() && isAuthorizedSessionViewerList(existing())
       );
       allow create: if isValidId(sessionId) &&
         isValidLiveSession(incoming(), sessionId) &&
@@ -625,7 +811,7 @@ service cloud.firestore {
         isAdmin() || (isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedToRecord(existing())))
       );
       allow list: if isAdmin() || (
-        isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedToRecord(existing()))
+        isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedList(existing()))
       );
       allow create: if isValidId(attendanceId) &&
         incoming().status in ['present', 'absent', 'late', 'leave', 'excused'] &&
@@ -643,7 +829,7 @@ service cloud.firestore {
     // 6. Audio Sabak & Recorded Video Lessons
     match /audio_lessons/{lessonId} {
       allow get: if isValidId(lessonId) && isSignedIn();
-      allow list: if isAdmin() || (isSignedIn() && isBoundedStr(existing().courseId, 1, 128));
+      allow list: if isSignedIn();
       allow create: if isValidId(lessonId) &&
         isBoundedStr(incoming().title, 2, 160) &&
         incoming().createdAt == request.time &&
@@ -659,7 +845,7 @@ service cloud.firestore {
         isAdmin() || (isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedToRecord(existing())))
       );
       allow list: if isAdmin() || (
-        isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedToRecord(existing()))
+        isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedList(existing()))
       );
       allow create: if isValidId(submissionId) &&
         isSignedIn() &&
@@ -684,7 +870,7 @@ service cloud.firestore {
 
     match /recorded_lessons/{videoId} {
       allow get: if isValidId(videoId) && isSignedIn();
-      allow list: if isAdmin() || (isSignedIn() && existing().isPublished == true);
+      allow list: if isAdmin() || (isSignedIn() && (existing().isPublished == true || existing().teacherUid == request.auth.uid));
       allow create: if isValidId(videoId) &&
         isBoundedStr(incoming().title, 2, 160) &&
         incoming().createdAt == request.time &&
@@ -708,7 +894,7 @@ service cloud.firestore {
     // 7. Homework, Exams, Progress & Teacher Remarks
     match /homework/{homeworkId} {
       allow get: if isValidId(homeworkId) && isSignedIn();
-      allow list: if isAdmin() || (isSignedIn() && isBoundedStr(existing().courseId, 1, 128));
+      allow list: if isSignedIn();
       allow create: if isValidId(homeworkId) &&
         isBoundedStr(incoming().title, 2, 160) &&
         incoming().createdAt == request.time &&
@@ -724,7 +910,7 @@ service cloud.firestore {
         isAdmin() || (isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedToRecord(existing())))
       );
       allow list: if isAdmin() || (
-        isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedToRecord(existing()))
+        isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedList(existing()))
       );
       allow create: if isValidId(subId) &&
         isSignedIn() &&
@@ -747,7 +933,7 @@ service cloud.firestore {
 
     match /exams/{examId} {
       allow get: if isValidId(examId) && isSignedIn();
-      allow list: if isAdmin() || (isSignedIn() && isBoundedStr(existing().courseId, 1, 128));
+      allow list: if isSignedIn();
       allow create, update: if isValidId(examId) &&
         isBoundedStr(incoming().title, 2, 160) &&
         (isAdmin() || (isApprovedTeacher() && incoming().teacherUid == request.auth.uid));
@@ -759,7 +945,7 @@ service cloud.firestore {
         isAdmin() || (isSignedIn() && (existing().studentUid == request.auth.uid || existing().recordedByUid == request.auth.uid || isParentLinkedToRecord(existing())))
       );
       allow list: if isAdmin() || (
-        isSignedIn() && (existing().studentUid == request.auth.uid || existing().recordedByUid == request.auth.uid || isParentLinkedToRecord(existing()))
+        isSignedIn() && (existing().studentUid == request.auth.uid || existing().recordedByUid == request.auth.uid || isParentLinkedList(existing()))
       );
       allow create, update: if isValidId(resultId) &&
         isBoundedStr(incoming().studentName, 1, 120) &&
@@ -772,7 +958,7 @@ service cloud.firestore {
         isAdmin() || (isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedToRecord(existing())))
       );
       allow list: if isAdmin() || (
-        isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedToRecord(existing()))
+        isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedList(existing()))
       );
       allow create: if isValidId(progressId) &&
         incoming().updatedAt == request.time && (
@@ -791,7 +977,7 @@ service cloud.firestore {
         isAdmin() || (isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedToRecord(existing())))
       );
       allow list: if isAdmin() || (
-        isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedToRecord(existing()))
+        isSignedIn() && (existing().studentUid == request.auth.uid || existing().teacherUid == request.auth.uid || isParentLinkedList(existing()))
       );
       allow create: if isValidId(remarkId) &&
         incoming().type in ['appreciation', 'warning', 'guidance'] &&
@@ -813,8 +999,8 @@ service cloud.firestore {
       allow list: if isAdmin() || (
         isSignedIn() && (
           existing().studentUid == request.auth.uid ||
-          isParentLinkedToRecord(existing()) ||
-          (isApprovedTeacher() && 'teacherUid' in existing() && existing().teacherUid == request.auth.uid)
+          isParentLinkedList(existing()) ||
+          (isApprovedTeacher() && existing().teacherUid == request.auth.uid)
         )
       );
       allow create: if isValidId(feeId) &&
@@ -838,12 +1024,15 @@ service cloud.firestore {
           ) || (
             isSignedIn() &&
             (existing().studentUid == request.auth.uid || isParentLinkedToRecord(existing())) &&
-            existing().status in ['pending', 'unpaid', 'overdue', 'rejected'] &&
+            existing().status in ['pending', 'unpaid', 'overdue', 'rejected', 'payment_initiated'] &&
             incoming().status == 'payment_initiated' &&
             incoming().studentUid == existing().studentUid &&
             incoming().totalAmountInr == existing().totalAmountInr &&
             incoming().paidAmountInr == existing().paidAmountInr &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'paymentMethod', 'upiTransactionRef', 'razorpayOrderId',
+              'razorpayQrId', 'paymentQrPayload', 'notes', 'updatedAt'
+            ])
           )
         );
       allow delete: if isValidId(feeId) && isAdmin();
@@ -867,10 +1056,12 @@ service cloud.firestore {
         isBoundedStr(incoming().message, 1, 800) &&
         incoming().isRead == false &&
         incoming().createdAt == request.time;
-      allow update: if isValidId(notificationId) &&
-        isSignedIn() &&
-        existing().targetUid == request.auth.uid &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
+      allow update: if isValidId(notificationId) && (
+        isAdmin() || (
+          isSignedIn() &&
+          existing().targetUid == request.auth.uid
+        )
+      ) && incoming().diff(existing()).affectedKeys().hasOnly(['isRead']);
       allow delete: if isValidId(notificationId) && (isAdmin() || isOwner(existing().targetUid));
     }
 
@@ -882,7 +1073,7 @@ service cloud.firestore {
 
     match /library_resources/{resourceId} {
       allow get: if isValidId(resourceId) && isSignedIn();
-      allow list: if isAdmin() || (isSignedIn() && isBoundedStr(existing().courseId, 1, 128));
+      allow list: if isSignedIn();
       allow create: if isValidId(resourceId) &&
         (isAdmin() || isApprovedTeacher()) &&
         isBoundedStr(incoming().title, 1, 160) &&
@@ -893,7 +1084,7 @@ service cloud.firestore {
 
     match /certificates/{certId} {
       allow get: if isValidId(certId) && (isAdmin() || isOwner(existing().studentUid) || (isSignedIn() && isParentLinkedToRecord(existing())));
-      allow list: if isAdmin() || (isSignedIn() && (existing().studentUid == request.auth.uid || isParentLinkedToRecord(existing())));
+      allow list: if isAdmin() || (isSignedIn() && (existing().studentUid == request.auth.uid || isParentLinkedList(existing())));
       allow create, update, delete: if isValidId(certId) && isAdmin();
     }
 
@@ -913,7 +1104,7 @@ service cloud.firestore {
       allow list: if isAdmin() || (
         isSignedIn() && (
           existing().senderUid == request.auth.uid ||
-          ('recipientUid' in existing() && existing().recipientUid == request.auth.uid)
+          existing().recipientUid == request.auth.uid
         )
       );
       allow create: if isValidId(ticketId) &&
@@ -944,27 +1135,32 @@ service cloud.firestore {
     match /audit_logs/{logId} {
       allow get: if isValidId(logId) && isAdmin();
       allow list: if isAdmin();
-      allow create: if isValidId(logId) && isSignedIn() && incoming().actorUid == request.auth.uid && incoming().createdAt == request.time;
+      allow create: if isValidId(logId) &&
+        isSignedIn() &&
+        incoming().actorUid == request.auth.uid &&
+        isBoundedStr(incoming().action, 1, 80) &&
+        isBoundedStr(incoming().summary, 1, 400) &&
+        incoming().createdAt == request.time;
       allow update, delete: if false;
     }
 
     match /login_activity/{activityId} {
       allow get: if isValidId(activityId) && (isAdmin() || isOwner(existing().uid));
       allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
-      allow create: if isValidId(activityId) && isSignedIn() && incoming().uid == request.auth.uid && incoming().createdAt == request.time;
+      allow create: if isValidId(activityId) &&
+        isSignedIn() &&
+        incoming().uid == request.auth.uid &&
+        isBoundedStr(incoming().email, 3, 254) &&
+        isBoundedStr(incoming().deviceSummary, 0, 200) &&
+        incoming().createdAt == request.time;
       allow update, delete: if false;
     }
 
     match /quran_progress/{uid} {
       allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
       allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
-      allow create, update: if isValidId(uid) && isOwner(uid) && incoming().uid == uid && incoming().updatedAt == request.time;
+      allow create, update: if isValidId(uid) && (isOwner(uid) || isAdmin()) && incoming().uid == uid && incoming().updatedAt == request.time;
       allow delete: if isValidId(uid) && isAdmin();
-    }
-
-    // 11. Admin-Only Demo Test Environment Credentials
-    match /demo_test_credentials/{docId} {
-      allow get, list, create, update, delete: if isValidId(docId) && isAdmin();
     }
   }
 }

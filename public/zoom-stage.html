@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DARUL QURAN ACADEMY — Zoom Classroom</title>
+    <link rel="stylesheet" href="/vendor/zoom/esm/zoom-meetingsdk.css" />
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #020617;
+        overflow: hidden;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      #zoom-stage-root {
+        width: 100%;
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
+        padding: 8px;
+      }
+      #stage-status {
+        color: #cbd5e1;
+        font-size: 13px;
+        text-align: center;
+        padding: 20px;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="zoom-stage-root">
+      <div id="stage-status">Initializing Zoom classroom environment...</div>
+    </div>
+    <script>
+      (function () {
+        var parentOrigin = window.location.origin;
+        var activeClient = null;
+        var sdkReady = false;
+        var pendingJoin = null;
+
+        function postToParent(msg) {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage(msg, parentOrigin);
+          }
+        }
+
+        function loadScriptSequential(urls) {
+          return new Promise(function (resolve, reject) {
+            var idx = 0;
+            function next() {
+              if (idx >= urls.length) {
+                reject(new Error('Failed to load script: ' + urls[0]));
+                return;
+              }
+              var s = document.createElement('script');
+              s.src = urls[idx++];
+              s.crossOrigin = 'anonymous';
+              s.onload = function () {
+                resolve();
+              };
+              s.onerror = function () {
+                s.remove();
+                next();
+              };
+              document.head.appendChild(s);
+            }
+            next();
+          });
+        }
+
+        function bootSdk() {
+          loadScriptSequential([
+            'https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js',
+            'https://unpkg.com/react@18.3.1/umd/react.production.min.js',
+          ])
+            .then(function () {
+              return loadScriptSequential([
+                'https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js',
+                'https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js',
+              ]);
+            })
+            .then(function () {
+              return loadScriptSequential([
+                '/vendor/zoom/zoom-meeting-embedded-6.10.5.min.js',
+              ]);
+            })
+            .then(function () {
+              if (!window.ZoomMtgEmbedded) {
+                throw new Error('Zoom Embedded SDK did not initialize.');
+              }
+              sdkReady = true;
+              var statusEl = document.getElementById('stage-status');
+              if (statusEl) {
+                statusEl.textContent = 'Connecting to live Zoom room...';
+              }
+              postToParent({ type: 'ZOOM_STAGE_READY' });
+              if (pendingJoin) {
+                var payload = pendingJoin;
+                pendingJoin = null;
+                runJoin(payload);
+              }
+            })
+            .catch(function (err) {
+              postToParent({
+                type: 'ZOOM_ERROR',
+                code: 'SDK_LOAD_FAILED',
+                message: err && err.message ? err.message : 'Unable to load Zoom SDK assets.',
+              });
+            });
+        }
+
+        function runJoin(payload) {
+          try {
+            var rootEl = document.getElementById('zoom-stage-root');
+            if (!rootEl || !window.ZoomMtgEmbedded) {
+              throw new Error('Zoom classroom root element is not ready.');
+            }
+            rootEl.innerHTML = '';
+
+            if (activeClient) {
+              try {
+                activeClient.leaveMeeting();
+              } catch (_e) {}
+              activeClient = null;
+            }
+
+            var client = window.ZoomMtgEmbedded.createClient();
+            activeClient = client;
+
+            var measuredWidth = rootEl.clientWidth || payload.viewWidth || 720;
+            var measuredHeight = rootEl.clientHeight || payload.viewHeight || 520;
+            var viewWidth = Math.max(280, Math.min(920, measuredWidth - 20));
+            // Reserve vertical space for the bottom Zoom control bar (Mic, Video, Share Screen / Whiteboard, Chat, Participants)
+            var viewHeight = Math.max(280, Math.min(500, measuredHeight - 86));
+
+            client
+              .init({
+                zoomAppRoot: rootEl,
+                language: 'en-US',
+                patchJsMedia: true,
+                leaveOnPageUnload: true,
+                customize: {
+                  video: {
+                    isResizable: true,
+                    popper: {
+                      disableDraggable: true,
+                    },
+                    viewSizes: {
+                      default: {
+                        width: viewWidth,
+                        height: viewHeight,
+                      },
+                    },
+                  },
+                  sharing: {
+                    options: {
+                      hideShareAudioOption: false,
+                    },
+                  },
+                  chat: {
+                    popper: {
+                      disableDraggable: false,
+                    },
+                  },
+                  participants: {
+                    popper: {
+                      disableDraggable: false,
+                    },
+                  },
+                },
+              })
+              .then(function () {
+                return client.join({
+                  signature: String(payload.signature || ''),
+                  meetingNumber: String(payload.meetingNumber || ''),
+                  password: String(payload.password || ''),
+                  userName: String(payload.userName || 'Academy Member'),
+                  userEmail: String(payload.userEmail || ''),
+                });
+              })
+              .then(function () {
+                postToParent({ type: 'ZOOM_JOINED' });
+              })
+              .catch(function (err) {
+                var code = String(
+                  (err && (err.code || err.errorCode || err.type)) || 'ZOOM_JOIN_ERROR'
+                );
+                var message = String(
+                  (err && (err.reason || err.message)) ||
+                    (typeof err === 'string' ? err : 'Unable to join Zoom session.')
+                );
+                postToParent({ type: 'ZOOM_ERROR', code: code, message: message });
+              });
+          } catch (err) {
+            postToParent({
+              type: 'ZOOM_ERROR',
+              code: 'ZOOM_INIT_ERROR',
+              message: err && err.message ? err.message : 'Unable to initialize Zoom client.',
+            });
+          }
+        }
+
+        window.addEventListener('message', function (event) {
+          if (event.origin !== parentOrigin) return;
+          var data = event.data || {};
+          if (data.type === 'ZOOM_JOIN' && data.payload) {
+            if (!sdkReady) {
+              pendingJoin = data.payload;
+              return;
+            }
+            runJoin(data.payload);
+          } else if (data.type === 'ZOOM_LEAVE') {
+            pendingJoin = null;
+            if (activeClient) {
+              try {
+                activeClient.leaveMeeting();
+              } catch (_e) {}
+              activeClient = null;
+            }
+          }
+        });
+
+        bootSdk();
+      })();
+    </script>
+  </body>
+</html>

@@ -1,4 +1,5 @@
 import { BookOpen, Download, Printer, X } from 'lucide-react';
+import { isSafeAcademyUrl } from '../services/madrasaService';
 import { LibraryResource } from '../types/madrasa';
 
 interface BookReaderModalProps {
@@ -7,7 +8,7 @@ interface BookReaderModalProps {
 }
 
 export function BookReaderModal({ book, onClose }: BookReaderModalProps) {
-  const hasPdfUrl = Boolean(book.fileUrl && /^https:\/\//i.test(book.fileUrl));
+  const hasPdfUrl = isSafeAcademyUrl(book.fileUrl);
   const sections = book.studySections || [];
 
   return (

@@ -1,0 +1,32 @@
+{
+  "id": "/parent",
+  "name": "DARUL QURAN ACADEMY — Parent Portal",
+  "short_name": "DQA Parent",
+  "description": "Parent & Guardian App for child admissions, Quran progress, attendance alerts, Student Portal links, and Razorpay fee payments.",
+  "start_url": "/parent",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#1E3A8A",
+  "background_color": "#0F1B44",
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
