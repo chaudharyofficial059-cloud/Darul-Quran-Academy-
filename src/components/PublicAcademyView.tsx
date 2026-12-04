@@ -1246,6 +1246,11 @@ export function PublicAcademyView({
                     onChange={(e) => setPhotoFile(e.target.files?.[0] || null)}
                     className="w-full text-xs text-slate-600"
                   />
+                  {photoFile && (
+                    <p className="text-[11px] text-emerald-700 mt-1 font-medium truncate">
+                      Selected: {photoFile.name} ({Math.max(1, Math.round(photoFile.size / 1024))} KB)
+                    </p>
+                  )}
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -1253,10 +1258,15 @@ export function PublicAcademyView({
                   </label>
                   <input
                     type="file"
-                    accept="image/*,.pdf"
+                    accept="image/*,.pdf,.doc,.docx,application/pdf"
                     onChange={(e) => setDocFile(e.target.files?.[0] || null)}
                     className="w-full text-xs text-slate-600"
                   />
+                  {docFile && (
+                    <p className="text-[11px] text-emerald-700 mt-1 font-medium truncate">
+                      Selected: {docFile.name} ({Math.max(1, Math.round(docFile.size / 1024))} KB)
+                    </p>
+                  )}
                 </div>
                 <div className="sm:col-span-2 lg:col-span-3 pt-2">
                   <label className="inline-flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer">

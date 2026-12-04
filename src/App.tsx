@@ -3,7 +3,6 @@ import { User, onAuthStateChanged } from 'firebase/auth';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { ArrowRight, Lock, LogOut, Mail, ShieldAlert } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { PortalSwitcherConfig, PortalSwitcherContext } from './components/PortalShell';
 import { PublicAcademyView } from './components/PublicAcademyView';
 import { AdminPortal } from './components/portals/AdminPortal';
 import { ParentPortal } from './components/portals/ParentPortal';
@@ -18,7 +17,6 @@ import {
   resendVerificationEmail,
   seedAcademyInitialData,
   setLastPortalAuthError,
-  subscribeCollectionAll,
   subscribeMadrasaCourses,
   subscribeSafeguardingPolicy,
 } from './services/madrasaService';
@@ -26,7 +24,6 @@ import {
   BOOTSTRAP_ADMIN_EMAIL,
   MadrasaCourse,
   MadrasaUser,
-  PortalType,
   ROLE_LABELS,
   SafeguardingPolicy,
   getPortalForRole,
@@ -47,10 +44,6 @@ function AppContent() {
   const [coursesLoaded, setCoursesLoaded] = useState(false);
   const [policy, setPolicy] = useState<SafeguardingPolicy>(DEFAULT_SAFEGUARDING_POLICY);
 
-  // Admin Portal Switcher state (strictly scoped to Admin route inspection only)
-  const [adminPortalOverride, setAdminPortalOverride] = useState<PortalType>('admin');
-  const [selectedPreviewUid, setSelectedPreviewUid] = useState('');
-  const [allUsersForAdmin, setAllUsersForAdmin] = useState<MadrasaUser[]>([]);
   const [hasAdminDoc, setHasAdminDoc] = useState(false);
   const [adminCheckDone, setAdminCheckDone] = useState(false);
   const [adminVerifyNotice, setAdminVerifyNotice] = useState('');
@@ -80,9 +73,6 @@ function AppContent() {
         // ignore storage errors
       }
       setUserProfile(null);
-      setAdminPortalOverride('admin');
-      setSelectedPreviewUid('');
-      setAllUsersForAdmin([]);
       setHasAdminDoc(false);
       await signOutUser().catch(() => {});
       if (redirectPath) {
@@ -143,9 +133,6 @@ function AppContent() {
       setAdminVerifyNotice('');
       if (!user) {
         setUserProfile(null);
-        setAdminPortalOverride('admin');
-        setSelectedPreviewUid('');
-        setAllUsersForAdmin([]);
         setHasAdminDoc(false);
         setAdminCheckDone(true);
         setAuthReady(true);
@@ -261,16 +248,7 @@ function AppContent() {
     }
   }, [authReady, firebaseUser, userProfile, isAdminRulesAuthorized, coursesLoaded, courses.length]);
 
-  // 4. Subscribe directory users for Admin Portal Switcher
-  useEffect(() => {
-    if (!authReady || !firebaseUser || !isAdminRulesAuthorized) {
-      setAllUsersForAdmin([]);
-      return;
-    }
-    return subscribeCollectionAll<MadrasaUser>('users', setAllUsersForAdmin);
-  }, [authReady, firebaseUser, isAdminRulesAuthorized]);
-
-  const authorizedPortal: PortalType = userProfile
+  const authorizedPortal = userProfile
     ? getPortalForRole(userProfile.role)
     : 'student';
 
@@ -280,56 +258,7 @@ function AppContent() {
     userProfile && routePortal !== null && authorizedPortal !== routePortal
   );
 
-  // Admin Portal Switcher is ONLY active on /admin or / (never bypasses /teacher, /student, or /parent route locks)
-  const canUseAdminSwitcher = Boolean(
-    isAdminAccount && !hasPortalRouteMismatch && (routePortal === null || routePortal === 'admin')
-  );
-
-  const effectivePortal: PortalType = userProfile
-    ? canUseAdminSwitcher
-      ? adminPortalOverride
-      : authorizedPortal
-    : 'student';
-
-  const previewOptions = useMemo(() => {
-    if (!canUseAdminSwitcher || effectivePortal === 'admin') return [];
-    return allUsersForAdmin
-      .filter((u) => {
-        if (effectivePortal === 'teacher') {
-          return u.role === 'male_teacher' || u.role === 'female_teacher';
-        }
-        if (effectivePortal === 'parent') return u.role === 'parent';
-        return u.role === 'male_student' || u.role === 'female_student';
-      })
-      .map((u) => ({
-        uid: u.uid,
-        label: `${u.displayName} (${u.email})`,
-      }));
-  }, [canUseAdminSwitcher, effectivePortal, allUsersForAdmin]);
-
-  const portalSwitcherValue: PortalSwitcherConfig | null = useMemo(() => {
-    if (!canUseAdminSwitcher) return null;
-    return {
-      activePortal: effectivePortal,
-      onSwitchPortal: (p) => {
-        setAdminPortalOverride(p);
-        if (p === 'admin') {
-          setSelectedPreviewUid('');
-          return;
-        }
-        const firstRealUser = allUsersForAdmin.find((u) => {
-          if (!u.isActive || u.approvalStatus !== 'approved') return false;
-          if (p === 'teacher') return u.role === 'male_teacher' || u.role === 'female_teacher';
-          if (p === 'parent') return u.role === 'parent';
-          return u.role === 'male_student' || u.role === 'female_student';
-        });
-        setSelectedPreviewUid(firstRealUser ? firstRealUser.uid : '');
-      },
-      previewOptions,
-      selectedPreviewUid,
-      onSelectPreviewUid: setSelectedPreviewUid,
-    };
-  }, [canUseAdminSwitcher, effectivePortal, previewOptions, selectedPreviewUid, allUsersForAdmin]);
+  const effectivePortal = authorizedPortal;
 
   if (!authReady || (firebaseUser && !userProfile) || (firebaseUser && !adminCheckDone)) {
     return (
@@ -503,65 +432,36 @@ function AppContent() {
     );
   }
 
-  const resolveEffectiveProfile = (targetPortal: PortalType): MadrasaUser => {
-    if (!canUseAdminSwitcher || targetPortal === 'admin') return userProfile;
-    const picked = selectedPreviewUid
-      ? allUsersForAdmin.find((u) => u.uid === selectedPreviewUid)
-      : undefined;
-    if (picked) {
-      return picked;
-    }
-    return {
-      ...userProfile,
-      role:
-        targetPortal === 'teacher'
-          ? 'male_teacher'
-          : targetPortal === 'parent'
-            ? 'parent'
-            : 'male_student',
-      gender: 'male',
-      approvalStatus: 'approved',
-      displayName: `${userProfile.displayName} (Preview)`,
-      ...(targetPortal === 'student'
-        ? { studentCode: 'DQA-STU-PREVIEW', currentCourseId: courses[0]?.id }
-        : {}),
-    };
-  };
-
-  return (
-    <PortalSwitcherContext.Provider value={portalSwitcherValue}>
-      {effectivePortal === 'admin' ? (
-        <AdminPortal
-          admin={userProfile}
-          firebaseUser={firebaseUser}
-          courses={courses}
-          policy={policy}
-          onSignOut={() => void handleFullSignOut('/')}
-        />
-      ) : effectivePortal === 'teacher' ? (
-        <TeacherPortal
-          teacher={resolveEffectiveProfile('teacher')}
-          firebaseUser={firebaseUser}
-          courses={courses}
-          onSignOut={() => void handleFullSignOut('/')}
-        />
-      ) : effectivePortal === 'parent' ? (
-        <ParentPortal
-          parent={resolveEffectiveProfile('parent')}
-          firebaseUser={firebaseUser}
-          courses={courses}
-          policy={policy}
-          onSignOut={() => void handleFullSignOut('/')}
-        />
-      ) : (
-        <StudentPortal
-          student={resolveEffectiveProfile('student')}
-          firebaseUser={firebaseUser}
-          courses={courses}
-          onSignOut={() => void handleFullSignOut('/')}
-        />
-      )}
-    </PortalSwitcherContext.Provider>
+  return effectivePortal === 'admin' ? (
+    <AdminPortal
+      admin={userProfile}
+      firebaseUser={firebaseUser}
+      courses={courses}
+      policy={policy}
+      onSignOut={() => void handleFullSignOut('/')}
+    />
+  ) : effectivePortal === 'teacher' ? (
+    <TeacherPortal
+      teacher={userProfile}
+      firebaseUser={firebaseUser}
+      courses={courses}
+      onSignOut={() => void handleFullSignOut('/')}
+    />
+  ) : effectivePortal === 'parent' ? (
+    <ParentPortal
+      parent={userProfile}
+      firebaseUser={firebaseUser}
+      courses={courses}
+      policy={policy}
+      onSignOut={() => void handleFullSignOut('/')}
+    />
+  ) : (
+    <StudentPortal
+      student={userProfile}
+      firebaseUser={firebaseUser}
+      courses={courses}
+      onSignOut={() => void handleFullSignOut('/')}
+    />
   );
 }
 

@@ -6,11 +6,11 @@ plugins {
 
 val parentPortalUrl: String =
     (project.findProperty("PARENT_PORTAL_URL") as String?)?.trim()?.takeIf { it.isNotEmpty() }
-        ?: "https://stately-alcove-tdrm3.web.app/parent"
+        ?: "https://aarambh-live.ai.studio/parent"
 
 val portalUri = URI(parentPortalUrl)
 val portalScheme = portalUri.scheme ?: "https"
-val portalHost = portalUri.host ?: "stately-alcove-tdrm3.web.app"
+val portalHost = portalUri.host ?: "aarambh-live.ai.studio"
 val portalOrigin = "$portalScheme://$portalHost" + if (portalUri.port != -1) ":${portalUri.port}" else ""
 
 android {
@@ -24,7 +24,7 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
-        resValue("string", "app_name", "Darul Quran Parent")
+        resValue("string", "app_name", "Darul Quran")
         resValue("string", "launch_url", parentPortalUrl)
         resValue("string", "host_name", portalHost)
         resValue("string", "provider_authority", "com.darulquranacademy.parent.fileprovider")

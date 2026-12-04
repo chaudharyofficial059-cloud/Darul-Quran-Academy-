@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   ClipboardList,
+  Copy,
   CreditCard,
   Database,
   Download,
@@ -35,6 +36,7 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   TrendingUp,
   Upload,
   UserCheck,
@@ -64,8 +66,10 @@ import {
   DEFAULT_SAFEGUARDING_POLICY,
   ProvisionedAccountEntry,
   adminCreateOrProvisionAccount,
+  adminProvisionDemoEnvironment,
   adminReviewFeePayment,
   adminSendUserPasswordReset,
+  adminSimulateDemoFeePayment,
   adminUpdateUserRole,
   admitStudentDirectlyByAdmin,
   attachSessionRecording,
@@ -122,6 +126,8 @@ import {
   CertificateRecord,
   CourseProgramCategory,
   DEFAULT_FEE_SETTINGS,
+  DEMO_FEE_SCHEDULE,
+  DemoEnvironmentRecord,
   ExamResult,
   ExpenseRecord,
   FeeRecord,
@@ -194,9 +200,6 @@ interface IntegrationStatusPayload {
   razorpayConfigured: boolean;
   razorpayKeyPresent: boolean;
   razorpaySecretPresent: boolean;
-  razorpayMode?: 'live' | 'test' | 'none';
-  razorpayWebhookConfigured?: boolean;
-  adminFirestoreConfigured?: boolean;
   missingRazorpayVars?: string[];
   runtimeMode?: string;
 }
@@ -249,6 +252,8 @@ export function AdminPortal({
   const [admNotesMap, setAdmNotesMap] = useState<Record<string, string>>({});
   const [reviewingAdmId, setReviewingAdmId] = useState<string | null>(null);
   const [openedAdmission, setOpenedAdmission] = useState<AdmissionApplication | null>(null);
+  const [failedPhotoMap, setFailedPhotoMap] = useState<Record<string, boolean>>({});
+  const [failedDocMap, setFailedDocMap] = useState<Record<string, boolean>>({});
 
   // Fee Settings & Dedicated Fee Management State
   const [feeSettings, setFeeSettings] = useState<AcademyFeeSettings>(DEFAULT_FEE_SETTINGS);
@@ -381,7 +386,12 @@ export function AdminPortal({
   const [custFeeBusy, setCustFeeBusy] = useState(false);
   const [reminderBusy, setReminderBusy] = useState(false);
 
-  // Fee Review & Password Reset States
+  // Demo Test Environment, Fee Review & Password Reset States
+  const [demoEnv, setDemoEnv] = useState<DemoEnvironmentRecord | null>(null);
+  const [demoAutoApprove, setDemoAutoApprove] = useState(true);
+  const [demoBusy, setDemoBusy] = useState(false);
+  const [approvingAllDemo, setApprovingAllDemo] = useState(false);
+  const [copiedDemoField, setCopiedDemoField] = useState('');
   const [feeActionBusyId, setFeeActionBusyId] = useState<string | null>(null);
   const [feeReviewNoteMap, setFeeReviewNoteMap] = useState<Record<string, string>>({});
   const [resettingEmail, setResettingEmail] = useState<string | null>(null);
@@ -491,6 +501,11 @@ export function AdminPortal({
         setFeeSettings(settings);
         setFeeSettingsDraft(settings);
       }),
+      onSnapshot(
+        doc(db, 'demo_test_credentials', 'default_demo'),
+        (snap) => setDemoEnv(snap.exists() ? (snap.data() as DemoEnvironmentRecord) : null),
+        () => setDemoEnv(null)
+      ),
     ];
     return () => unsubs.forEach((u) => u());
   }, [admin.uid]);
@@ -772,6 +787,35 @@ export function AdminPortal({
       setReviewingAdmId(null);
     }
   };
+
+  useEffect(() => {
+    if (!openedAdmission) return;
+    const admId = openedAdmission.id;
+    let cancelled = false;
+
+    const probeIfLocalUpload = async (url: string | undefined, kind: 'photo' | 'doc') => {
+      if (!url || !url.startsWith('/api/uploads/')) return;
+      try {
+        const res = await fetch(url, { method: 'HEAD', cache: 'no-store' });
+        if (!cancelled && !res.ok) {
+          if (kind === 'photo') {
+            setFailedPhotoMap((prev) => (prev[admId] ? prev : { ...prev, [admId]: true }));
+          } else {
+            setFailedDocMap((prev) => (prev[admId] ? prev : { ...prev, [admId]: true }));
+          }
+        }
+      } catch {
+        // ignore offline check errors
+      }
+    };
+
+    void probeIfLocalUpload(openedAdmission.photoUrl, 'photo');
+    void probeIfLocalUpload(openedAdmission.documentUrl, 'doc');
+
+    return () => {
+      cancelled = true;
+    };
+  }, [openedAdmission?.id, openedAdmission?.photoUrl, openedAdmission?.documentUrl]);
 
   const handleProvisionAccount = async (e: FormEvent) => {
     e.preventDefault();
@@ -1111,6 +1155,14 @@ export function AdminPortal({
               </button>
               <button
                 type="button"
+                onClick={() => setActiveTab('admissions')}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-white/15 text-white rounded-lg hover:bg-white/25 cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                <span>{demoEnv ? 'Demo Test Environment' : 'Setup Demo Environment'}</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => setActiveTab('fee-management')}
                 className="px-4 py-2 text-xs font-medium bg-white/15 text-white rounded-lg hover:bg-white/25 cursor-pointer"
               >
@@ -1222,8 +1274,182 @@ export function AdminPortal({
       )}
 
       {/* 2. ADMISSIONS OVERVIEW & 3. ADMISSION APPLICATIONS */}
-      {(activeTab === 'admissions' || activeTab === 'admission-apps') && (
+      {(activeTab === 'admissions' || activeTab === 'admission-apps') && (() => {
+        const pendingDemoAdms = admissions.filter(
+          (a) => (a.isDemo || a.id.startsWith('adm-demo-')) && a.status === 'pending'
+        );
+        return (
         <div className="space-y-6">
+          {/* DEMO TEST ENVIRONMENT (ADMIN-ONLY) */}
+          <div className="bg-gradient-to-br from-[#2E064F] via-[#3B0764] to-[#4C1D95] text-white rounded-xl p-6 space-y-4 border border-amber-400/30">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="space-y-1 max-w-2xl">
+                <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>DEMO TEST ENVIRONMENT (ADMIN ONLY)</span>
+                </div>
+                <h2 className="text-lg font-bold text-white">
+                  1 Demo Teacher + Demo Group + 5 Demo Parents + 5 Demo Students
+                </h2>
+                <p className="text-xs text-purple-100 leading-relaxed">
+                  Provisions real Firebase Auth &amp; Firestore test accounts across all portals with unique emails, Demo Batch (<span className="font-mono">Demo Quran Group A</span>), and standardized fees (Admission ₹{DEMO_FEE_SCHEDULE.admissionFeeInr.toLocaleString('en-IN')} × 5 = ₹{(DEMO_FEE_SCHEDULE.admissionFeeInr * 5).toLocaleString('en-IN')} &amp; Monthly ₹{DEMO_FEE_SCHEDULE.monthlyFeeInr.toLocaleString('en-IN')} × 5 = ₹{(DEMO_FEE_SCHEDULE.monthlyFeeInr * 5).toLocaleString('en-IN')}).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={demoBusy}
+                  onClick={async () => {
+                    setDemoBusy(true);
+                    try {
+                      const res = await adminProvisionDemoEnvironment({
+                        admin,
+                        existingUsers: users,
+                        courses,
+                        autoApproveAdmissions: demoAutoApprove,
+                      });
+                      setDemoEnv(res.environment);
+                      notifyToast(res.summaryMessage);
+                    } catch (err) {
+                      notifyToast(err instanceof Error ? err.message : 'Unable to provision Demo Environment.');
+                    } finally {
+                      setDemoBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold bg-amber-400 text-slate-950 rounded-lg hover:bg-amber-300 disabled:opacity-60 cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  <span>{demoBusy ? 'Provisioning Demo...' : 'Provision Demo Test Environment'}</span>
+                </button>
+                {pendingDemoAdms.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={approvingAllDemo}
+                    onClick={async () => {
+                      setApprovingAllDemo(true);
+                      try {
+                        const demoBatch =
+                          batches.find((b) => b.id === 'batch-demo-quran-group-a') || null;
+                        let count = 0;
+                        for (const adm of pendingDemoAdms) {
+                          const targetBatch = demoBatch || getSuggestedBatchForAdmission(adm);
+                          await reviewAdmissionApplication({
+                            admin,
+                            admission: adm,
+                            decision: 'approved',
+                            adminNotes: 'Batch-approved via Demo Test Environment panel.',
+                            batch: targetBatch,
+                            existingUsers: users,
+                          });
+                          count += 1;
+                        }
+                        notifyToast(`Approved ${count} pending Demo Admission(s) and synced Teacher, Parent & Student portals.`);
+                      } catch (err) {
+                        notifyToast(err instanceof Error ? err.message : 'Failed to batch approve demo admissions.');
+                      } finally {
+                        setApprovingAllDemo(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-emerald-500 text-white rounded-lg hover:bg-emerald-400 disabled:opacity-60 cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>
+                      {approvingAllDemo
+                        ? 'Approving...'
+                        : `Approve All Pending Demo Admissions (${pendingDemoAdms.length})`}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 bg-white/10 border border-white/15 rounded-lg p-3 text-xs">
+              <label className="inline-flex items-center gap-2 cursor-pointer text-purple-50 font-medium">
+                <input
+                  type="checkbox"
+                  checked={demoAutoApprove}
+                  onChange={(e) => setDemoAutoApprove(e.target.checked)}
+                />
+                <span>
+                  Auto-approve all 5 Demo Admissions &amp; create ₹1,000 + ₹500 invoices immediately (uncheck to review them manually below)
+                </span>
+              </label>
+              <div className="font-mono text-[11px] text-amber-200">
+                Fee Breakdown: ₹{DEMO_FEE_SCHEDULE.admissionFeeInr}×5 = ₹{(DEMO_FEE_SCHEDULE.admissionFeeInr * 5).toLocaleString('en-IN')} Adm · ₹{DEMO_FEE_SCHEDULE.monthlyFeeInr}×5 = ₹{(DEMO_FEE_SCHEDULE.monthlyFeeInr * 5).toLocaleString('en-IN')} Monthly
+              </div>
+            </div>
+
+            {demoEnv && demoEnv.accounts.length > 0 && (
+              <div className="bg-white text-slate-900 rounded-xl overflow-hidden border border-purple-200">
+                <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span className="font-bold text-slate-900">
+                      Stored Demo Portal Credentials ({demoEnv.accounts.length} Accounts)
+                    </span>
+                    <span className="ml-2 text-slate-500">
+                      Batch: <strong className="font-mono">{demoEnv.batchName}</strong>
+                    </span>
+                  </div>
+                  <span className="text-[11px] font-medium text-purple-900 bg-purple-100 px-2 py-0.5 rounded">
+                    Admin-Only View · Sign out or use Private Window to test separate logins
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                      <tr>
+                        <th className="py-2.5 px-4">Portal</th>
+                        <th className="py-2.5 px-4">Name &amp; Code</th>
+                        <th className="py-2.5 px-4">Email</th>
+                        <th className="py-2.5 px-4">Password</th>
+                        <th className="py-2.5 px-4 text-right">Test Access</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {demoEnv.accounts.map((acc) => (
+                        <tr key={acc.email} className="hover:bg-slate-50">
+                          <td className="py-2 px-4 uppercase font-mono font-bold text-[#4C1D95]">
+                            /{acc.portal}
+                          </td>
+                          <td className="py-2 px-4">
+                            <div className="font-semibold text-slate-900">{acc.displayName}</div>
+                            {acc.studentCode && (
+                              <div className="font-mono text-[11px] text-slate-500">{acc.studentCode}</div>
+                            )}
+                          </td>
+                          <td className="py-2 px-4 font-mono text-slate-700">{acc.email}</td>
+                          <td className="py-2 px-4 font-mono text-slate-900">{acc.password}</td>
+                          <td className="py-2 px-4 text-right space-x-2 whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard?.writeText(`${acc.email} / ${acc.password}`);
+                                setCopiedDemoField(acc.email);
+                                setTimeout(() => setCopiedDemoField(''), 2000);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-200 rounded hover:bg-slate-100 cursor-pointer"
+                            >
+                              <Copy className="w-3 h-3" />
+                              <span>{copiedDemoField === acc.email ? 'Copied!' : 'Copy'}</span>
+                            </button>
+                            <a
+                              href={`/${acc.portal}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 bg-[#4C1D95] text-white rounded hover:bg-[#3B0764]"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>/{acc.portal}</span>
+                            </a>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-4">
             {(['pending', 'approved', 'correction_requested', 'rejected', 'cancelled'] as const).map((st) => (
@@ -1466,7 +1692,7 @@ export function AdminPortal({
                     <div key={adm.id} className="p-6 space-y-4 text-xs">
                       <div className="flex flex-wrap items-start justify-between gap-4">
                         <div className="flex items-start gap-4">
-                          {isSafeHttpsUrl(adm.photoUrl) && (
+                          {isSafeHttpsUrl(adm.photoUrl) && !failedPhotoMap[adm.id] ? (
                             <a
                               href={adm.photoUrl}
                               target="_blank"
@@ -1479,8 +1705,25 @@ export function AdminPortal({
                                 alt={adm.studentName}
                                 referrerPolicy="no-referrer"
                                 className="w-full h-full object-cover"
+                                onError={() =>
+                                  setFailedPhotoMap((prev) =>
+                                    prev[adm.id] ? prev : { ...prev, [adm.id]: true }
+                                  )
+                                }
                               />
                             </a>
+                          ) : (
+                            <div
+                              className="w-16 h-16 rounded-lg border border-slate-200 bg-purple-50 text-[#4C1D95] shrink-0 flex flex-col items-center justify-center text-center p-1"
+                              title="Student photograph status"
+                            >
+                              <span className="text-sm font-bold leading-none">
+                                {adm.studentName.trim().slice(0, 2).toUpperCase() || 'ST'}
+                              </span>
+                              <span className="text-[9px] font-medium text-purple-700 mt-1 leading-tight">
+                                {failedPhotoMap[adm.id] ? 'Unavailable' : 'No Photo'}
+                              </span>
+                            </div>
                           )}
                           <div>
                             <div className="font-mono text-slate-500 flex flex-wrap items-center gap-x-2 gap-y-0.5">
@@ -1542,7 +1785,7 @@ export function AdminPortal({
                               </div>
                             )}
                             <div className="flex flex-wrap items-center gap-3 mt-2">
-                              {isSafeHttpsUrl(adm.photoUrl) && (
+                              {isSafeHttpsUrl(adm.photoUrl) && !failedPhotoMap[adm.id] && (
                                 <a
                                   href={adm.photoUrl}
                                   target="_blank"
@@ -1553,7 +1796,7 @@ export function AdminPortal({
                                   <span>Student Photo</span>
                                 </a>
                               )}
-                              {isSafeHttpsUrl(adm.documentUrl) && (
+                              {isSafeHttpsUrl(adm.documentUrl) && !failedDocMap[adm.id] && (
                                 <a
                                   href={adm.documentUrl}
                                   target="_blank"
@@ -1676,7 +1919,8 @@ export function AdminPortal({
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* 4. ADMISSION FEES */}
       {activeTab === 'admission-fees' && (
@@ -1703,6 +1947,11 @@ export function AdminPortal({
                   <tr key={f.id}>
                     <td className="py-3 px-6 font-semibold">
                       {f.studentName}
+                      {f.paymentMethod === 'demo_simulated' && (
+                        <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 rounded">
+                          DEMO SIMULATED
+                        </span>
+                      )}
                     </td>
                     <td className="py-3 px-6">{f.courseTitle}</td>
                     <td className="py-3 px-6 text-right font-mono">₹{f.totalAmountInr.toLocaleString('en-IN')}</td>
@@ -1712,23 +1961,40 @@ export function AdminPortal({
                     </td>
                     <td className="py-3 px-6 text-right space-x-1.5 whitespace-nowrap">
                       {!settled && f.status !== 'refunded' && (
-                        <button
-                          type="button"
-                          disabled={feeActionBusyId === f.id}
-                          onClick={() => {
-                            setFeeActionBusyId(f.id);
-                            void recordCashFeePayment({
-                              admin,
-                              fee: f,
-                              amountPaidInr: f.totalAmountInr - (f.paidAmountInr || 0),
-                            })
-                              .then((r) => notifyToast(`Cash admission fee recorded (${r}).`))
-                              .finally(() => setFeeActionBusyId(null));
-                          }}
-                          className="px-2.5 py-1.5 bg-[#4C1D95] text-white rounded-lg cursor-pointer disabled:opacity-50"
-                        >
-                          Mark Cash Paid
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            disabled={feeActionBusyId === f.id}
+                            onClick={() => {
+                              setFeeActionBusyId(f.id);
+                              void recordCashFeePayment({
+                                admin,
+                                fee: f,
+                                amountPaidInr: f.totalAmountInr - (f.paidAmountInr || 0),
+                              })
+                                .then((r) => notifyToast(`Cash admission fee recorded (${r}).`))
+                                .finally(() => setFeeActionBusyId(null));
+                            }}
+                            className="px-2.5 py-1.5 bg-[#4C1D95] text-white rounded-lg cursor-pointer disabled:opacity-50"
+                          >
+                            Mark Cash Paid
+                          </button>
+                          {(f.isDemo || f.id.includes('-demo-')) && (
+                            <button
+                              type="button"
+                              disabled={feeActionBusyId === f.id}
+                              onClick={() => {
+                                setFeeActionBusyId(f.id);
+                                void adminSimulateDemoFeePayment({ admin, fee: f, markVerified: true })
+                                  .then((r) => notifyToast(`Simulated demo fee paid & verified (${r}).`))
+                                  .finally(() => setFeeActionBusyId(null));
+                              }}
+                              className="px-2.5 py-1.5 bg-amber-100 text-amber-950 border border-amber-300 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+                            >
+                              Simulate Demo Pay
+                            </button>
+                          )}
+                        </>
                       )}
                       {(f.status === 'paid' || f.status === 'payment_initiated') && (
                         <button
@@ -4152,6 +4418,11 @@ export function AdminPortal({
                         <tr key={f.id}>
                           <td className="py-3 px-6 font-semibold">
                             {f.studentName}
+                            {f.paymentMethod === 'demo_simulated' && (
+                              <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-semibold bg-amber-100 text-amber-900 rounded">
+                                DEMO SIMULATED
+                              </span>
+                            )}
                           </td>
                           <td className="py-3 px-6">{f.billingMonth} ({f.feeType})</td>
                           <td className="py-3 px-6 text-right font-mono">₹{f.totalAmountInr.toLocaleString('en-IN')}</td>
@@ -4183,25 +4454,45 @@ export function AdminPortal({
                                 className="w-36 px-2 py-1 border border-slate-200 rounded text-[11px]"
                               />
                               {!settled && f.status !== 'refunded' && (
-                                <button
-                                  type="button"
-                                  disabled={feeActionBusyId === f.id}
-                                  onClick={() => {
-                                    setFeeActionBusyId(f.id);
-                                    void recordCashFeePayment({
-                                      admin,
-                                      fee: f,
-                                      amountPaidInr: f.totalAmountInr - (f.paidAmountInr || 0),
-                                      notes: feeReviewNoteMap[f.id] || undefined,
-                                    })
-                                      .then((r) => notifyToast(`Cash payment recorded (${r}).`))
-                                      .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to record cash payment.'))
-                                      .finally(() => setFeeActionBusyId(null));
-                                  }}
-                                  className="px-2.5 py-1.5 bg-[#4C1D95] text-white rounded-lg cursor-pointer disabled:opacity-50"
-                                >
-                                  Record Cash
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={feeActionBusyId === f.id}
+                                    onClick={() => {
+                                      setFeeActionBusyId(f.id);
+                                      void recordCashFeePayment({
+                                        admin,
+                                        fee: f,
+                                        amountPaidInr: f.totalAmountInr - (f.paidAmountInr || 0),
+                                        notes: feeReviewNoteMap[f.id] || undefined,
+                                      })
+                                        .then((r) => notifyToast(`Cash payment recorded (${r}).`))
+                                        .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to record cash payment.'))
+                                        .finally(() => setFeeActionBusyId(null));
+                                    }}
+                                    className="px-2.5 py-1.5 bg-[#4C1D95] text-white rounded-lg cursor-pointer disabled:opacity-50"
+                                  >
+                                    Record Cash
+                                  </button>
+                                  {(f.isDemo || f.id.includes('-demo-')) && (
+                                    <button
+                                      type="button"
+                                      disabled={feeActionBusyId === f.id}
+                                      onClick={() => {
+                                        setFeeActionBusyId(f.id);
+                                        void adminSimulateDemoFeePayment({ admin, fee: f, markVerified: false })
+                                          .then((r) =>
+                                            notifyToast(`Demo simulated payment recorded (${r}) — clearly marked simulated.`)
+                                          )
+                                          .catch((err) => notifyToast(err instanceof Error ? err.message : 'Unable to simulate demo payment.'))
+                                          .finally(() => setFeeActionBusyId(null));
+                                      }}
+                                      className="px-2.5 py-1.5 bg-amber-100 text-amber-950 border border-amber-300 rounded-lg font-medium cursor-pointer disabled:opacity-50"
+                                    >
+                                      Simulate Demo Pay
+                                    </button>
+                                  )}
+                                </>
                               )}
                               {(f.status === 'paid' || f.status === 'payment_initiated') && (
                                 <button
@@ -5366,41 +5657,30 @@ export function AdminPortal({
             </div>
 
             <div className="p-4 border border-slate-200 rounded-xl space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="font-bold text-sm text-slate-900">Razorpay One-Time Payments</div>
+              <div className="flex items-center justify-between">
+                <div className="font-bold text-sm text-slate-900">Razorpay Payments</div>
                 <span
                   className={`px-2 py-0.5 rounded font-semibold uppercase text-[11px] ${
                     integrationStatus?.razorpayConfigured
-                      ? integrationStatus.razorpayMode === 'live'
-                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                        : 'bg-blue-50 text-blue-800 border border-blue-200'
+                      ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
                       : 'bg-amber-50 text-amber-800 border border-amber-200'
                   }`}
                 >
                   {integrationStatus === null
                     ? 'Checking...'
                     : integrationStatus.razorpayConfigured
-                      ? integrationStatus.razorpayMode === 'live'
-                        ? 'Live Mode Ready'
-                        : integrationStatus.razorpayMode === 'test'
-                          ? 'Test Mode Ready'
-                          : 'Connected & Ready'
+                      ? 'Connected & Ready'
                       : 'Awaiting Keys'}
                 </span>
               </div>
               <p className="text-slate-600 leading-relaxed">
-                Creates one-time orders and verifies HMAC-SHA256 signatures server-side via{' '}
-                <code className="font-mono">/api/razorpay/order</code>,{' '}
-                <code className="font-mono">/api/razorpay/verify</code>, and{' '}
-                <code className="font-mono">/api/razorpay/webhook</code> (no AutoPay).
+                Creates orders and verifies HMAC-SHA256 signatures server-side via <code className="font-mono">/api/razorpay/order</code> and <code className="font-mono">/api/razorpay/verify</code>.
               </p>
               <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 space-y-1 font-mono text-[11px]">
                 <div className="flex justify-between">
                   <span>RAZORPAY_KEY_ID</span>
                   <span className={integrationStatus?.razorpayKeyPresent ? 'text-emerald-700 font-bold' : 'text-amber-700'}>
-                    {integrationStatus?.razorpayKeyPresent
-                      ? `Configured (${String(integrationStatus.razorpayMode || 'unknown').toUpperCase()})`
-                      : 'Not Set'}
+                    {integrationStatus?.razorpayKeyPresent ? 'Configured' : 'Not Set'}
                   </span>
                 </div>
                 <div className="flex justify-between">
@@ -5409,25 +5689,13 @@ export function AdminPortal({
                     {integrationStatus?.razorpaySecretPresent ? 'Configured' : 'Not Set'}
                   </span>
                 </div>
-                <div className="flex justify-between">
-                  <span>RAZORPAY_WEBHOOK_SECRET</span>
-                  <span className={integrationStatus?.razorpayWebhookConfigured ? 'text-emerald-700 font-bold' : 'text-amber-700'}>
-                    {integrationStatus?.razorpayWebhookConfigured ? 'Configured' : 'Not Set'}
-                  </span>
-                </div>
-                <div className="flex justify-between">
-                  <span>Admin Ledger Settlement</span>
-                  <span className={integrationStatus?.adminFirestoreConfigured ? 'text-emerald-700 font-bold' : 'text-amber-700'}>
-                    {integrationStatus?.adminFirestoreConfigured ? 'Ready' : 'Awaiting IAM / SA'}
-                  </span>
-                </div>
               </div>
             </div>
           </div>
 
           <div className="p-4 bg-purple-50/60 border border-purple-200 rounded-xl text-slate-700 leading-relaxed">
-            <strong>Security Notice:</strong> Private API secrets (<code className="font-mono">ZOOM_SDK_SECRET</code>, <code className="font-mono">ZOOM_CLIENT_SECRET</code>, <code className="font-mono">TWILIO_AUTH_TOKEN</code> / SMS API keys,{' '}
-            <code className="font-mono">RAZORPAY_KEY_SECRET</code>, and <code className="font-mono">RAZORPAY_WEBHOOK_SECRET</code>) are never stored in the browser or Firestore. Configure environment variables in{' '}
+            <strong>Security Notice:</strong> Private API secrets (<code className="font-mono">ZOOM_SDK_SECRET</code>, <code className="font-mono">ZOOM_CLIENT_SECRET</code>, <code className="font-mono">TWILIO_AUTH_TOKEN</code> / SMS API keys, and{' '}
+            <code className="font-mono">RAZORPAY_KEY_SECRET</code>) are never stored in the browser or Firestore. Configure environment variables in{' '}
             <strong>Settings → Secrets</strong> (or server <code className="font-mono">.env</code>).
             {integrationStatus &&
               ((integrationStatus.missingZoomSdkVars?.length ?? 0) > 0 ||
@@ -5642,32 +5910,110 @@ export function AdminPortal({
                   </div>
                 </div>
 
-                {(isSafeHttpsUrl(adm.photoUrl) || isSafeHttpsUrl(adm.documentUrl)) && (
-                  <div className="flex flex-wrap items-center gap-3 p-4 rounded-xl border border-slate-200 bg-white">
-                    {isSafeHttpsUrl(adm.photoUrl) && (
-                      <a
-                        href={adm.photoUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-purple-50 text-[#4C1D95] border border-purple-200 rounded-lg font-medium hover:bg-purple-100"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>View Student Photo</span>
-                      </a>
-                    )}
-                    {isSafeHttpsUrl(adm.documentUrl) && (
-                      <a
-                        href={adm.documentUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 text-blue-800 border border-blue-200 rounded-lg font-medium hover:bg-blue-100"
-                      >
-                        <ExternalLink className="w-3.5 h-3.5" />
-                        <span>View Uploaded Document</span>
-                      </a>
+                <div className="p-4 rounded-xl border border-slate-200 bg-white space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-bold text-slate-900 text-sm">
+                      Student Photo &amp; Uploaded Document
+                    </div>
+                    {(failedPhotoMap[adm.id] || failedDocMap[adm.id]) && (
+                      <span className="text-[11px] font-medium text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-0.5 rounded">
+                        Pre-fix temporary file lost on server reset — ask parent to resubmit
+                      </span>
                     )}
                   </div>
-                )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    {/* Student Photo Box */}
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
+                      <div className="font-semibold text-slate-800 text-xs">Student Photograph</div>
+                      {isSafeHttpsUrl(adm.photoUrl) && !failedPhotoMap[adm.id] ? (
+                        <div className="space-y-2">
+                          <a
+                            href={adm.photoUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="block rounded-lg overflow-hidden border border-purple-200 bg-white"
+                          >
+                            <img
+                              src={adm.photoUrl}
+                              alt={adm.studentName}
+                              className="w-full max-h-56 object-contain bg-slate-100"
+                              onError={() =>
+                                setFailedPhotoMap((prev) =>
+                                  prev[adm.id] ? prev : { ...prev, [adm.id]: true }
+                                )
+                              }
+                            />
+                          </a>
+                          <a
+                            href={adm.photoUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-purple-50 text-[#4C1D95] border border-purple-200 rounded-md font-medium hover:bg-purple-100"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>View Student Photo</span>
+                          </a>
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-slate-600 leading-relaxed">
+                          {failedPhotoMap[adm.id]
+                            ? 'This student photo was submitted before permanent cloud storage was enabled and was wiped when the server restarted. New submissions save permanently and display right here.'
+                            : 'No student photograph was attached by the applicant.'}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Uploaded Document Box */}
+                    <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 space-y-2.5">
+                      <div className="font-semibold text-slate-800 text-xs">Uploaded ID / Document</div>
+                      {isSafeHttpsUrl(adm.documentUrl) && !failedDocMap[adm.id] ? (
+                        <div className="space-y-2">
+                          {/\.(jpg|jpeg|png|webp|gif|heic|heif)(\?|$)/i.test(adm.documentUrl || '') ? (
+                            <a
+                              href={adm.documentUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="block rounded-lg overflow-hidden border border-blue-200 bg-white"
+                            >
+                              <img
+                                src={adm.documentUrl}
+                                alt={`${adm.studentName} document`}
+                                className="w-full max-h-56 object-contain bg-slate-100"
+                                onError={() =>
+                                  setFailedDocMap((prev) =>
+                                    prev[adm.id] ? prev : { ...prev, [adm.id]: true }
+                                  )
+                                }
+                              />
+                            </a>
+                          ) : /\.pdf(\?|$)/i.test(adm.documentUrl || '') ? (
+                            <iframe
+                              src={adm.documentUrl}
+                              title={`${adm.studentName} uploaded document`}
+                              className="w-full h-56 rounded-lg border border-blue-200 bg-white"
+                            />
+                          ) : null}
+                          <a
+                            href={adm.documentUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-blue-50 text-blue-800 border border-blue-200 rounded-md font-medium hover:bg-blue-100"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>View Uploaded Document</span>
+                          </a>
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-slate-600 leading-relaxed">
+                          {failedDocMap[adm.id]
+                            ? 'This document was submitted before permanent cloud storage was enabled and was wiped when the server restarted. New submissions save permanently and display right here.'
+                            : 'No ID or previous certificate was attached by the applicant.'}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
 
                 {adm.adminNotes && (
                   <div className="p-3 rounded-lg bg-purple-50 border border-purple-200 text-purple-950">

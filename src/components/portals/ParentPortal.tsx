@@ -1752,6 +1752,11 @@ export function ParentPortal({
                   onChange={(e) => setAdmPhotoFile(e.target.files?.[0] || null)}
                   className="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-slate-50"
                 />
+                {admPhotoFile && (
+                  <p className="text-[11px] text-emerald-700 mt-1 font-medium truncate">
+                    Selected: {admPhotoFile.name} ({Math.max(1, Math.round(admPhotoFile.size / 1024))} KB)
+                  </p>
+                )}
               </div>
 
               <div className="md:col-span-2">
@@ -1761,10 +1766,15 @@ export function ParentPortal({
                 <input
                   key={`doc-${admFileKey}`}
                   type="file"
-                  accept=".pdf,image/*"
+                  accept="image/*,.pdf,.doc,.docx,application/pdf"
                   onChange={(e) => setAdmDocFile(e.target.files?.[0] || null)}
                   className="w-full px-3 py-1.5 border border-slate-200 rounded-lg bg-slate-50"
                 />
+                {admDocFile && (
+                  <p className="text-[11px] text-emerald-700 mt-1 font-medium truncate">
+                    Selected: {admDocFile.name} ({Math.max(1, Math.round(admDocFile.size / 1024))} KB)
+                  </p>
+                )}
               </div>
 
               <div className="md:col-span-2 lg:col-span-3 pt-2">
@@ -1783,6 +1793,16 @@ export function ParentPortal({
                 </label>
               </div>
 
+              {admError && (
+                <div className="md:col-span-2 lg:col-span-3 p-3.5 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-800">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold">Admission Submission Failed</div>
+                    <div className="mt-0.5 break-all">{admError}</div>
+                  </div>
+                </div>
+              )}
+
               <div className="md:col-span-2 lg:col-span-3 flex justify-end">
                 <button
                   type="submit"
@@ -1792,7 +1812,7 @@ export function ParentPortal({
                   <CheckCircle2 className="w-4 h-4" />
                   <span>
                     {submittingAdm
-                      ? 'Uploading & Submitting...'
+                      ? 'Uploading Photo & Document...'
                       : editingCorrectionAdm
                         ? 'Resubmit Corrected Application'
                         : 'Confirm & Submit Admission'}

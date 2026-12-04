@@ -98,6 +98,7 @@ export interface MadrasaUser {
   activatedAt?: unknown;
   admissionId?: string;
   admissionFeeId?: string;
+  isDemo?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -143,6 +144,7 @@ export interface AdmissionApplication {
   studentActivated?: boolean;
   activatedAt?: unknown;
   submittedByUid?: string;
+  isDemo?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -227,6 +229,7 @@ export interface MadrasaBatch {
   studentUids: string[];
   linkedParentUids?: string[];
   status: 'active' | 'archived';
+  isDemo?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -547,7 +550,7 @@ export interface FeeRecord {
   dueDate: string;
   status: FeeStatus;
   receiptNumber?: string;
-  paymentMethod?: 'razorpay' | 'upi_qr' | 'razorpay_qr' | 'cash' | '';
+  paymentMethod?: 'razorpay' | 'upi_qr' | 'razorpay_qr' | 'cash' | 'demo_simulated' | '';
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
   razorpayQrId?: string;
@@ -558,6 +561,7 @@ export interface FeeRecord {
   verifiedAt?: unknown;
   rejectionReason?: string;
   refundReason?: string;
+  isDemo?: boolean;
   notes?: string;
   paidAt?: unknown;
   createdAt?: unknown;
@@ -596,6 +600,36 @@ export const DEFAULT_FEE_SETTINGS: AcademyFeeSettings = {
   upiPayeeName: 'DARUL QURAN ACADEMY',
   razorpayQrEnabled: true,
 };
+
+export const DEMO_FEE_SCHEDULE = {
+  admissionFeeInr: 1000,
+  monthlyFeeInr: 500,
+} as const;
+
+export interface DemoCredentialAccount {
+  uid: string;
+  role: UserRole;
+  portal: PortalType;
+  displayName: string;
+  email: string;
+  password: string;
+  studentCode?: string;
+  linkedParentEmail?: string;
+  batchName?: string;
+}
+
+export interface DemoEnvironmentRecord {
+  id: string;
+  batchId: string;
+  batchName: string;
+  courseId: string;
+  teacherEmail: string;
+  accounts: DemoCredentialAccount[];
+  admissionCount: number;
+  admissionFeeTotalInr: number;
+  monthlyFeeTotalInr: number;
+  updatedAt?: unknown;
+}
 
 export interface ExpenseRecord {
   id: string;

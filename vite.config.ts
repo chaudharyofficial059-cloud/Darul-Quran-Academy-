@@ -62,16 +62,11 @@ export default defineConfig(() => {
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [
-            /^\/api\//,
-            /^\/vendor\//,
-            /^\/downloads\//,
-            /^\/\.well-known\//,
-            /^\/zoom-stage\.html$/,
-          ],
+          navigateFallbackDenylist: [/^\/api\//, /^\/vendor\//, /^\/zoom-stage\.html$/],
           runtimeCaching: [
             {
-              urlPattern: /^\/(api|vendor|downloads|\.well-known)\/.*$/i,
+              urlPattern: ({url}) =>
+                url.pathname.startsWith('/api/') || url.pathname.startsWith('/vendor/'),
               handler: 'NetworkOnly',
             },
             {

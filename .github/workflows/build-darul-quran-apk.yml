@@ -1,0 +1,112 @@
+name: Build Darul Quran Parent APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      parent_portal_url:
+        description: 'Public HTTPS URL for Parent Portal'
+        required: true
+        default: 'https://aarambh-live.ai.studio/parent'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Prepare signing keystore
+        id: keystore
+        env:
+          DQA_KEYSTORE_BASE64: ${{ secrets.DQA_KEYSTORE_BASE64 }}
+          DQA_KEYSTORE_PASS: ${{ secrets.DQA_KEYSTORE_PASS }}
+          DQA_KEY_ALIAS: ${{ secrets.DQA_KEY_ALIAS }}
+        run: |
+          KEYSTORE_FILE="${{ runner.temp }}/dqa-parent-upload.jks"
+          KEY_ALIAS="${DQA_KEY_ALIAS:-dqa-parent}"
+          if [ -n "$DQA_KEYSTORE_BASE64" ] && [ -n "$DQA_KEYSTORE_PASS" ]; then
+            echo "$DQA_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_FILE"
+            KEYSTORE_PASS="$DQA_KEYSTORE_PASS"
+          else
+            KEYSTORE_PASS="DarulQuranParent2026!"
+            keytool -genkeypair -noprompt \
+              -keystore "$KEYSTORE_FILE" \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KEYSTORE_PASS" \
+              -keypass "$KEYSTORE_PASS" \
+              -dname "CN=Darul Quran, OU=Parent Portal, O=Darul Quran Academy, L=Mumbai, ST=Maharashtra, C=IN"
+          fi
+          SHA256_FP=$(keytool -list -v -keystore "$KEYSTORE_FILE" -alias "$KEY_ALIAS" -storepass "$KEYSTORE_PASS" | awk -F'SHA256: ' '/SHA256:/{print $2; exit}' | tr -d '[:space:]')
+          echo "keystore_file=$KEYSTORE_FILE" >> "$GITHUB_OUTPUT"
+          echo "keystore_pass=$KEYSTORE_PASS" >> "$GITHUB_OUTPUT"
+          echo "key_alias=$KEY_ALIAS" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA256_FP" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Darul Quran Parent APK Build"
+            echo "- Launch URL: \`${{ inputs.parent_portal_url }}\`"
+            echo "- Signing SHA-256 Fingerprint (copy into \`public/.well-known/assetlinks.json\` or \`DQA_ASSETLINKS_SHA256\`): \`$SHA256_FP\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          fi
+
+      - name: Build signed APK and AAB
+        run: |
+          mkdir -p build-artifacts
+          gradle -p android-parent-app --no-daemon --max-workers=2 assembleRelease bundleRelease \
+            -PPARENT_PORTAL_URL="${{ inputs.parent_portal_url }}" \
+            -PDQA_KEYSTORE_PATH="${{ steps.keystore.outputs.keystore_file }}" \
+            -PDQA_KEYSTORE_PASS="${{ steps.keystore.outputs.keystore_pass }}" \
+            -PDQA_KEY_ALIAS="${{ steps.keystore.outputs.key_alias }}"
+          cp android-parent-app/app/build/outputs/apk/release/app-release.apk build-artifacts/darul-quran-parent-release.apk
+          cp android-parent-app/app/build/outputs/bundle/release/app-release.aab build-artifacts/darul-quran-parent-release.aab
+
+      - name: Upload APK and AAB workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: darul-quran-parent-android
+          path: |
+            build-artifacts/darul-quran-parent-release.apk
+            build-artifacts/darul-quran-parent-release.aab
+
+      - name: Publish downloadable GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="parent-app-latest"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              build-artifacts/darul-quran-parent-release.apk \
+              build-artifacts/darul-quran-parent-release.aab \
+              --clobber
+            gh release edit "$TAG" \
+              --title "Darul Quran Parent Android App" \
+              --notes "Launch URL: ${{ inputs.parent_portal_url }} | SHA-256: ${{ steps.keystore.outputs.sha256 }}"
+          else
+            gh release create "$TAG" \
+              build-artifacts/darul-quran-parent-release.apk \
+              build-artifacts/darul-quran-parent-release.aab \
+              --title "Darul Quran Parent Android App" \
+              --notes "Launch URL: ${{ inputs.parent_portal_url }} | SHA-256: ${{ steps.keystore.outputs.sha256 }}"
+          fi

@@ -86,6 +86,7 @@
         "admissionFeeId": { "type": "string", "maxLength": 128 },
         "studentActivated": { "type": "boolean" },
         "activatedAt": { "type": "string", "format": "date-time" },
+        "isDemo": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -240,7 +241,7 @@
         "totalAmountInr": { "type": "number" },
         "paidAmountInr": { "type": "number" },
         "status": { "type": "string", "enum": ["pending", "payment_initiated", "paid", "verified", "rejected", "refunded", "unpaid", "partial", "overdue"] },
-        "paymentMethod": { "type": "string", "enum": ["", "razorpay", "upi_qr", "razorpay_qr", "cash"] },
+        "paymentMethod": { "type": "string", "enum": ["", "razorpay", "upi_qr", "razorpay_qr", "cash", "demo_simulated"] },
         "razorpayQrId": { "type": "string", "maxLength": 128 },
         "transactionId": { "type": "string", "maxLength": 160 },
         "upiTransactionRef": { "type": "string", "maxLength": 160 },
@@ -263,6 +264,37 @@
         "status": { "type": "string", "enum": ["active", "revoked"] }
       },
       "required": ["certificateNumber", "studentName", "courseTitle", "completionDate", "grade", "status"]
+    },
+    "UploadedFile": {
+      "title": "UploadedFile",
+      "description": "Persistent uploaded file metadata and inline payload stored in Firestore",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "storedFileId": { "type": "string", "minLength": 4, "maxLength": 128 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "scope": { "type": "string", "enum": ["admissions", "academy", "submissions", "avatars"] },
+        "mimeType": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "ext": { "type": "string", "minLength": 2, "maxLength": 12 },
+        "sizeBytes": { "type": "number" },
+        "chunkCount": { "type": "number" },
+        "inlineBase64": { "type": "string", "maxLength": 850000 },
+        "uploaderUid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "storedFileId", "fileName", "scope", "mimeType", "ext", "sizeBytes", "chunkCount", "createdAt"]
+    },
+    "UploadedFileChunk": {
+      "title": "UploadedFileChunk",
+      "description": "Base64 chunk for multi-part persistent files larger than 540 KB",
+      "type": "object",
+      "properties": {
+        "fileId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "index": { "type": "number" },
+        "dataBase64": { "type": "string", "minLength": 1, "maxLength": 850000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["fileId", "index", "dataBase64", "createdAt"]
     }
   },
   "firestore": {
@@ -297,6 +329,9 @@
     "/audit_logs/{logId}": { "schema": "AuditLogEntry", "description": "Immutable admin/security audit logs" },
     "/login_activity/{activityId}": { "schema": "LoginActivityEntry", "description": "User sign-in activity logs" },
     "/system_settings/{settingId}": { "schema": "SafeguardingPolicy", "description": "Academy configuration and safeguarding rules" },
-    "/quran_progress/{uid}": { "schema": "QuranReadingLog", "description": "Student Quran reading & Surah progress tracker" }
+    "/quran_progress/{uid}": { "schema": "QuranReadingLog", "description": "Student Quran reading & Surah progress tracker" },
+    "/demo_test_credentials/{docId}": { "schema": "DemoEnvironmentRecord", "description": "Admin-only demo portal credentials and group summary" },
+    "/uploaded_files/{fileId}": { "schema": { "$ref": "#/entities/UploadedFile" }, "description": "Persistent uploaded student photos, admission documents, and academy media" },
+    "/uploaded_files/{fileId}/chunks/{chunkId}": { "schema": { "$ref": "#/entities/UploadedFileChunk" }, "description": "Multi-part chunks for large persistent uploaded files" }
   }
 }

@@ -6,14 +6,14 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import process from 'node:process';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { cert, getApp, getApps, initializeApp } from 'firebase-admin/app';
+import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { type DecodedIdToken, getAuth } from 'firebase-admin/auth';
-import { FieldValue, type Firestore, getFirestore } from 'firebase-admin/firestore';
 import QRCode from 'qrcode';
 
 interface FirebaseAppletConfig {
   projectId: string;
   firestoreDatabaseId?: string;
+  apiKey?: string;
 }
 
 const appRootDir = fs.existsSync(path.resolve(process.cwd(), 'firebase-applet-config.json'))
@@ -26,69 +26,17 @@ if (!firebaseConfig.projectId || firebaseConfig.projectId === 'remixed-project-i
   throw new Error('Firebase projectId is missing in firebase-applet-config.json.');
 }
 
-function resolveServiceAccountCredential() {
-  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON?.trim();
-  if (!raw) return undefined;
-  try {
-    return cert(JSON.parse(raw));
-  } catch {
-    return undefined;
-  }
-}
-
 const adminApp =
   getApps().length > 0
     ? getApp()
-    : initializeApp(
-        resolveServiceAccountCredential()
-          ? {
-              projectId: firebaseConfig.projectId,
-              credential: resolveServiceAccountCredential(),
-            }
-          : {
-              projectId: firebaseConfig.projectId,
-            }
-      );
+    : initializeApp({
+        projectId: firebaseConfig.projectId,
+      });
 
 const adminAuth = getAuth(adminApp);
 const FIRESTORE_DB_ID = firebaseConfig.firestoreDatabaseId || '(default)';
 const BOOTSTRAP_ADMIN_EMAIL = 'chaudharyofficial059@gmail.com';
 const SAFE_ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
-
-let cachedAdminDb: Firestore | null = null;
-function getAdminDb(): Firestore {
-  if (!cachedAdminDb) {
-    cachedAdminDb =
-      FIRESTORE_DB_ID && FIRESTORE_DB_ID !== '(default)'
-        ? getFirestore(adminApp, FIRESTORE_DB_ID)
-        : getFirestore(adminApp);
-  }
-  return cachedAdminDb;
-}
-
-function getRazorpayConfig(): {
-  keyId: string;
-  keySecret: string;
-  webhookSecret: string;
-  configured: boolean;
-  mode: 'live' | 'test' | 'none';
-} {
-  const keyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
-  const keySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
-  const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim() || '';
-  const mode: 'live' | 'test' | 'none' = keyId.startsWith('rzp_live_')
-    ? 'live'
-    : keyId.startsWith('rzp_test_')
-      ? 'test'
-      : 'none';
-  return {
-    keyId,
-    keySecret,
-    webhookSecret,
-    configured: Boolean(keyId && keySecret),
-    mode,
-  };
-}
 
 interface AuthenticatedRequest extends Request {
   authUser?: DecodedIdToken;
@@ -179,46 +127,6 @@ async function firestorePatchDoc(
   return { ok: res.ok, status: res.status };
 }
 
-async function firestoreCommitUpdateWithServerTime(
-  docPath: string,
-  idToken: string,
-  fields: Record<string, unknown>,
-  fieldPaths: string[],
-  serverTimeFields: string[]
-): Promise<{ ok: boolean; status: number }> {
-  const fullDocName = `projects/${firebaseConfig.projectId}/databases/${FIRESTORE_DB_ID}/documents/${docPath}`;
-  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
-    firebaseConfig.projectId
-  )}/databases/${encodeURIComponent(FIRESTORE_DB_ID)}/documents:commit`;
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      writes: [
-        {
-          update: {
-            name: fullDocName,
-            fields,
-          },
-          updateMask: {
-            fieldPaths,
-          },
-          updateTransforms: serverTimeFields.map((fp) => ({
-            fieldPath: fp,
-            setToServerValue: 'REQUEST_TIME',
-          })),
-        },
-      ],
-    }),
-    signal: AbortSignal.timeout(10000),
-  });
-  return { ok: res.ok, status: res.status };
-}
-
 interface RazorpayWebhookCaptureEntry {
   feeId: string;
   paymentId: string;
@@ -230,287 +138,6 @@ interface RazorpayWebhookCaptureEntry {
 }
 
 const razorpayWebhookCache = new Map<string, RazorpayWebhookCaptureEntry>();
-
-async function settleVerifiedFeeInFirestore(params: {
-  feeId: string;
-  razorpayPaymentId: string;
-  razorpayOrderId?: string;
-  paymentMethod: 'razorpay' | 'razorpay_qr' | 'upi_qr';
-  receiptNumberHint?: string;
-  paidAmountInrOverride?: number;
-  callerUser?: DecodedIdToken;
-  idToken?: string;
-  feeHint?: Record<string, unknown>;
-}): Promise<{
-  serverSettled: boolean;
-  alreadySettled: boolean;
-  receiptNumber: string;
-  errorDetail?: string;
-}> {
-  const {
-    feeId,
-    razorpayPaymentId,
-    razorpayOrderId,
-    paymentMethod,
-    receiptNumberHint,
-    paidAmountInrOverride,
-    callerUser,
-    idToken,
-    feeHint,
-  } = params;
-
-  const fallbackReceipt =
-    (typeof feeHint?.receiptNumber === 'string' && feeHint.receiptNumber) ||
-    receiptNumberHint ||
-    `DQA-RCPT-${Date.now().toString().slice(-6)}`;
-
-  try {
-    const adminDb = getAdminDb();
-    const result = await adminDb.runTransaction(async (tx) => {
-      const feeRef = adminDb.doc(`fee_records/${feeId}`);
-      const feeSnap = await tx.get(feeRef);
-      if (!feeSnap.exists) {
-        throw new Error('FEE_NOT_FOUND');
-      }
-      const fee = (feeSnap.data() || {}) as Record<string, unknown>;
-      const status = String(fee.status || '');
-      if (status === 'refunded') {
-        throw new Error('FEE_REFUNDED');
-      }
-      if (status === 'paid' || status === 'verified') {
-        return {
-          serverSettled: true,
-          alreadySettled: true,
-          receiptNumber: String(fee.receiptNumber || fallbackReceipt),
-        };
-      }
-      if (
-        typeof fee.razorpayPaymentId === 'string' &&
-        fee.razorpayPaymentId &&
-        fee.razorpayPaymentId === razorpayPaymentId
-      ) {
-        return {
-          serverSettled: true,
-          alreadySettled: true,
-          receiptNumber: String(fee.receiptNumber || fallbackReceipt),
-        };
-      }
-
-      const admissionId =
-        fee.feeType === 'admission' && typeof fee.admissionId === 'string' && SAFE_ID_REGEX.test(fee.admissionId)
-          ? fee.admissionId
-          : '';
-      const admRef = admissionId ? adminDb.doc(`admissions/${admissionId}`) : null;
-      const admSnap = admRef ? await tx.get(admRef) : null;
-
-      const receiptNumber = String(fee.receiptNumber || fallbackReceipt);
-      const totalAmountInr = Number(fee.totalAmountInr || 0);
-      const finalPaidInr =
-        typeof paidAmountInrOverride === 'number' && paidAmountInrOverride > 0
-          ? Math.max(totalAmountInr, paidAmountInrOverride)
-          : totalAmountInr;
-
-      const feePatch: Record<string, unknown> = {
-        paidAmountInr: finalPaidInr,
-        status: 'paid',
-        paymentMethod,
-        razorpayPaymentId,
-        transactionId: razorpayPaymentId,
-        receiptNumber,
-        rejectionReason: '',
-        notes: `Verified one-time Razorpay payment (${razorpayPaymentId})`,
-        paidAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      };
-      if (razorpayOrderId) {
-        feePatch.razorpayOrderId = razorpayOrderId;
-      }
-      tx.update(feeRef, feePatch);
-
-      if (admRef && admSnap?.exists) {
-        tx.update(admRef, {
-          admissionFeeStatus: 'paid',
-          updatedAt: FieldValue.serverTimestamp(),
-        });
-      }
-
-      const auditId = `audit_rzp_${Date.now()}_${feeId.slice(0, 16)}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-      tx.set(adminDb.doc(`audit_logs/${auditId}`), {
-        id: auditId,
-        actorUid: callerUser?.uid || 'razorpay_server',
-        actorEmail: callerUser?.email || 'razorpay-webhook@darulquran.local',
-        actorRole: callerUser ? 'payer' : 'system',
-        action: 'RAZORPAY_PAYMENT_VERIFIED',
-        targetType: 'fee_records',
-        targetId: feeId,
-        summary: `Verified Razorpay payment ${razorpayPaymentId} -> Receipt #${receiptNumber} (₹${finalPaidInr})`,
-        createdAt: FieldValue.serverTimestamp(),
-      });
-
-      const recipientUids = Array.from(
-        new Set(
-          [
-            typeof fee.studentUid === 'string' ? fee.studentUid : '',
-            typeof fee.parentUid === 'string' ? fee.parentUid : '',
-            ...(Array.isArray(fee.linkedParentUids) ? fee.linkedParentUids.map(String) : []),
-            'admin-fees',
-          ].filter((uid) => Boolean(uid) && SAFE_ID_REGEX.test(uid))
-        )
-      );
-      for (const uid of recipientUids) {
-        const notifId = `notif_pay_${Date.now()}_${uid.slice(0, 12)}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-        tx.set(adminDb.doc(`notifications/${notifId}`), {
-          id: notifId,
-          targetUid: uid,
-          title: `Fee Payment Confirmed: ${String(fee.studentName || 'Student')}`,
-          message: `Receipt #${receiptNumber} · ₹${finalPaidInr.toLocaleString('en-IN')} (${String(fee.billingMonth || fee.feeType || 'Fee')}) verified via Razorpay (${razorpayPaymentId}).`,
-          category: 'fee',
-          isRead: false,
-          linkTab: uid === 'admin-fees' ? 'fee-management' : 'fees',
-          createdAt: FieldValue.serverTimestamp(),
-        });
-      }
-
-      return {
-        serverSettled: true,
-        alreadySettled: false,
-        receiptNumber,
-      };
-    });
-
-    return result;
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : String(err);
-    if (errMsg === 'FEE_NOT_FOUND' || errMsg === 'FEE_REFUNDED') {
-      throw err;
-    }
-
-    // Fallback when caller is an Admin (allowed by Firestore rules REST :commit)
-    if (callerUser && idToken && (await isCallerAdmin(callerUser, idToken))) {
-      const feeFields: Record<string, unknown> = {
-        paidAmountInr: { doubleValue: Number(feeHint?.totalAmountInr || 0) },
-        status: { stringValue: 'paid' },
-        paymentMethod: { stringValue: paymentMethod },
-        razorpayPaymentId: { stringValue: razorpayPaymentId },
-        transactionId: { stringValue: razorpayPaymentId },
-        receiptNumber: { stringValue: fallbackReceipt },
-        rejectionReason: { stringValue: '' },
-        notes: { stringValue: `Verified one-time Razorpay payment (${razorpayPaymentId})` },
-      };
-      const maskPaths = [
-        'paidAmountInr',
-        'status',
-        'paymentMethod',
-        'razorpayPaymentId',
-        'transactionId',
-        'receiptNumber',
-        'rejectionReason',
-        'notes',
-        'paidAt',
-        'updatedAt',
-      ];
-      if (razorpayOrderId) {
-        feeFields.razorpayOrderId = { stringValue: razorpayOrderId };
-        maskPaths.push('razorpayOrderId');
-      }
-      const commitRes = await firestoreCommitUpdateWithServerTime(
-        `fee_records/${encodeURIComponent(feeId)}`,
-        idToken,
-        feeFields,
-        maskPaths,
-        ['paidAt', 'updatedAt']
-      );
-      if (
-        commitRes.ok &&
-        feeHint?.feeType === 'admission' &&
-        typeof feeHint?.admissionId === 'string' &&
-        SAFE_ID_REGEX.test(feeHint.admissionId)
-      ) {
-        await firestoreCommitUpdateWithServerTime(
-          `admissions/${encodeURIComponent(feeHint.admissionId)}`,
-          idToken,
-          { admissionFeeStatus: { stringValue: 'paid' } },
-          ['admissionFeeStatus', 'updatedAt'],
-          ['updatedAt']
-        ).catch(() => {});
-      }
-      return {
-        serverSettled: commitRes.ok,
-        alreadySettled: false,
-        receiptNumber: fallbackReceipt,
-        errorDetail: commitRes.ok ? undefined : `REST commit status ${commitRes.status}`,
-      };
-    }
-
-    return {
-      serverSettled: false,
-      alreadySettled: false,
-      receiptNumber: fallbackReceipt,
-      errorDetail: errMsg,
-    };
-  }
-}
-
-async function recordRazorpayFailureInFirestore(params: {
-  feeId?: string;
-  orderId?: string;
-  paymentId?: string;
-  reason: string;
-  code?: string;
-  callerUser?: DecodedIdToken;
-  idToken?: string;
-}): Promise<void> {
-  const { feeId, orderId, paymentId, reason, code, callerUser, idToken } = params;
-  const cleanSummary = `Razorpay payment failed${feeId ? ` (fee: ${feeId})` : ''}${orderId ? ` order=${orderId}` : ''}${paymentId ? ` payment=${paymentId}` : ''}${code ? ` [${code}]` : ''}: ${reason}`.slice(
-    0,
-    450
-  );
-  console.error('[Razorpay Failure]', cleanSummary);
-
-  try {
-    const adminDb = getAdminDb();
-    const auditId = `audit_rzp_fail_${Date.now()}`.replace(/[^a-zA-Z0-9_-]/g, '_');
-    await adminDb.doc(`audit_logs/${auditId}`).set({
-      id: auditId,
-      actorUid: callerUser?.uid || 'razorpay_server',
-      actorEmail: callerUser?.email || 'razorpay-webhook@darulquran.local',
-      actorRole: callerUser ? 'payer' : 'system',
-      action: 'RAZORPAY_PAYMENT_FAILED',
-      targetType: 'fee_records',
-      targetId: feeId || orderId || 'unknown',
-      summary: cleanSummary,
-      createdAt: FieldValue.serverTimestamp(),
-    });
-
-    if (feeId && SAFE_ID_REGEX.test(feeId)) {
-      const feeSnap = await adminDb.doc(`fee_records/${feeId}`).get();
-      if (feeSnap.exists) {
-        const feeData = feeSnap.data() || {};
-        if (!['paid', 'verified', 'refunded'].includes(String(feeData.status || ''))) {
-          await adminDb.doc(`fee_records/${feeId}`).update({
-            notes: `Last payment attempt failed: ${reason}`.slice(0, 300),
-            updatedAt: FieldValue.serverTimestamp(),
-          });
-        }
-      }
-    }
-    return;
-  } catch {
-    // Fallback to REST update if caller has idToken and valid unpaid invoice
-    if (feeId && SAFE_ID_REGEX.test(feeId) && idToken) {
-      await firestoreCommitUpdateWithServerTime(
-        `fee_records/${encodeURIComponent(feeId)}`,
-        idToken,
-        {
-          status: { stringValue: 'payment_initiated' },
-          notes: { stringValue: `Last payment attempt failed: ${reason}`.slice(0, 300) },
-        },
-        ['status', 'notes', 'updatedAt'],
-        ['updatedAt']
-      ).catch(() => {});
-    }
-  }
-}
 
 async function isCallerAdmin(user: DecodedIdToken, idToken: string): Promise<boolean> {
   if (user.email_verified && user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
@@ -1039,6 +666,9 @@ async function startServer() {
     '.jpeg': 'image/jpeg',
     '.png': 'image/png',
     '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.heic': 'image/heic',
+    '.heif': 'image/heif',
     '.pdf': 'application/pdf',
     '.doc': 'application/msword',
     '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -1058,6 +688,9 @@ async function startServer() {
     'image/jpg': '.jpg',
     'image/png': '.png',
     'image/webp': '.webp',
+    'image/gif': '.gif',
+    'image/heic': '.heic',
+    'image/heif': '.heif',
     'application/pdf': '.pdf',
     'application/msword': '.doc',
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
@@ -1076,10 +709,66 @@ async function startServer() {
     'video/quicktime': '.mov',
   };
 
-  // Serve & receive secure academy media/admission uploads when Firebase Storage bucket is not yet provisioned
-  app.get('/api/uploads/:fileId', (req: Request, res: Response) => {
+  const resolveUploadedFileFromFirestore = async (
+    fileId: string
+  ): Promise<{ buffer: Buffer; mimeType: string } | null> => {
+    const docId = fileId.replace(/\./g, '_');
+    const apiKeyParam = firebaseConfig.apiKey ? `?key=${encodeURIComponent(firebaseConfig.apiKey)}` : '';
+    const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      firebaseConfig.projectId
+    )}/databases/${encodeURIComponent(FIRESTORE_DB_ID)}/documents/uploaded_files/${encodeURIComponent(docId)}`;
+
+    try {
+      const metaRes = await fetch(`${baseUrl}${apiKeyParam}`, {
+        signal: AbortSignal.timeout(10000),
+      });
+      if (!metaRes.ok) return null;
+      const metaJson = (await metaRes.json()) as { fields?: Record<string, Record<string, unknown>> };
+      const fields = metaJson.fields || {};
+      const mimeType = String(parseFirestoreValue(fields.mimeType) || 'application/octet-stream');
+      const inlineBase64 = String(parseFirestoreValue(fields.inlineBase64) || '');
+      const chunkCount = Number(parseFirestoreValue(fields.chunkCount) || 1);
+
+      let buffer: Buffer | null = null;
+      if (inlineBase64) {
+        buffer = Buffer.from(inlineBase64, 'base64');
+      } else if (Number.isFinite(chunkCount) && chunkCount > 0 && chunkCount <= 24) {
+        const chunkIndices = Array.from({ length: chunkCount }, (_, i) => i);
+        const chunkResults = await Promise.all(
+          chunkIndices.map(async (idx) => {
+            const cRes = await fetch(`${baseUrl}/chunks/${idx}${apiKeyParam}`, {
+              signal: AbortSignal.timeout(10000),
+            });
+            if (!cRes.ok) return null;
+            const cJson = (await cRes.json()) as { fields?: Record<string, Record<string, unknown>> };
+            const b64 = String(parseFirestoreValue(cJson.fields?.dataBase64) || '');
+            return b64 ? Buffer.from(b64, 'base64') : null;
+          })
+        );
+        if (chunkResults.some((c) => !c)) return null;
+        buffer = Buffer.concat(chunkResults as Buffer[]);
+      }
+
+      if (!buffer || buffer.length === 0) return null;
+
+      try {
+        const diskCachePath = path.resolve(uploadsRootDir, fileId);
+        if (diskCachePath.startsWith(uploadsRootDir + path.sep)) {
+          fs.writeFileSync(diskCachePath, buffer);
+        }
+      } catch {
+        // ignore local disk cache write errors
+      }
+      return { buffer, mimeType };
+    } catch {
+      return null;
+    }
+  };
+
+  // Serve & receive secure academy media/admission uploads (persisted in Firestore + cached on server disk)
+  app.get('/api/uploads/:fileId', async (req: Request, res: Response) => {
     const fileId = String(req.params.fileId || '');
-    if (!/^[a-zA-Z0-9_-]{8,96}\.[a-z0-9]{2,5}$/.test(fileId)) {
+    if (!/^[a-zA-Z0-9_-]{8,120}\.[a-z0-9]{2,5}$/.test(fileId)) {
       res.status(400).json({ error: 'Invalid upload file identifier.' });
       return;
     }
@@ -1090,14 +779,31 @@ async function startServer() {
       return;
     }
     const targetPath = path.resolve(uploadsRootDir, fileId);
-    if (!targetPath.startsWith(uploadsRootDir + path.sep) || !fs.existsSync(targetPath)) {
-      res.status(404).json({ error: 'Uploaded file not found.' });
+    if (targetPath.startsWith(uploadsRootDir + path.sep) && fs.existsSync(targetPath)) {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.sendFile(targetPath);
       return;
     }
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Type', mime);
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    res.sendFile(targetPath);
+
+    const fromFirestore = await resolveUploadedFileFromFirestore(fileId);
+    if (fromFirestore) {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Type', fromFirestore.mimeType || mime);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      res.send(fromFirestore.buffer);
+      return;
+    }
+
+    if ((req.headers.accept || '').includes('text/html')) {
+      res
+        .status(404)
+        .setHeader('Content-Type', 'text/html; charset=utf-8')
+        .send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>File Not Found — Darul Quran Academy</title><style>body{font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}.card{max-width:460px;background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:24px;box-shadow:0 4px 20px rgba(15,23,42,.06)}h1{font-size:18px;margin:0 0 8px}p{font-size:14px;line-height:1.5;color:#475569;margin:0 0 12px}</style></head><body><div class="card"><h1>Uploaded File Unavailable</h1><p>This photo or document was submitted earlier before permanent cloud file storage was enabled, so the old temporary server file was cleared during server reset.</p><p>Any new admission photo or document submitted from the Parent Portal or Admission Form is saved permanently in cloud storage. Please ask the parent to resubmit or send the document again.</p></div></body></html>`);
+      return;
+    }
+    res.status(404).json({ error: 'Uploaded file not found.' });
   });
 
   app.post(
@@ -1107,6 +813,7 @@ async function startServer() {
       try {
         const folder = String(req.query.folder || '').replace(/^\/+|\/+$/g, '');
         const rawFilename = String(req.query.filename || 'file').slice(0, 160);
+        const requestedFileId = String(req.query.fileId || '').trim();
         if (!folder || folder.includes('..') || !/^[a-zA-Z0-9/_-]{2,140}$/.test(folder)) {
           res.status(400).json({ error: 'Invalid upload folder parameter.' });
           return;
@@ -1178,12 +885,20 @@ async function startServer() {
           return;
         }
 
-        if (topScope === 'admissions' && !['.jpg', '.jpeg', '.png', '.webp', '.pdf', '.doc', '.docx'].includes(resolvedExt)) {
-          res.status(400).json({ error: 'Admission uploads accept images (JPG/PNG/WEBP) or PDF/DOC documents only.' });
+        if (topScope === 'admissions' && !['.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.heif', '.pdf', '.doc', '.docx'].includes(resolvedExt)) {
+          res.status(400).json({ error: 'Admission uploads accept images (JPG/PNG/WEBP/HEIC) or PDF/DOC documents only.' });
           return;
         }
 
-        const storedFileId = `${topScope}_${Date.now()}_${crypto.randomUUID().slice(0, 12)}${resolvedExt}`;
+        const validRequestedFileId =
+          requestedFileId &&
+          requestedFileId.startsWith(`${topScope}_`) &&
+          /^[a-zA-Z0-9_-]{8,120}\.[a-z0-9]{2,5}$/.test(requestedFileId) &&
+          ALLOWED_UPLOAD_EXT_MIME[path.extname(requestedFileId).toLowerCase()]
+            ? requestedFileId
+            : '';
+        const storedFileId =
+          validRequestedFileId || `${topScope}_${Date.now()}_${crypto.randomUUID().slice(0, 12)}${resolvedExt}`;
         const diskPath = path.resolve(uploadsRootDir, storedFileId);
         fs.writeFileSync(diskPath, bodyBuf);
 
@@ -1210,28 +925,19 @@ async function startServer() {
   );
 
   // 1. Integration Configuration Status (returns booleans & missing env var names only, never secret values)
-  app.get('/api/integrations/status', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/integrations/status', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
     const sdk = getZoomSdkCredentials();
     const s2s = getZoomS2SCredentials();
     const sms = getSmsGatewayStatus();
-    const rzp = getRazorpayConfig();
     const zoomKey = Boolean(sdk.key);
     const zoomSecret = Boolean(sdk.secret);
     const zoomAccountId = Boolean(s2s.accountId);
     const zoomS2SId = Boolean(s2s.clientId);
     const zoomS2SSecret = Boolean(s2s.clientSecret);
     const zoomWebhook = Boolean(process.env.ZOOM_WEBHOOK_SECRET_TOKEN?.trim());
-    const razorpayKey = Boolean(rzp.keyId);
-    const razorpaySecret = Boolean(rzp.keySecret);
-    const razorpayWebhook = Boolean(rzp.webhookSecret);
-
-    let adminFirestoreConfigured = false;
-    try {
-      await getAdminDb().doc('system_settings/fee_settings').get();
-      adminFirestoreConfigured = true;
-    } catch {
-      adminFirestoreConfigured = false;
-    }
+    const razorpayKey = Boolean(process.env.RAZORPAY_KEY_ID?.trim());
+    const razorpaySecret = Boolean(process.env.RAZORPAY_KEY_SECRET?.trim());
+    const razorpayWebhook = Boolean(process.env.RAZORPAY_WEBHOOK_SECRET?.trim());
 
     const missingZoomSdkVars: string[] = [];
     if (!zoomKey) missingZoomSdkVars.push('ZOOM_SDK_KEY');
@@ -1259,13 +965,11 @@ async function startServer() {
       zoomWebhookConfigured: zoomWebhook,
       smsConfigured: sms.configured,
       smsProvider: sms.provider,
-      razorpayConfigured: rzp.configured,
+      razorpayConfigured: razorpayKey && razorpaySecret,
       razorpayKeyPresent: razorpayKey,
       razorpaySecretPresent: razorpaySecret,
-      razorpayMode: rzp.mode,
       missingRazorpayVars,
       razorpayWebhookConfigured: razorpayWebhook,
-      adminFirestoreConfigured,
       runtimeMode: process.env.K_SERVICE ? 'cloud-run' : 'express',
       uid: req.authUser?.uid || null,
     });
@@ -2165,10 +1869,11 @@ async function startServer() {
     }
   );
 
-  // 3. Razorpay One-Time Fee Order Creation (No AutoPay / Subscriptions)
+  // 3. Razorpay Fee Order Creation
   app.post('/api/razorpay/order', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const rzp = getRazorpayConfig();
-    if (!rzp.configured) {
+    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
+    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    if (!razorpayKeyId || !razorpayKeySecret) {
       res.status(412).json({
         code: 'failed-precondition',
         error:
@@ -2214,101 +1919,12 @@ async function startServer() {
     const total = Number(fee.totalAmountInr || 0);
     const paid = Number(fee.paidAmountInr || 0);
     const dueInr = Math.max(0, total - paid);
-    const duePaise = Math.round(dueInr * 100);
-    if (duePaise < 100) {
-      res.status(400).json({ error: 'Payable balance must be at least ₹1.00 for Razorpay Checkout.' });
+    if (dueInr <= 0) {
+      res.status(400).json({ error: 'No payable balance remains on this invoice.' });
       return;
     }
 
-    const authHeader = Buffer.from(`${rzp.keyId}:${rzp.keySecret}`).toString('base64');
-    const description = `${String(fee.courseTitle || 'Quran Course')} — ${String(fee.billingMonth || '')} (${String(
-      fee.studentName || 'Student'
-    )})`;
-
-    // Duplicate Payment Prevention: inspect existing order before creating a new order
-    const existingOrderId = typeof fee.razorpayOrderId === 'string' ? fee.razorpayOrderId.trim() : '';
-    if (existingOrderId && SAFE_ID_REGEX.test(existingOrderId)) {
-      try {
-        const orderPaysRes = await fetch(
-          `https://api.razorpay.com/v1/orders/${encodeURIComponent(existingOrderId)}/payments`,
-          {
-            headers: { Authorization: `Basic ${authHeader}` },
-            signal: AbortSignal.timeout(10000),
-          }
-        );
-        if (orderPaysRes.ok) {
-          const orderPaysJson = (await orderPaysRes.json()) as {
-            items?: Array<{ id?: string; status?: string; amount?: number; currency?: string }>;
-          };
-          const completedPayment = (orderPaysJson.items || []).find(
-            (p) =>
-              ['captured', 'authorized'].includes(String(p.status || '')) &&
-              (!p.currency || p.currency === 'INR') &&
-              Number(p.amount || 0) >= duePaise
-          );
-          if (completedPayment?.id) {
-            await settleVerifiedFeeInFirestore({
-              feeId,
-              razorpayOrderId: existingOrderId,
-              razorpayPaymentId: completedPayment.id,
-              paymentMethod: 'razorpay',
-              callerUser: user,
-              idToken,
-              feeHint: fee,
-            }).catch(() => {});
-            res.status(409).json({
-              alreadyPaid: true,
-              paymentId: completedPayment.id,
-              error:
-                'A completed Razorpay payment already exists for this invoice. Please click "Check Status" or refresh the page.',
-            });
-            return;
-          }
-        }
-
-        const existingOrderRes = await fetch(
-          `https://api.razorpay.com/v1/orders/${encodeURIComponent(existingOrderId)}`,
-          {
-            headers: { Authorization: `Basic ${authHeader}` },
-            signal: AbortSignal.timeout(10000),
-          }
-        );
-        if (existingOrderRes.ok) {
-          const existingOrder = (await existingOrderRes.json()) as {
-            id?: string;
-            amount?: number;
-            currency?: string;
-            status?: string;
-          };
-          if (existingOrder.status === 'paid') {
-            res.status(409).json({
-              alreadyPaid: true,
-              error: 'This Razorpay order is already paid. Refreshing status.',
-            });
-            return;
-          }
-          if (
-            existingOrder.id &&
-            ['created', 'attempted'].includes(String(existingOrder.status || '')) &&
-            Number(existingOrder.amount || 0) === duePaise &&
-            existingOrder.currency === 'INR'
-          ) {
-            res.json({
-              orderId: existingOrder.id,
-              amount: existingOrder.amount,
-              currency: existingOrder.currency,
-              keyId: rzp.keyId,
-              mode: rzp.mode,
-              description,
-            });
-            return;
-          }
-        }
-      } catch {
-        // Proceed cleanly to create a fresh order if inspection timed out
-      }
-    }
-
+    const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
     const orderRes = await fetch('https://api.razorpay.com/v1/orders', {
       method: 'POST',
       headers: {
@@ -2316,14 +1932,13 @@ async function startServer() {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        amount: duePaise,
+        amount: Math.round(dueInr * 100),
         currency: 'INR',
         receipt: `DQA_${feeId.slice(0, 32)}`,
         notes: {
           feeId,
           studentUid: String(fee.studentUid || ''),
           payerUid: user.uid,
-          paymentType: 'one_time',
         },
       }),
       signal: AbortSignal.timeout(15000),
@@ -2331,61 +1946,27 @@ async function startServer() {
 
     if (!orderRes.ok) {
       const errText = await orderRes.text();
-      await recordRazorpayFailureInFirestore({
-        feeId,
-        reason: `Order creation failed (${orderRes.status}): ${errText}`,
-        callerUser: user,
-        idToken,
-      });
       res.status(502).json({ error: `Razorpay order creation failed: ${errText}` });
       return;
     }
 
     const order = (await orderRes.json()) as { id: string; amount: number; currency: string };
-
-    // Persist razorpayOrderId to Firestore immediately (Admin SDK or REST ServerTime commit for Parent/Student)
-    let orderSaved = false;
-    try {
-      await getAdminDb().doc(`fee_records/${feeId}`).update({
-        razorpayOrderId: order.id,
-        status: 'payment_initiated',
-        paymentMethod: 'razorpay',
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      orderSaved = true;
-    } catch {
-      const commitRes = await firestoreCommitUpdateWithServerTime(
-        `fee_records/${encodeURIComponent(feeId)}`,
-        idToken,
-        {
-          razorpayOrderId: { stringValue: order.id },
-          status: { stringValue: 'payment_initiated' },
-          paymentMethod: { stringValue: 'razorpay' },
-        },
-        ['razorpayOrderId', 'status', 'paymentMethod', 'updatedAt'],
-        ['updatedAt']
-      );
-      orderSaved = commitRes.ok;
-    }
-
-    if (!orderSaved) {
-      console.warn(`[Razorpay] Order ${order.id} created for ${feeId}, but Firestore orderId persistence was skipped.`);
-    }
-
     res.json({
       orderId: order.id,
       amount: order.amount,
       currency: order.currency,
-      keyId: rzp.keyId,
-      mode: rzp.mode,
-      description,
+      keyId: razorpayKeyId,
+      description: `${String(fee.courseTitle || 'Quran Course')} — ${String(fee.billingMonth || '')} (${String(
+        fee.studentName || 'Student'
+      )})`,
     });
   });
 
-  // 4. Razorpay Signature, Capture & Payment Status Verification
+  // 4. Razorpay Signature & Payment Status Verification
   app.post('/api/razorpay/verify', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const rzp = getRazorpayConfig();
-    if (!rzp.configured) {
+    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
+    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    if (!razorpayKeyId || !razorpayKeySecret) {
       res.status(412).json({
         code: 'failed-precondition',
         error:
@@ -2415,30 +1996,20 @@ async function startServer() {
       return;
     }
 
-    const user = req.authUser!;
-    const idToken = req.idToken!;
-
     const expectedSig = crypto
-      .createHmac('sha256', rzp.keySecret)
+      .createHmac('sha256', razorpayKeySecret)
       .update(`${razorpayOrderId}|${razorpayPaymentId}`)
       .digest('hex');
 
     const sigBuf = Buffer.from(razorpaySignature.toLowerCase(), 'utf8');
     const expBuf = Buffer.from(expectedSig.toLowerCase(), 'utf8');
     if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      await recordRazorpayFailureInFirestore({
-        feeId,
-        orderId: razorpayOrderId,
-        paymentId: razorpayPaymentId,
-        code: 'INVALID_SIGNATURE',
-        reason: 'Razorpay payment HMAC-SHA256 signature verification failed.',
-        callerUser: user,
-        idToken,
-      });
       res.status(403).json({ error: 'Invalid Razorpay payment signature.' });
       return;
     }
 
+    const user = req.authUser!;
+    const idToken = req.idToken!;
     const feeSnap = await firestoreGetDoc(`fee_records/${encodeURIComponent(feeId)}`, idToken);
     if (!feeSnap.exists || !feeSnap.data) {
       res.status(403).json({ error: 'Fee invoice not accessible for verification.' });
@@ -2458,44 +2029,7 @@ async function startServer() {
       return;
     }
 
-    if (fee.status === 'refunded') {
-      res.status(409).json({ error: 'This invoice has already been refunded and cannot be paid.' });
-      return;
-    }
-
-    if (
-      (fee.status === 'paid' || fee.status === 'verified') &&
-      typeof fee.razorpayPaymentId === 'string' &&
-      fee.razorpayPaymentId
-    ) {
-      res.json({
-        verified: true,
-        alreadySettled: true,
-        feeId,
-        receiptNumber: String(fee.receiptNumber || ''),
-        transactionId: String(fee.razorpayPaymentId),
-        razorpayOrderId: String(fee.razorpayOrderId || razorpayOrderId),
-        serverSettled: true,
-        mode: rzp.mode,
-      });
-      return;
-    }
-
-    if (typeof fee.razorpayOrderId === 'string' && fee.razorpayOrderId && fee.razorpayOrderId !== razorpayOrderId) {
-      await recordRazorpayFailureInFirestore({
-        feeId,
-        orderId: razorpayOrderId,
-        paymentId: razorpayPaymentId,
-        code: 'ORDER_MISMATCH',
-        reason: `Order mismatch: expected ${fee.razorpayOrderId}, received ${razorpayOrderId}.`,
-        callerUser: user,
-        idToken,
-      });
-      res.status(403).json({ error: 'Razorpay order ID does not match the active invoice order.' });
-      return;
-    }
-
-    const authHeader = Buffer.from(`${rzp.keyId}:${rzp.keySecret}`).toString('base64');
+    const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
     const payRes = await fetch(`https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpayPaymentId)}`, {
       headers: { Authorization: `Basic ${authHeader}` },
       signal: AbortSignal.timeout(15000),
@@ -2511,140 +2045,76 @@ async function startServer() {
       amount?: number;
       currency?: string;
       notes?: { feeId?: string };
-      error_code?: string;
-      error_description?: string;
     };
 
     const expectedDuePaise = Math.round(
       Math.max(0, Number(fee.totalAmountInr || 0) - Number(fee.paidAmountInr || 0)) * 100
     );
 
-    if (payObj.status === 'authorized' && payObj.order_id === razorpayOrderId && Number(payObj.amount || 0) >= expectedDuePaise) {
-      try {
-        const capRes = await fetch(
-          `https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpayPaymentId)}/capture`,
-          {
-            method: 'POST',
-            headers: {
-              Authorization: `Basic ${authHeader}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              amount: Number(payObj.amount || expectedDuePaise),
-              currency: 'INR',
-            }),
-            signal: AbortSignal.timeout(12000),
-          }
-        );
-        if (capRes.ok) {
-          const capJson = (await capRes.json()) as { status?: string };
-          if (capJson.status) {
-            payObj.status = capJson.status;
-          }
-        }
-      } catch {
-        // Capture verification below rejects uncaptured funds safely
-      }
-    }
-
     if (
       payObj.order_id !== razorpayOrderId ||
-      payObj.status !== 'captured' ||
+      !['captured', 'authorized'].includes(String(payObj.status || '')) ||
       (payObj.currency && payObj.currency !== 'INR') ||
       (payObj.notes?.feeId && payObj.notes.feeId !== feeId) ||
       Number(payObj.amount || 0) < expectedDuePaise
     ) {
-      await recordRazorpayFailureInFirestore({
-        feeId,
-        orderId: razorpayOrderId,
-        paymentId: razorpayPaymentId,
-        code: payObj.error_code || 'NOT_CAPTURED',
-        reason:
-          payObj.error_description ||
-          `Payment status=${String(payObj.status || 'unknown')}, amount=${Number(payObj.amount || 0)}p vs expected=${expectedDuePaise}p.`,
-        callerUser: user,
-        idToken,
-      });
       res.status(400).json({ error: 'Razorpay payment is not captured or amount does not match invoice.' });
       return;
     }
 
-    const receiptNumber = String(fee.receiptNumber || `DQA-RCPT-${Date.now().toString().slice(-6)}`);
-    const settlement = await settleVerifiedFeeInFirestore({
-      feeId,
-      razorpayOrderId,
-      razorpayPaymentId,
-      paymentMethod: 'razorpay',
-      receiptNumberHint: receiptNumber,
-      callerUser: user,
-      idToken,
-      feeHint: fee,
-    });
+    const receiptNumber = `DQA-RCPT-${Date.now().toString().slice(-6)}`;
+
+    // Attempt Firestore settlement if caller is Admin (non-admin requires deployed Cloud Function verifyRazorpayFeePayment)
+    let serverSettled = false;
+    if (await isCallerAdmin(user, idToken)) {
+      const nowIso = new Date().toISOString();
+      const patchRes = await firestorePatchDoc(
+        `fee_records/${encodeURIComponent(feeId)}`,
+        idToken,
+        {
+          paidAmountInr: { doubleValue: Number(fee.totalAmountInr || 0) },
+          status: { stringValue: 'paid' },
+          paymentMethod: { stringValue: 'razorpay' },
+          razorpayOrderId: { stringValue: razorpayOrderId },
+          razorpayPaymentId: { stringValue: razorpayPaymentId },
+          transactionId: { stringValue: razorpayPaymentId },
+          receiptNumber: { stringValue: receiptNumber },
+          paidAt: { timestampValue: nowIso },
+          updatedAt: { timestampValue: nowIso },
+        },
+        [
+          'paidAmountInr',
+          'status',
+          'paymentMethod',
+          'razorpayOrderId',
+          'razorpayPaymentId',
+          'transactionId',
+          'receiptNumber',
+          'paidAt',
+          'updatedAt',
+        ]
+      );
+      serverSettled = patchRes.ok;
+      if (serverSettled && fee.feeType === 'admission' && typeof fee.admissionId === 'string' && SAFE_ID_REGEX.test(fee.admissionId)) {
+        await firestorePatchDoc(
+          `admissions/${encodeURIComponent(fee.admissionId)}`,
+          idToken,
+          {
+            admissionFeeStatus: { stringValue: 'paid' },
+            updatedAt: { timestampValue: nowIso },
+          },
+          ['admissionFeeStatus', 'updatedAt']
+        ).catch(() => {});
+      }
+    }
 
     res.json({
       verified: true,
       feeId,
-      receiptNumber: settlement.receiptNumber,
+      receiptNumber,
       transactionId: razorpayPaymentId,
-      razorpayOrderId,
-      serverSettled: settlement.serverSettled,
-      alreadySettled: settlement.alreadySettled,
-      mode: rzp.mode,
-      settlementWarning: settlement.serverSettled
-        ? undefined
-        : 'Payment was verified with Razorpay, but server Firestore settlement requires Firebase Admin IAM or deployed Cloud Function verifyRazorpayFeePayment.',
+      serverSettled,
     });
-  });
-
-  // 4a. Record Razorpay Checkout Client Payment Failure Log
-  app.post('/api/razorpay/failure', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const { feeId, razorpayOrderId, razorpayPaymentId, code, description, reason } = (req.body || {}) as {
-      feeId?: string;
-      razorpayOrderId?: string;
-      razorpayPaymentId?: string;
-      code?: string;
-      description?: string;
-      reason?: string;
-    };
-
-    if (feeId && !SAFE_ID_REGEX.test(String(feeId))) {
-      res.status(400).json({ error: 'Invalid feeId.' });
-      return;
-    }
-
-    const user = req.authUser!;
-    const idToken = req.idToken!;
-    if (feeId) {
-      const feeSnap = await firestoreGetDoc(`fee_records/${encodeURIComponent(feeId)}`, idToken);
-      if (!feeSnap.exists || !feeSnap.data) {
-        res.status(404).json({ error: 'Fee invoice not found.' });
-        return;
-      }
-      const fee = feeSnap.data;
-      const callerIsAdmin = await isCallerAdmin(user, idToken);
-      const linkedParents = Array.isArray(fee.linkedParentUids) ? fee.linkedParentUids.map(String) : [];
-      if (
-        !callerIsAdmin &&
-        fee.studentUid !== user.uid &&
-        fee.parentUid !== user.uid &&
-        !linkedParents.includes(user.uid)
-      ) {
-        res.status(403).json({ error: 'Not authorized for this invoice.' });
-        return;
-      }
-    }
-
-    await recordRazorpayFailureInFirestore({
-      feeId: feeId || undefined,
-      orderId: razorpayOrderId && SAFE_ID_REGEX.test(razorpayOrderId) ? razorpayOrderId : undefined,
-      paymentId: razorpayPaymentId && SAFE_ID_REGEX.test(razorpayPaymentId) ? razorpayPaymentId : undefined,
-      code: typeof code === 'string' ? code.slice(0, 64) : undefined,
-      reason: String(description || reason || 'Payment failed in Razorpay Checkout').slice(0, 260),
-      callerUser: user,
-      idToken,
-    });
-
-    res.json({ recorded: true });
   });
 
   // 4b. Dynamic Amount-Locked UPI QR & Optional Razorpay Single-Use QR Generation
@@ -2717,10 +2187,11 @@ async function startServer() {
 
     let razorpayQrId = typeof fee.razorpayQrId === 'string' ? fee.razorpayQrId : '';
     let razorpayQrImageUrl = '';
-    const rzp = getRazorpayConfig();
-    if (rzp.configured && !razorpayQrId) {
+    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
+    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    if (razorpayKeyId && razorpayKeySecret && !razorpayQrId) {
       try {
-        const authHeader = Buffer.from(`${rzp.keyId}:${rzp.keySecret}`).toString('base64');
+        const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
         const closeBy = Math.floor(Date.now() / 1000) + 24 * 60 * 60;
         const qrRes = await fetch('https://api.razorpay.com/v1/payments/qr_codes', {
           method: 'POST',
@@ -2753,33 +2224,19 @@ async function startServer() {
       }
     }
 
-    try {
-      await getAdminDb().doc(`fee_records/${feeId}`).update({
-        status: 'payment_initiated',
-        paymentMethod: razorpayQrId ? 'razorpay_qr' : 'upi_qr',
-        paymentQrPayload: upiUri.slice(0, 1200),
-        ...(razorpayQrId ? { razorpayQrId } : {}),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-    } catch {
-      const commitFields: Record<string, unknown> = {
-        status: { stringValue: 'payment_initiated' },
-        paymentMethod: { stringValue: razorpayQrId ? 'razorpay_qr' : 'upi_qr' },
-        paymentQrPayload: { stringValue: upiUri.slice(0, 1200) },
-      };
-      const maskPaths = ['status', 'paymentMethod', 'paymentQrPayload', 'updatedAt'];
-      if (razorpayQrId) {
-        commitFields.razorpayQrId = { stringValue: razorpayQrId };
-        maskPaths.push('razorpayQrId');
-      }
-      await firestoreCommitUpdateWithServerTime(
-        `fee_records/${encodeURIComponent(feeId)}`,
-        idToken,
-        commitFields,
-        maskPaths,
-        ['updatedAt']
-      ).catch(() => {});
+    const nowIso = new Date().toISOString();
+    const patchFields: Record<string, unknown> = {
+      status: { stringValue: 'payment_initiated' },
+      paymentMethod: { stringValue: razorpayQrId ? 'razorpay_qr' : 'upi_qr' },
+      paymentQrPayload: { stringValue: upiUri.slice(0, 1200) },
+      updatedAt: { timestampValue: nowIso },
+    };
+    const maskPaths = ['status', 'paymentMethod', 'paymentQrPayload', 'updatedAt'];
+    if (razorpayQrId) {
+      patchFields.razorpayQrId = { stringValue: razorpayQrId };
+      maskPaths.push('razorpayQrId');
     }
+    await firestorePatchDoc(`fee_records/${encodeURIComponent(feeId)}`, idToken, patchFields, maskPaths).catch(() => {});
 
     res.json({
       feeId,
@@ -2793,10 +2250,10 @@ async function startServer() {
     });
   });
 
-  // 4c. Razorpay Webhook Verification & Server Firestore Settlement (HMAC-SHA256 using rawBody)
-  app.post('/api/razorpay/webhook', async (req: Request, res: Response) => {
-    const rzp = getRazorpayConfig();
-    if (!rzp.webhookSecret) {
+  // 4c. Razorpay Webhook Verification (HMAC-SHA256 using rawBody)
+  app.post('/api/razorpay/webhook', (req: Request, res: Response) => {
+    const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET?.trim();
+    if (!webhookSecret) {
       res.status(412).json({
         code: 'failed-precondition',
         error: 'INTEGRATION_NOT_CONFIGURED: RAZORPAY_WEBHOOK_SECRET must be set.',
@@ -2812,7 +2269,7 @@ async function startServer() {
     }
 
     const expectedSig = crypto
-      .createHmac('sha256', rzp.webhookSecret)
+      .createHmac('sha256', webhookSecret)
       .update(rawBody)
       .digest('hex');
     const sigBuf = Buffer.from(signature.toLowerCase(), 'utf8');
@@ -2831,15 +2288,6 @@ async function startServer() {
             order_id?: string;
             amount?: number;
             status?: string;
-            error_code?: string;
-            error_description?: string;
-            notes?: { feeId?: string };
-          };
-        };
-        order?: {
-          entity?: {
-            id?: string;
-            amount_paid?: number;
             notes?: { feeId?: string };
           };
         };
@@ -2853,14 +2301,10 @@ async function startServer() {
     };
 
     const paymentEntity = body.payload?.payment?.entity;
-    const orderEntity = body.payload?.order?.entity;
     const qrEntity = body.payload?.qr_code?.entity;
-    const feeId = String(
-      paymentEntity?.notes?.feeId || orderEntity?.notes?.feeId || qrEntity?.notes?.feeId || ''
-    ).trim();
-
+    const feeId = String(paymentEntity?.notes?.feeId || qrEntity?.notes?.feeId || '').trim();
     if (
-      (body.event === 'payment.captured' || body.event === 'order.paid' || body.event === 'qr_code.credited') &&
+      (body.event === 'payment.captured' || body.event === 'qr_code.credited') &&
       feeId &&
       SAFE_ID_REGEX.test(feeId) &&
       paymentEntity?.id
@@ -2868,44 +2312,18 @@ async function startServer() {
       razorpayWebhookCache.set(feeId, {
         feeId,
         paymentId: String(paymentEntity.id),
-        orderId: paymentEntity.order_id
-          ? String(paymentEntity.order_id)
-          : orderEntity?.id
-            ? String(orderEntity.id)
-            : undefined,
+        orderId: paymentEntity.order_id ? String(paymentEntity.order_id) : undefined,
         qrId: qrEntity?.id ? String(qrEntity.id) : undefined,
-        amountPaise: Number(paymentEntity.amount || orderEntity?.amount_paid || 0),
+        amountPaise: Number(paymentEntity.amount || 0),
         status: String(paymentEntity.status || 'captured'),
         capturedAtIso: new Date().toISOString(),
       });
-
-      const method = body.event === 'qr_code.credited' || qrEntity?.id ? 'razorpay_qr' : 'razorpay';
-      await settleVerifiedFeeInFirestore({
-        feeId,
-        razorpayPaymentId: String(paymentEntity.id),
-        razorpayOrderId: paymentEntity.order_id
-          ? String(paymentEntity.order_id)
-          : orderEntity?.id
-            ? String(orderEntity.id)
-            : undefined,
-        paymentMethod: method,
-      }).catch((err) => {
-        console.error('[Razorpay Webhook Settlement Error]', err);
-      });
-    } else if (body.event === 'payment.failed') {
-      await recordRazorpayFailureInFirestore({
-        feeId: feeId && SAFE_ID_REGEX.test(feeId) ? feeId : undefined,
-        orderId: paymentEntity?.order_id ? String(paymentEntity.order_id) : undefined,
-        paymentId: paymentEntity?.id ? String(paymentEntity.id) : undefined,
-        code: paymentEntity?.error_code,
-        reason: paymentEntity?.error_description || 'Razorpay webhook reported payment.failed',
-      });
     }
 
-    res.json({ received: true, event: body.event || 'unknown' });
+    res.json({ received: true });
   });
 
-  // 4d. Payment Verification & Status Check (polls Firestore + Webhook Cache + Razorpay Orders/QR API)
+  // 4d. Payment Verification & Status Check (polls Firestore + Webhook Cache + Razorpay QR API)
   app.get('/api/payments/status/:feeId', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
     const feeId = String(req.params.feeId || '').trim();
     if (!feeId || !SAFE_ID_REGEX.test(feeId)) {
@@ -2938,7 +2356,6 @@ async function startServer() {
       res.json({
         feeId,
         paid: true,
-        serverSettled: true,
         status: fee.status,
         receiptNumber: fee.receiptNumber || '',
         transactionId: fee.transactionId || fee.razorpayPaymentId || fee.upiTransactionRef || '',
@@ -2950,50 +2367,17 @@ async function startServer() {
       Math.max(0, Number(fee.totalAmountInr || 0) - Number(fee.paidAmountInr || 0)) * 100
     );
     let verifiedPaymentId = '';
-    let verifiedOrderId = typeof fee.razorpayOrderId === 'string' ? fee.razorpayOrderId : '';
-    let usedQr = false;
-
     const cached = razorpayWebhookCache.get(feeId);
     if (cached && cached.amountPaise >= expectedDuePaise) {
       verifiedPaymentId = cached.paymentId;
-      if (cached.orderId) verifiedOrderId = cached.orderId;
-      if (cached.qrId) usedQr = true;
     }
 
-    const rzp = getRazorpayConfig();
+    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
+    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
     const qrId = typeof fee.razorpayQrId === 'string' ? fee.razorpayQrId : '';
-    if (!verifiedPaymentId && rzp.configured && verifiedOrderId) {
+    if (!verifiedPaymentId && qrId && razorpayKeyId && razorpayKeySecret) {
       try {
-        const authHeader = Buffer.from(`${rzp.keyId}:${rzp.keySecret}`).toString('base64');
-        const orderPayRes = await fetch(
-          `https://api.razorpay.com/v1/orders/${encodeURIComponent(verifiedOrderId)}/payments`,
-          {
-            headers: { Authorization: `Basic ${authHeader}` },
-            signal: AbortSignal.timeout(12000),
-          }
-        );
-        if (orderPayRes.ok) {
-          const orderPayJson = (await orderPayRes.json()) as {
-            items?: Array<{ id?: string; amount?: number; status?: string; currency?: string }>;
-          };
-          const captured = (orderPayJson.items || []).find(
-            (p) =>
-              p.status === 'captured' &&
-              (!p.currency || p.currency === 'INR') &&
-              Number(p.amount || 0) >= expectedDuePaise
-          );
-          if (captured?.id) {
-            verifiedPaymentId = captured.id;
-          }
-        }
-      } catch {
-        // Ignore transient Razorpay fetch issues
-      }
-    }
-
-    if (!verifiedPaymentId && qrId && rzp.configured) {
-      try {
-        const authHeader = Buffer.from(`${rzp.keyId}:${rzp.keySecret}`).toString('base64');
+        const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
         const qrPayRes = await fetch(
           `https://api.razorpay.com/v1/payments/qr_codes/${encodeURIComponent(qrId)}/payments`,
           {
@@ -3007,13 +2391,12 @@ async function startServer() {
           };
           const captured = (qrPayJson.items || []).find(
             (p) =>
-              p.status === 'captured' &&
+              ['captured', 'authorized'].includes(String(p.status || '')) &&
               (!p.currency || p.currency === 'INR') &&
               Number(p.amount || 0) >= expectedDuePaise
           );
           if (captured?.id) {
             verifiedPaymentId = captured.id;
-            usedQr = true;
           }
         }
       } catch {
@@ -3022,24 +2405,55 @@ async function startServer() {
     }
 
     if (verifiedPaymentId) {
-      const settlement = await settleVerifiedFeeInFirestore({
-        feeId,
-        razorpayOrderId: verifiedOrderId || undefined,
-        razorpayPaymentId: verifiedPaymentId,
-        paymentMethod: usedQr || qrId ? 'razorpay_qr' : 'razorpay',
-        callerUser: user,
-        idToken,
-        feeHint: fee,
-      });
+      const receiptNumber = String(fee.receiptNumber || `DQA-RCPT-${Date.now().toString().slice(-6)}`);
+      let serverSettled = false;
+      if (callerIsAdmin) {
+        const nowIso = new Date().toISOString();
+        const patchRes = await firestorePatchDoc(
+          `fee_records/${encodeURIComponent(feeId)}`,
+          idToken,
+          {
+            paidAmountInr: { doubleValue: Number(fee.totalAmountInr || 0) },
+            status: { stringValue: 'paid' },
+            paymentMethod: { stringValue: qrId ? 'razorpay_qr' : 'razorpay' },
+            razorpayPaymentId: { stringValue: verifiedPaymentId },
+            transactionId: { stringValue: verifiedPaymentId },
+            receiptNumber: { stringValue: receiptNumber },
+            paidAt: { timestampValue: nowIso },
+            updatedAt: { timestampValue: nowIso },
+          },
+          [
+            'paidAmountInr',
+            'status',
+            'paymentMethod',
+            'razorpayPaymentId',
+            'transactionId',
+            'receiptNumber',
+            'paidAt',
+            'updatedAt',
+          ]
+        );
+        serverSettled = patchRes.ok;
+        if (serverSettled && fee.feeType === 'admission' && typeof fee.admissionId === 'string' && SAFE_ID_REGEX.test(fee.admissionId)) {
+          await firestorePatchDoc(
+            `admissions/${encodeURIComponent(fee.admissionId)}`,
+            idToken,
+            {
+              admissionFeeStatus: { stringValue: 'paid' },
+              updatedAt: { timestampValue: nowIso },
+            },
+            ['admissionFeeStatus', 'updatedAt']
+          ).catch(() => {});
+        }
+      }
       res.json({
         feeId,
-        paid: settlement.serverSettled,
+        paid: true,
         verifiedViaRazorpay: true,
-        status: settlement.serverSettled ? 'paid' : String(fee.status || 'payment_initiated'),
+        status: serverSettled ? 'paid' : String(fee.status || 'payment_initiated'),
         paymentId: verifiedPaymentId,
-        receiptNumber: settlement.receiptNumber,
-        transactionId: verifiedPaymentId,
-        serverSettled: settlement.serverSettled,
+        receiptNumber,
+        serverSettled,
       });
       return;
     }
@@ -3047,7 +2461,6 @@ async function startServer() {
     res.json({
       feeId,
       paid: false,
-      serverSettled: false,
       status: String(fee.status || 'pending'),
     });
   });
@@ -3098,90 +2511,57 @@ async function startServer() {
     }
 
     const nowIso = new Date().toISOString();
-    const studentEmail = typeof adm.email === 'string' ? adm.email.trim().toLowerCase() : '';
-    let activatedViaAdmin = false;
-
-    try {
-      const adminDb = getAdminDb();
-      await adminDb.doc(`admissions/${admissionId}`).update({
-        studentActivated: true,
-        activatedAt: FieldValue.serverTimestamp(),
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      let placeholderUid = '';
-      if (studentEmail) {
-        const provRef = adminDb.doc(`provisioned_accounts/${studentEmail}`);
-        const provSnap = await provRef.get();
-        if (provSnap.exists) {
-          const pData = provSnap.data() || {};
-          if (typeof pData.placeholderStudentUid === 'string') {
-            placeholderUid = pData.placeholderStudentUid;
-          }
-          await provRef.update({
-            studentActivated: true,
-            activatedAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          }).catch(() => {});
-        }
-      }
-      const targetUid =
-        (studentUid && SAFE_ID_REGEX.test(studentUid) ? studentUid : '') ||
-        (placeholderUid && SAFE_ID_REGEX.test(placeholderUid) ? placeholderUid : '');
-      if (targetUid) {
-        await adminDb.doc(`users/${targetUid}`).update({
-          studentActivated: true,
-          activatedAt: FieldValue.serverTimestamp(),
-          updatedAt: FieldValue.serverTimestamp(),
-        }).catch(() => {});
-      }
-      activatedViaAdmin = true;
-    } catch {
-      activatedViaAdmin = false;
+    const admPatch = await firestorePatchDoc(
+      `admissions/${encodeURIComponent(admissionId)}`,
+      idToken,
+      {
+        studentActivated: { booleanValue: true },
+        activatedAt: { timestampValue: nowIso },
+        updatedAt: { timestampValue: nowIso },
+      },
+      ['studentActivated', 'activatedAt', 'updatedAt']
+    );
+    if (!admPatch.ok) {
+      res.status(403).json({ error: 'Admission activation was rejected by security rules.' });
+      return;
     }
 
-    if (!activatedViaAdmin) {
-      const admCommit = await firestoreCommitUpdateWithServerTime(
-        `admissions/${encodeURIComponent(admissionId)}`,
-        idToken,
-        { studentActivated: { booleanValue: true } },
-        ['studentActivated', 'activatedAt', 'updatedAt'],
-        ['activatedAt', 'updatedAt']
-      );
-      if (!admCommit.ok) {
-        res.status(403).json({ error: 'Admission activation was rejected by security rules.' });
-        return;
-      }
-
-      let placeholderUid = '';
-      if (studentEmail) {
-        const provPath = `provisioned_accounts/${encodeURIComponent(studentEmail)}`;
-        const provSnap = await firestoreGetDoc(provPath, idToken);
-        if (provSnap.exists) {
-          if (typeof provSnap.data?.placeholderStudentUid === 'string') {
-            placeholderUid = provSnap.data.placeholderStudentUid;
-          }
-          await firestoreCommitUpdateWithServerTime(
-            provPath,
-            idToken,
-            { studentActivated: { booleanValue: true } },
-            ['studentActivated', 'activatedAt', 'updatedAt'],
-            ['activatedAt', 'updatedAt']
-          ).catch(() => {});
+    const studentEmail = typeof adm.email === 'string' ? adm.email.trim().toLowerCase() : '';
+    let placeholderUid = '';
+    if (studentEmail) {
+      const provPath = `provisioned_accounts/${encodeURIComponent(studentEmail)}`;
+      const provSnap = await firestoreGetDoc(provPath, idToken);
+      if (provSnap.exists) {
+        if (typeof provSnap.data?.placeholderStudentUid === 'string') {
+          placeholderUid = provSnap.data.placeholderStudentUid;
         }
-      }
-
-      const targetUid =
-        (studentUid && SAFE_ID_REGEX.test(studentUid) ? studentUid : '') ||
-        (placeholderUid && SAFE_ID_REGEX.test(placeholderUid) ? placeholderUid : '');
-      if (targetUid) {
-        await firestoreCommitUpdateWithServerTime(
-          `users/${encodeURIComponent(targetUid)}`,
+        await firestorePatchDoc(
+          provPath,
           idToken,
-          { studentActivated: { booleanValue: true } },
-          ['studentActivated', 'activatedAt', 'updatedAt'],
-          ['activatedAt', 'updatedAt']
+          {
+            studentActivated: { booleanValue: true },
+            activatedAt: { timestampValue: nowIso },
+            updatedAt: { timestampValue: nowIso },
+          },
+          ['studentActivated', 'activatedAt', 'updatedAt']
         ).catch(() => {});
       }
+    }
+
+    const targetUid =
+      (studentUid && SAFE_ID_REGEX.test(studentUid) ? studentUid : '') ||
+      (placeholderUid && SAFE_ID_REGEX.test(placeholderUid) ? placeholderUid : '');
+    if (targetUid) {
+      await firestorePatchDoc(
+        `users/${encodeURIComponent(targetUid)}`,
+        idToken,
+        {
+          studentActivated: { booleanValue: true },
+          activatedAt: { timestampValue: nowIso },
+          updatedAt: { timestampValue: nowIso },
+        },
+        ['studentActivated', 'activatedAt', 'updatedAt']
+      ).catch(() => {});
     }
 
     res.json({
@@ -3198,65 +2578,42 @@ async function startServer() {
 
   app.get('/.well-known/assetlinks.json', (_req: Request, res: Response) => {
     const assetLinksPath = path.resolve(appRootDir, 'public/.well-known/assetlinks.json');
-    let fingerprints = [
-      '5E:99:CF:29:00:98:DC:E7:57:90:97:B2:C7:43:6F:32:D0:AF:D7:20:20:F0:BA:BC:B5:00:C8:A9:AB:24:6B:D3',
-    ];
+    let entries: Array<{
+      relation: string[];
+      target: { namespace: string; package_name: string; sha256_cert_fingerprints: string[] };
+    }> = [];
     try {
       if (fs.existsSync(assetLinksPath)) {
-        const parsed = JSON.parse(fs.readFileSync(assetLinksPath, 'utf8')) as Array<{
-          target?: { sha256_cert_fingerprints?: string[] };
-        }>;
-        const fromFile = parsed?.[0]?.target?.sha256_cert_fingerprints;
-        if (Array.isArray(fromFile) && fromFile.length > 0) {
-          fingerprints = fromFile;
-        }
+        entries = JSON.parse(fs.readFileSync(assetLinksPath, 'utf8'));
       }
     } catch {
-      // keep default fingerprint
+      entries = [];
     }
-    const extraFingerprints = (process.env.DQA_ASSETLINKS_SHA256 || '')
+    const extraSha = (process.env.DQA_ASSETLINKS_SHA256 || '')
       .split(',')
-      .map((s) => s.trim())
-      .filter((s) => /^[0-9A-Fa-f:]{95}$/.test(s));
-    const mergedFingerprints = Array.from(new Set([...fingerprints, ...extraFingerprints]));
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => /^[0-9A-F:]{95}$/.test(s));
+    if (extraSha.length > 0) {
+      if (entries.length === 0) {
+        entries.push({
+          relation: ['delegate_permission/common.handle_all_urls'],
+          target: {
+            namespace: 'android_app',
+            package_name: 'com.darulquranacademy.parent',
+            sha256_cert_fingerprints: extraSha,
+          },
+        });
+      } else {
+        const merged = new Set([
+          ...(entries[0]?.target?.sha256_cert_fingerprints || []),
+          ...extraSha,
+        ]);
+        entries[0].target.sha256_cert_fingerprints = Array.from(merged);
+      }
+    }
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=300');
-    res.json([
-      {
-        relation: ['delegate_permission/common.handle_all_urls'],
-        target: {
-          namespace: 'android_app',
-          package_name: 'com.darulquranacademy.parent',
-          sha256_cert_fingerprints: mergedFingerprints,
-        },
-      },
-    ]);
-  });
-
-  app.get('/downloads/:file', (req: Request, res: Response) => {
-    const fileName = String(req.params.file || '');
-    if (!/^[a-zA-Z0-9._-]{4,80}\.(apk|aab)$/.test(fileName)) {
-      res.status(404).json({ error: 'Download artifact not found.' });
-      return;
-    }
-    const downloadsDir = path.resolve(appRootDir, 'public/downloads');
-    const distDownloadsDir = path.resolve(appRootDir, 'dist/downloads');
-    const candidate = fs.existsSync(path.resolve(downloadsDir, fileName))
-      ? path.resolve(downloadsDir, fileName)
-      : path.resolve(distDownloadsDir, fileName);
-    if (
-      (!candidate.startsWith(downloadsDir + path.sep) && !candidate.startsWith(distDownloadsDir + path.sep)) ||
-      !fs.existsSync(candidate)
-    ) {
-      res.status(404).json({ error: 'Android package has not been generated yet.' });
-      return;
-    }
-    res.setHeader(
-      'Content-Type',
-      fileName.endsWith('.apk') ? 'application/vnd.android.package-archive' : 'application/octet-stream'
-    );
-    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
-    res.sendFile(candidate);
+    res.status(200).json(entries);
   });
 
   const zoomDistDir = path.resolve(appRootDir, 'node_modules/@zoom/meetingsdk/dist');
@@ -3275,6 +2632,35 @@ async function startServer() {
     process.env.NODE_ENV === 'production' ||
     (process.env.npm_lifecycle_event === 'start' && fs.existsSync(distIndex)) ||
     (!isDevProcess && fs.existsSync(distIndex));
+
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.path.endsWith('.webmanifest')) {
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    } else if (req.path.endsWith('.apk')) {
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    } else if (req.path.endsWith('.aab')) {
+      res.setHeader('Content-Type', 'application/octet-stream');
+    }
+    next();
+  });
+
+  const applyParentHtmlOverrides = (html: string): string => {
+    let out = html
+      .replace(
+        /<meta name="apple-mobile-web-app-title" content="Darul Quran"\s*\/?>/i,
+        '<meta name="apple-mobile-web-app-title" content="Darul Quran" />'
+      )
+      .replace(
+        /<title>[\s\S]*?<\/title>/i,
+        '<title>Darul Quran</title>'
+      );
+    if (/href="\/manifest\.webmanifest"/i.test(out)) {
+      out = out.replace(/href="\/manifest\.webmanifest"/gi, 'href="/parent-manifest.webmanifest"');
+    } else if (!/rel="manifest"/i.test(out)) {
+      out = out.replace(/<\/head>/i, '  <link rel="manifest" href="/parent-manifest.webmanifest" />\n  </head>');
+    }
+    return out;
+  };
 
   if (!isProdRuntime) {
     if (process.env.DISABLE_HMR === undefined) {
@@ -3312,11 +2698,38 @@ async function startServer() {
       });
     }
 
+    app.get(['/parent', '/parent/*'], async (req: Request, res: Response, next: NextFunction) => {
+      if (!(req.headers.accept || '').includes('text/html')) {
+        next();
+        return;
+      }
+      try {
+        const indexHtmlPath = path.resolve(appRootDir, 'index.html');
+        const rawHtml = fs.readFileSync(indexHtmlPath, 'utf8');
+        const transformedHtml = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(applyParentHtmlOverrides(transformedHtml));
+      } catch {
+        next();
+      }
+    });
+
     app.use(vite.middlewares);
   } else {
     if (fs.existsSync(distDir)) {
       app.use(express.static(distDir));
     }
+    app.get(['/parent', '/parent/*'], (_req: Request, res: Response) => {
+      if (!fs.existsSync(distIndex)) {
+        res.status(503).send('Application build artifacts (dist/index.html) are not available yet.');
+        return;
+      }
+      try {
+        const rawHtml = fs.readFileSync(distIndex, 'utf8');
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(applyParentHtmlOverrides(rawHtml));
+      } catch {
+        res.sendFile(distIndex);
+      }
+    });
     app.get('*', (req: Request, res: Response) => {
       if (req.path.startsWith('/api/')) {
         res.status(404).json({ error: 'API route not found.' });

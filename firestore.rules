@@ -407,7 +407,7 @@ service cloud.firestore {
         data.totalAmountInr is number && data.totalAmountInr >= 0 && data.totalAmountInr <= 500000 &&
         data.paidAmountInr is number && data.paidAmountInr >= 0 && data.paidAmountInr <= 500000 &&
         data.status in ['pending', 'payment_initiated', 'paid', 'verified', 'rejected', 'refunded', 'unpaid', 'partial', 'overdue'] &&
-        (!('paymentMethod' in data) || data.paymentMethod in ['', 'razorpay', 'upi_qr', 'razorpay_qr', 'cash']) &&
+        (!('paymentMethod' in data) || data.paymentMethod in ['', 'razorpay', 'upi_qr', 'razorpay_qr', 'cash', 'demo_simulated']) &&
         (!('razorpayQrId' in data) || isBoundedStr(data.razorpayQrId, 0, 128)) &&
         (!('transactionId' in data) || isBoundedStr(data.transactionId, 0, 160)) &&
         (!('upiTransactionRef' in data) || isBoundedStr(data.upiTransactionRef, 0, 160)) &&
@@ -425,6 +425,36 @@ service cloud.firestore {
         isBoundedStr(data.studentName, 1, 120) &&
         isBoundedStr(data.courseTitle, 2, 160) &&
         data.status in ['active', 'revoked'];
+    }
+
+    function isValidUploadedFile(data, fileId) {
+      return data.keys().hasAll(['id', 'storedFileId', 'fileName', 'scope', 'mimeType', 'ext', 'sizeBytes', 'chunkCount', 'createdAt']) &&
+        data.keys().hasOnly([
+          'id', 'storedFileId', 'fileName', 'scope', 'mimeType', 'ext',
+          'sizeBytes', 'chunkCount', 'inlineBase64', 'uploaderUid', 'createdAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == fileId &&
+        isBoundedStr(data.storedFileId, 4, 128) &&
+        isBoundedStr(data.fileName, 1, 180) &&
+        data.scope in ['admissions', 'academy', 'submissions', 'avatars'] &&
+        isBoundedStr(data.mimeType, 3, 120) &&
+        isBoundedStr(data.ext, 2, 12) &&
+        data.sizeBytes is number && data.sizeBytes >= 1 && data.sizeBytes <= 12582912 &&
+        data.chunkCount is number && data.chunkCount >= 1 && data.chunkCount <= 24 &&
+        (!('inlineBase64' in data) || isBoundedStr(data.inlineBase64, 1, 850000)) &&
+        (!('uploaderUid' in data) || isValidId(data.uploaderUid)) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidUploadedFileChunk(data, fileId) {
+      return data.keys().hasAll(['fileId', 'index', 'dataBase64', 'createdAt']) &&
+        data.keys().hasOnly(['fileId', 'index', 'dataBase64', 'createdAt']) &&
+        isValidId(data.fileId) &&
+        data.fileId == fileId &&
+        data.index is number && data.index >= 0 && data.index < 24 &&
+        isBoundedStr(data.dataBase64, 1, 850000) &&
+        data.createdAt is timestamp;
     }
 
     // --- Collection Rules ---
@@ -1161,6 +1191,48 @@ service cloud.firestore {
       allow list: if isAdmin() || (isSignedIn() && existing().uid == request.auth.uid);
       allow create, update: if isValidId(uid) && (isOwner(uid) || isAdmin()) && incoming().uid == uid && incoming().updatedAt == request.time;
       allow delete: if isValidId(uid) && isAdmin();
+    }
+
+    // 11. Admin-Only Demo Test Environment Credentials
+    match /demo_test_credentials/{docId} {
+      allow get, list, create, update, delete: if isValidId(docId) && isAdmin();
+    }
+
+    // 12. Persistent Uploaded Files & Chunks (Cross-container durable media/document storage)
+    match /uploaded_files/{fileId} {
+      allow get: if isValidId(fileId);
+      allow list: if isAdmin();
+      allow create: if isValidId(fileId) &&
+        isValidUploadedFile(incoming(), fileId) &&
+        incoming().createdAt == request.time && (
+          isAdmin() || (
+            isSignedIn() &&
+            (!('uploaderUid' in incoming()) || incoming().uploaderUid == request.auth.uid)
+          ) || (
+            !isSignedIn() &&
+            incoming().scope == 'admissions' &&
+            !('uploaderUid' in incoming())
+          )
+        );
+      allow update, delete: if isValidId(fileId) && isAdmin();
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(fileId) && isValidId(chunkId) &&
+          exists(/databases/$(database)/documents/uploaded_files/$(fileId));
+        allow list: if isAdmin();
+        allow create: if isValidId(fileId) && isValidId(chunkId) &&
+          isValidUploadedFileChunk(incoming(), fileId) &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/uploaded_files/$(fileId)) && (
+            isAdmin() ||
+            get(/databases/$(database)/documents/uploaded_files/$(fileId)).data.scope == 'admissions' || (
+              isSignedIn() &&
+              'uploaderUid' in get(/databases/$(database)/documents/uploaded_files/$(fileId)).data &&
+              get(/databases/$(database)/documents/uploaded_files/$(fileId)).data.uploaderUid == request.auth.uid
+            )
+          );
+        allow update, delete: if isValidId(fileId) && isValidId(chunkId) && isAdmin();
+      }
     }
   }
 }

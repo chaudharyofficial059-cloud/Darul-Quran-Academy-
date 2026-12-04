@@ -48,6 +48,9 @@ import {
   BOOTSTRAP_ADMIN_EMAIL,
   CertificateRecord,
   DEFAULT_FEE_SETTINGS,
+  DEMO_FEE_SCHEDULE,
+  DemoCredentialAccount,
+  DemoEnvironmentRecord,
   ExamResult,
   ExpenseRecord,
   FeeRecord,
@@ -918,44 +921,310 @@ export function isSafeAcademyUrl(url?: string | null): boolean {
   const trimmed = url.trim();
   if (/^https:\/\//i.test(trimmed)) return true;
   if (/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\//i.test(trimmed)) return true;
-  if (/^\/api\/uploads\/[a-zA-Z0-9_-]{8,96}\.[a-z0-9]{2,5}$/.test(trimmed)) return true;
+  if (/^\/api\/uploads\/[a-zA-Z0-9_-]{8,120}\.[a-z0-9]{2,5}$/.test(trimmed)) return true;
   return false;
 }
 
-async function compressImageIfNeeded(file: File): Promise<File> {
-  if (!file.type.startsWith('image/') || file.type === 'image/gif' || file.size <= 450 * 1024) {
-    return file;
-  }
-  if (typeof document === 'undefined' || typeof createImageBitmap !== 'function') {
-    return file;
-  }
+async function detectMimeFromMagicBytes(fileOrBlob: Blob): Promise<string | null> {
   try {
-    const bitmap = await createImageBitmap(file);
-    const maxDim = 1600;
-    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-    const targetW = Math.max(1, Math.round(bitmap.width * scale));
-    const targetH = Math.max(1, Math.round(bitmap.height * scale));
+    const headerBuf = await fileOrBlob.slice(0, 16).arrayBuffer();
+    const b = new Uint8Array(headerBuf);
+    if (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+    if (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+    if (b.length >= 4 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) return 'image/gif';
+    if (
+      b.length >= 12 &&
+      b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 &&
+      b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50
+    ) {
+      return 'image/webp';
+    }
+    if (b.length >= 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return 'application/pdf';
+    if (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04) {
+      return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+    }
+    if (b.length >= 12 && b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) {
+      const brand = String.fromCharCode(b[8], b[9], b[10], b[11]).toLowerCase();
+      if (['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand)) return 'image/heic';
+    }
+  } catch {
+    // ignore slice errors
+  }
+  return null;
+}
+
+async function decodeImageForCanvas(file: File): Promise<{ width: number; height: number; draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void; release: () => void } | null> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      return {
+        width: bitmap.width,
+        height: bitmap.height,
+        draw: (ctx, w, h) => ctx.drawImage(bitmap, 0, 0, w, h),
+        release: () => bitmap.close(),
+      };
+    } catch {
+      // fall through to HTMLImageElement fallback
+    }
+  }
+  if (typeof Image !== 'undefined' && typeof URL !== 'undefined') {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error('Image decode failed'));
+        el.src = objectUrl;
+      });
+      return {
+        width: img.naturalWidth || img.width,
+        height: img.naturalHeight || img.height,
+        draw: (ctx, w, h) => ctx.drawImage(img, 0, 0, w, h),
+        release: () => URL.revokeObjectURL(objectUrl),
+      };
+    } catch {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+  return null;
+}
+
+async function compressImageIfNeeded(file: File): Promise<File> {
+  const detectedMime = (!file.type || file.type === 'application/octet-stream')
+    ? (await detectMimeFromMagicBytes(file)) || ''
+    : file.type;
+  const effectiveType = (detectedMime || file.type || '').toLowerCase();
+  const isImageByName = /\.(jpg|jpeg|png|webp|heic|heif|avif|bmp|jfif|gif|tiff?)$/i.test(file.name);
+  const isImage = effectiveType.startsWith('image/') || isImageByName;
+
+  if (!isImage || effectiveType === 'image/gif') {
+    if (detectedMime && !file.type) {
+      return new File([file], file.name, { type: detectedMime });
+    }
+    return file;
+  }
+
+  const isWebSafeImage = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(effectiveType) ||
+    /\.(jpg|jpeg|png|webp)$/i.test(file.name);
+
+  if (isWebSafeImage && file.size <= 300 * 1024) {
+    if (detectedMime && !file.type) {
+      const nextName = /\.[a-z0-9]{2,5}$/i.test(file.name)
+        ? file.name
+        : `${file.name}${UPLOAD_MIME_TO_EXT[detectedMime] || '.jpg'}`;
+      return new File([file], nextName, { type: detectedMime });
+    }
+    return file;
+  }
+
+  if (typeof document === 'undefined') {
+    return file;
+  }
+
+  try {
+    const decoded = await decodeImageForCanvas(file);
+    if (!decoded) {
+      return detectedMime && !file.type ? new File([file], file.name, { type: detectedMime }) : file;
+    }
+    const maxDim = 1400;
+    const scale = Math.min(1, maxDim / Math.max(decoded.width || 1, decoded.height || 1));
+    const targetW = Math.max(1, Math.round(decoded.width * scale));
+    const targetH = Math.max(1, Math.round(decoded.height * scale));
     const canvas = document.createElement('canvas');
     canvas.width = targetW;
     canvas.height = targetH;
     const ctx = canvas.getContext('2d');
     if (!ctx) {
-      bitmap.close();
+      decoded.release();
       return file;
     }
-    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
-    bitmap.close();
+    decoded.draw(ctx, targetW, targetH);
+    decoded.release();
     const compressedBlob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, 'image/jpeg', 0.82)
+      canvas.toBlob(resolve, 'image/jpeg', 0.8)
     );
-    if (compressedBlob && compressedBlob.size > 0 && compressedBlob.size < file.size) {
-      const nextName = file.name.replace(/\.[a-zA-Z0-9]+$/, '') + '.jpg';
-      return new File([compressedBlob], nextName, { type: 'image/jpeg' });
+    if (compressedBlob && compressedBlob.size > 0 && (!isWebSafeImage || compressedBlob.size < file.size)) {
+      const baseName = file.name.replace(/\.[a-zA-Z0-9]+$/, '') || `photo_${Date.now()}`;
+      return new File([compressedBlob], `${baseName}.jpg`, { type: 'image/jpeg' });
     }
   } catch {
     // Fallback to original file if browser canvas fails
   }
+  if (detectedMime && !file.type) {
+    return new File([file], file.name, { type: detectedMime });
+  }
   return file;
+}
+
+let skipFirebaseStorageDuringSession = false;
+let firebaseStorageProbePromise: Promise<boolean> | null = null;
+
+async function isFirebaseStorageBucketAvailable(): Promise<boolean> {
+  if (skipFirebaseStorageDuringSession) return false;
+  if (firebaseStorageProbePromise) return firebaseStorageProbePromise;
+  const bucket = (storage.app.options as { storageBucket?: string }).storageBucket?.trim();
+  if (!bucket) {
+    skipFirebaseStorageDuringSession = true;
+    return false;
+  }
+  firebaseStorageProbePromise = (async () => {
+    try {
+      const res = await fetch(
+        `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(bucket)}/o?maxResults=1`,
+        { signal: AbortSignal.timeout(2500) }
+      );
+      if (res.status === 404) {
+        skipFirebaseStorageDuringSession = true;
+        return false;
+      }
+      return true;
+    } catch {
+      return true;
+    }
+  })();
+  return firebaseStorageProbePromise;
+}
+
+const UPLOAD_MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'image/heic': '.heic',
+  'image/heif': '.heif',
+  'application/pdf': '.pdf',
+  'application/msword': '.doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': '.docx',
+  'text/plain': '.txt',
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/aac': '.aac',
+  'audio/ogg': '.ogg',
+  'audio/webm': '.webm',
+  'video/webm': '.webm',
+  'video/mp4': '.mp4',
+  'video/quicktime': '.mov',
+};
+
+function resolveUploadExtension(fileName: string, mimeType: string): string {
+  const cleanMime = (mimeType || '').split(';')[0].trim().toLowerCase();
+  const match = fileName.toLowerCase().match(/\.[a-z0-9]{2,5}$/);
+  const extFromName = match ? match[0] : '';
+  const validExts = new Set(Object.values(UPLOAD_MIME_TO_EXT).concat(['.jpeg']));
+  if (extFromName && validExts.has(extFromName)) return extFromName;
+  if (UPLOAD_MIME_TO_EXT[cleanMime]) return UPLOAD_MIME_TO_EXT[cleanMime];
+  if (cleanMime.startsWith('image/')) return '.jpg';
+  return '.bin';
+}
+
+function generatePersistentFileId(storageFolderPath: string, fileName: string, mimeType: string): string {
+  const topScope = storageFolderPath.split('/')[0] || 'academy';
+  const ext = resolveUploadExtension(fileName, mimeType);
+  const randBytes = new Uint8Array(6);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(randBytes);
+  } else {
+    for (let i = 0; i < randBytes.length; i += 1) {
+      randBytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const randHex = Array.from(randBytes)
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `${topScope}_${Date.now()}_${randHex}${ext}`;
+}
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+async function persistUploadedFileToFirestore(input: {
+  storedFileId: string;
+  storageFolderPath: string;
+  fileOrBlob: Blob;
+  fileName: string;
+  mimeType: string;
+  onProgress?: (pct: number) => void;
+}): Promise<boolean> {
+  const { storedFileId, storageFolderPath, fileOrBlob, fileName, mimeType, onProgress } = input;
+  const maxFirestoreBytes = 12 * 1024 * 1024;
+  if (fileOrBlob.size <= 0 || fileOrBlob.size > maxFirestoreBytes) {
+    return false;
+  }
+  const topScope = storageFolderPath.split('/')[0] || 'academy';
+  if (!['admissions', 'academy', 'submissions', 'avatars'].includes(topScope)) {
+    return false;
+  }
+  if (topScope !== 'admissions' && !auth.currentUser) {
+    return false;
+  }
+
+  const docId = storedFileId.replace(/\./g, '_');
+  const ext = resolveUploadExtension(fileName, mimeType);
+  const cleanMime = (mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase() || 'application/octet-stream';
+  const cleanFileName = (fileName || storedFileId).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180) || storedFileId;
+  const arrayBuf = await fileOrBlob.arrayBuffer();
+  const bytes = new Uint8Array(arrayBuf);
+  const chunkByteLimit = 540 * 1024;
+  const totalChunks = Math.max(1, Math.ceil(bytes.length / chunkByteLimit));
+  const uploaderUid = auth.currentUser?.uid;
+
+  if (totalChunks === 1) {
+    const inlineBase64 = uint8ArrayToBase64(bytes);
+    await setDoc(doc(db, 'uploaded_files', docId), {
+      id: docId,
+      storedFileId,
+      fileName: cleanFileName,
+      scope: topScope,
+      mimeType: cleanMime.slice(0, 120),
+      ext: ext.slice(0, 12),
+      sizeBytes: bytes.length,
+      chunkCount: 1,
+      inlineBase64,
+      ...(uploaderUid ? { uploaderUid } : {}),
+      createdAt: serverTimestamp(),
+    });
+    onProgress?.(90);
+    return true;
+  }
+
+  await setDoc(doc(db, 'uploaded_files', docId), {
+    id: docId,
+    storedFileId,
+    fileName: cleanFileName,
+    scope: topScope,
+    mimeType: cleanMime.slice(0, 120),
+    ext: ext.slice(0, 12),
+    sizeBytes: bytes.length,
+    chunkCount: totalChunks,
+    ...(uploaderUid ? { uploaderUid } : {}),
+    createdAt: serverTimestamp(),
+  });
+
+  for (let idx = 0; idx < totalChunks; idx += 1) {
+    const start = idx * chunkByteLimit;
+    const end = Math.min(bytes.length, start + chunkByteLimit);
+    const dataBase64 = uint8ArrayToBase64(bytes.subarray(start, end));
+    await setDoc(doc(db, 'uploaded_files', docId, 'chunks', String(idx)), {
+      fileId: docId,
+      index: idx,
+      dataBase64,
+      createdAt: serverTimestamp(),
+    });
+    onProgress?.(Math.min(92, Math.round(((idx + 1) / totalChunks) * 90)));
+  }
+  return true;
 }
 
 async function uploadViaServerFallback(
@@ -966,8 +1235,52 @@ async function uploadViaServerFallback(
   onProgress?: (pct: number) => void,
   timeoutMs = 35000
 ): Promise<{ downloadUrl: string; storagePath: string; fileName: string; sizeBytes: number }> {
+  const detectedMime =
+    !mimeType || mimeType === 'application/octet-stream'
+      ? (await detectMimeFromMagicBytes(fileOrBlob)) || mimeType
+      : mimeType;
+  const resolvedMime = (detectedMime || 'application/octet-stream').split(';')[0].trim().toLowerCase() || 'application/octet-stream';
+  const storedFileId = generatePersistentFileId(storageFolderPath, fileName, resolvedMime);
+  const topScope = storageFolderPath.split('/')[0] || 'academy';
+  const safeFileName = (fileName || storedFileId).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180) || storedFileId;
+
+  let persistedToFirestore = false;
+  let firestoreError: unknown = null;
+  try {
+    persistedToFirestore = await persistUploadedFileToFirestore({
+      storedFileId,
+      storageFolderPath,
+      fileOrBlob,
+      fileName: safeFileName,
+      mimeType: resolvedMime,
+      onProgress,
+    });
+  } catch (fsErr) {
+    firestoreError = fsErr;
+    console.warn('Firestore persistent file write failed:', fsErr);
+    persistedToFirestore = false;
+  }
+
+  if (persistedToFirestore) {
+    const downloadUrl = `/api/uploads/${storedFileId}`;
+    // Warm server local cache without re-uploading bytes over mobile connection
+    void fetch(downloadUrl, { method: 'HEAD' }).catch(() => {});
+    onProgress?.(100);
+    return {
+      downloadUrl,
+      storagePath: `${storageFolderPath}/${storedFileId}`,
+      fileName: safeFileName,
+      sizeBytes: fileOrBlob.size,
+    };
+  }
+
+  if (topScope === 'admissions' && fileOrBlob.size <= 12 * 1024 * 1024) {
+    const detail = firestoreError instanceof Error ? firestoreError.message : 'Cloud database upload failed.';
+    throw new Error(`Could not save file permanently (${detail}). Please check internet connection and retry.`);
+  }
+
   const token = await auth.currentUser?.getIdToken().catch(() => undefined);
-  const url = `/api/uploads/academy?folder=${encodeURIComponent(storageFolderPath)}&filename=${encodeURIComponent(fileName)}`;
+  const url = `/api/uploads/academy?folder=${encodeURIComponent(storageFolderPath)}&filename=${encodeURIComponent(safeFileName)}&fileId=${encodeURIComponent(storedFileId)}`;
 
   return await new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -976,7 +1289,7 @@ async function uploadViaServerFallback(
     if (token) {
       xhr.setRequestHeader('Authorization', `Bearer ${token}`);
     }
-    xhr.setRequestHeader('Content-Type', mimeType || 'application/octet-stream');
+    xhr.setRequestHeader('Content-Type', resolvedMime);
 
     xhr.upload.onprogress = (event) => {
       if (onProgress && event.lengthComputable && event.total > 0) {
@@ -1016,8 +1329,8 @@ async function uploadViaServerFallback(
       onProgress?.(100);
       resolve({
         downloadUrl: json.downloadUrl,
-        storagePath: json.storagePath || `${storageFolderPath}/${fileName}`,
-        fileName: json.fileName || fileName,
+        storagePath: json.storagePath || `${storageFolderPath}/${storedFileId}`,
+        fileName: json.fileName || safeFileName,
         sizeBytes: json.sizeBytes || fileOrBlob.size,
       });
     };
@@ -1101,6 +1414,10 @@ export async function uploadAcademyFile(
   const serverTimeoutMs = isRecordingPath ? 120000 : 35000;
 
   try {
+    const storageReady = await isFirebaseStorageBucketAvailable();
+    if (!storageReady) {
+      throw new Error('STORAGE_SKIPPED');
+    }
     const downloadUrl = await uploadToFirebaseStorageWithTimeout(
       fullPath,
       preparedFile,
@@ -1110,6 +1427,7 @@ export async function uploadAcademyFile(
     );
     return { downloadUrl, storagePath: fullPath, fileName: safeName, sizeBytes: preparedFile.size };
   } catch (storageErr) {
+    skipFirebaseStorageDuringSession = true;
     try {
       const fallback = await uploadViaServerFallback(
         storageFolderPath,
@@ -1125,7 +1443,7 @@ export async function uploadAcademyFile(
       const storageMsg = storageErr instanceof Error ? storageErr.message : 'Firebase Storage unavailable';
       const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : 'Upload server error';
       throw new Error(
-        `Upload failed (${fallbackMsg}${storageMsg && storageMsg !== 'STORAGE_TIMEOUT' ? ` / ${storageMsg}` : ''}).`
+        `Upload failed (${fallbackMsg}${storageMsg && storageMsg !== 'STORAGE_TIMEOUT' && storageMsg !== 'STORAGE_SKIPPED' ? ` / ${storageMsg}` : ''}).`
       );
     }
   }
@@ -1151,9 +1469,14 @@ export async function uploadSessionRecordingBlob(
   const mime = (fileOrBlob.type || 'video/webm').split(';')[0].trim().toLowerCase() || 'video/webm';
 
   try {
+    const storageReady = await isFirebaseStorageBucketAvailable();
+    if (!storageReady) {
+      throw new Error('STORAGE_SKIPPED');
+    }
     const downloadUrl = await uploadToFirebaseStorageWithTimeout(fullPath, fileOrBlob, mime, onProgress, 15000);
     return { downloadUrl, storagePath: fullPath, fileName: safeName, sizeBytes: fileOrBlob.size };
   } catch (storageErr) {
+    skipFirebaseStorageDuringSession = true;
     try {
       const fallback = await uploadViaServerFallback(folder, fileOrBlob, safeName, mime, onProgress, 120000);
       onProgress?.(100);
@@ -1162,7 +1485,7 @@ export async function uploadSessionRecordingBlob(
       const storageMsg = storageErr instanceof Error ? storageErr.message : 'Firebase Storage unavailable';
       const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : 'Upload server error';
       throw new Error(
-        `Class recording upload failed (${fallbackMsg}${storageMsg && storageMsg !== 'STORAGE_TIMEOUT' ? ` / ${storageMsg}` : ''}).`
+        `Class recording upload failed (${fallbackMsg}${storageMsg && storageMsg !== 'STORAGE_TIMEOUT' && storageMsg !== 'STORAGE_SKIPPED' ? ` / ${storageMsg}` : ''}).`
       );
     }
   }
@@ -1192,9 +1515,14 @@ export async function uploadAudioBlob(
   const fullPath = `${storageFolderPath}/${fileName}`;
 
   try {
+    const storageReady = await isFirebaseStorageBucketAvailable();
+    if (!storageReady) {
+      throw new Error('STORAGE_SKIPPED');
+    }
     const downloadUrl = await uploadToFirebaseStorageWithTimeout(fullPath, blob, mime, undefined, 8000);
     return { downloadUrl, storagePath: fullPath };
   } catch (storageErr) {
+    skipFirebaseStorageDuringSession = true;
     try {
       const fallback = await uploadViaServerFallback(storageFolderPath, blob, fileName, mime);
       return { downloadUrl: fallback.downloadUrl, storagePath: fallback.storagePath };
@@ -1202,7 +1530,7 @@ export async function uploadAudioBlob(
       const storageMsg = storageErr instanceof Error ? storageErr.message : 'Firebase Storage unavailable';
       const fallbackMsg = fallbackErr instanceof Error ? fallbackErr.message : 'Upload server error';
       throw new Error(
-        `Audio upload failed (${fallbackMsg}${storageMsg && storageMsg !== 'STORAGE_TIMEOUT' ? ` / ${storageMsg}` : ''}).`
+        `Audio upload failed (${fallbackMsg}${storageMsg && storageMsg !== 'STORAGE_TIMEOUT' && storageMsg !== 'STORAGE_SKIPPED' ? ` / ${storageMsg}` : ''}).`
       );
     }
   }
@@ -1486,7 +1814,7 @@ export async function submitAdmissionApplication(
   const admissionFeeInr =
     typeof input.admissionFeeInr === 'number' && Number.isFinite(input.admissionFeeInr)
       ? Math.max(0, Math.min(100000, input.admissionFeeInr))
-      : Math.max(0, Math.min(100000, resolvedLiveSettings?.admissionFeeInr ?? DEFAULT_FEE_SETTINGS.admissionFeeInr));
+      : Math.max(0, Math.min(100000, resolvedLiveSettings?.admissionFeeInr ?? DEMO_FEE_SCHEDULE.admissionFeeInr));
 
   if (studentName.length < 2) {
     throw new Error('Student full name must be at least 2 characters.');
@@ -1684,6 +2012,33 @@ export async function resubmitCorrectionAdmission(input: {
   }
 }
 
+export async function adminUpdateAdmissionMedia(input: {
+  admin: MadrasaUser;
+  admission: AdmissionApplication;
+  photoUrl?: string;
+  documentUrl?: string;
+}): Promise<void> {
+  const { admin, admission, photoUrl, documentUrl } = input;
+  const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+  if (photoUrl !== undefined) patch.photoUrl = clampStr(photoUrl, 1200);
+  if (documentUrl !== undefined) patch.documentUrl = clampStr(documentUrl, 1200);
+  try {
+    await updateDoc(doc(db, 'admissions', admission.id), patch);
+    await logAuditEvent({
+      actorUid: admin.uid,
+      actorEmail: admin.email,
+      actorRole: admin.role,
+      action: 'ADMISSION_MEDIA_UPDATED',
+      targetType: 'admissions',
+      targetId: admission.id,
+      summary: `Updated uploaded ${photoUrl ? 'photo' : ''}${photoUrl && documentUrl ? ' & ' : ''}${documentUrl ? 'document' : ''} for ${admission.applicationNumber}`,
+    });
+  } catch (err) {
+    logFirestoreError(err, OperationType.UPDATE, `admissions/${admission.id}`);
+    throw err instanceof Error ? err : new Error('Unable to update admission photo/document.');
+  }
+}
+
 export async function lookupAdmissionStatus(applicationNumber: string): Promise<AdmissionTracking | null> {
   const clean = applicationNumber.trim().toUpperCase();
   if (!clean || !/^[A-Z0-9_-]{1,128}$/.test(clean)) return null;
@@ -1782,7 +2137,7 @@ export async function reviewAdmissionApplication(input: {
     Math.round(
       typeof liveFeeSettings.admissionFeeInr === 'number' && Number.isFinite(liveFeeSettings.admissionFeeInr)
         ? liveFeeSettings.admissionFeeInr
-        : admission.admissionFeeInr ?? DEFAULT_FEE_SETTINGS.admissionFeeInr
+        : admission.admissionFeeInr ?? DEMO_FEE_SCHEDULE.admissionFeeInr
     )
   );
   const isZeroFee = admissionFeeAmount === 0;
@@ -4146,7 +4501,7 @@ export async function exportFullBackupJson(): Promise<void> {
   URL.revokeObjectURL(url);
 }
 
-// ---------------- PASSWORD RESET & EXTENDED FEE WORKFLOW ----------------
+// ---------------- PASSWORD RESET, EXTENDED FEE WORKFLOW & DEMO ENVIRONMENT ----------------
 
 export async function adminSendUserPasswordReset(input: {
   admin: MadrasaUser;
@@ -4417,4 +4772,456 @@ export async function adminReviewFeePayment(input: {
   });
 }
 
+export async function adminSimulateDemoFeePayment(input: {
+  admin: MadrasaUser;
+  fee: FeeRecord;
+  markVerified?: boolean;
+}): Promise<string> {
+  const { admin, fee, markVerified = false } = input;
+  const receiptNumber = `DQA-DEMO-RCPT-${Date.now().toString().slice(-6)}`;
+  const nextStatus = markVerified ? 'verified' : 'paid';
+
+  await updateDoc(doc(db, 'fee_records', fee.id), {
+    paidAmountInr: fee.totalAmountInr,
+    status: nextStatus,
+    paymentMethod: 'demo_simulated',
+    transactionId: receiptNumber,
+    receiptNumber,
+    verifiedByUid: admin.uid,
+    ...(markVerified ? { verifiedAt: serverTimestamp() } : {}),
+    paidAt: serverTimestamp(),
+    notes: `Admin Demo Simulated Payment (${receiptNumber}) — Not a real Razorpay transaction.`,
+    updatedAt: serverTimestamp(),
+  });
+
+  if (fee.feeType === 'admission' && fee.admissionId) {
+    await updateDoc(doc(db, 'admissions', fee.admissionId), {
+      admissionFeeStatus: markVerified ? 'verified' : 'paid',
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+
+  const recipients = Array.from(
+    new Set([fee.studentUid, fee.parentUid, ...(fee.linkedParentUids || [])].filter((v): v is string => Boolean(v)))
+  );
+  await Promise.all(
+    recipients.map((uid) =>
+      sendInAppNotification({
+        targetUid: uid,
+        title: `Demo Simulated Payment (${nextStatus.toUpperCase()})`,
+        message: `Demo receipt #${receiptNumber} recorded by Admin for ${fee.studentName} — INR ${fee.totalAmountInr.toLocaleString('en-IN')}.`,
+        category: 'fee',
+        linkTab: 'fees',
+      })
+    )
+  );
+
+  await logAuditEvent({
+    actorUid: admin.uid,
+    actorEmail: admin.email,
+    actorRole: admin.role,
+    action: 'ADMIN_DEMO_FEE_SIMULATED',
+    targetType: 'fee_records',
+    targetId: fee.id,
+    summary: `Simulated demo payment (${receiptNumber}) -> ${nextStatus} for ${fee.studentName}`,
+  });
+
+  return receiptNumber;
+}
+
+export async function adminProvisionDemoEnvironment(input: {
+  admin: MadrasaUser;
+  existingUsers: MadrasaUser[];
+  courses: MadrasaCourse[];
+  autoApproveAdmissions: boolean;
+}): Promise<{
+  environment: DemoEnvironmentRecord;
+  summaryMessage: string;
+}> {
+  const { admin, existingUsers, courses, autoApproveAdmissions } = input;
+  const targetCourse =
+    courses.find((c) => c.status === 'active') ||
+    ({
+      id: INITIAL_MADRASA_COURSES[0].id,
+      title: INITIAL_MADRASA_COURSES[0].title,
+      totalLessons: INITIAL_MADRASA_COURSES[0].totalLessons,
+    } as Pick<MadrasaCourse, 'id' | 'title' | 'totalLessons'>);
+
+  const demoRunSuffix = '2026';
+  const teacherEmail = 'demo.ustadh@darulquran.test';
+  const teacherPassword = `DqaTeach#${demoRunSuffix}!`;
+  const teacherName = 'Ustadh Ahmad Demo (DEMO)';
+  const batchId = 'batch-demo-quran-group-a';
+  const batchName = 'Demo Quran Group A';
+
+  const ensureAuthAccount = async (params: {
+    email: string;
+    password: string;
+    displayName: string;
+    role: UserRole;
+    gender: GenderType;
+    phone: string;
+    studentCode?: string;
+    currentCourseId?: string;
+    assignedBatchIds?: string[];
+    assignedTeacherUid?: string;
+    assignedTeacherName?: string;
+    linkedParentUids?: string[];
+    linkedParentNames?: string[];
+    linkedStudentIds?: string[];
+  }): Promise<{ uid: string; email: string; alreadyExisted: boolean }> => {
+    const emailLower = params.email.trim().toLowerCase();
+    const existing = existingUsers.find((u) => u.email.trim().toLowerCase() === emailLower);
+    let uid = existing?.uid || '';
+    let alreadyExisted = Boolean(existing);
+
+    if (!uid) {
+      try {
+        const created = await createProvisionedAuthUser(
+          emailLower,
+          params.password,
+          params.displayName
+        );
+        uid = created.uid;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('email-already-in-use')) {
+          alreadyExisted = true;
+          uid = sanitizeId(`demo-${emailLower.split('@')[0]}`);
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    const userPayload: MadrasaUser = {
+      uid,
+      ...(params.studentCode ? { studentCode: params.studentCode } : {}),
+      displayName: params.displayName,
+      arabicName: '',
+      email: emailLower,
+      phone: params.phone,
+      whatsapp: params.phone,
+      address: 'Darul Quran Demo Campus',
+      dateOfBirth: params.studentCode ? '2015-05-12' : '',
+      gender: params.gender,
+      role: params.role,
+      approvalStatus: 'approved',
+      isActive: true,
+      isDemo: true,
+      ...(params.currentCourseId ? { currentCourseId: params.currentCourseId } : {}),
+      ...(params.assignedBatchIds ? { assignedBatchIds: params.assignedBatchIds } : {}),
+      ...(params.assignedTeacherUid ? { assignedTeacherUid: params.assignedTeacherUid } : {}),
+      ...(params.assignedTeacherName ? { assignedTeacherName: params.assignedTeacherName } : {}),
+      ...(params.linkedParentUids ? { linkedParentUids: params.linkedParentUids } : {}),
+      ...(params.linkedParentNames ? { linkedParentNames: params.linkedParentNames } : {}),
+      ...(params.linkedStudentIds ? { linkedStudentIds: params.linkedStudentIds } : {}),
+      createdAt: existing?.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    if (!uid.startsWith('demo-')) {
+      await setDoc(doc(db, 'users', uid), userPayload, { merge: true });
+      await deleteDoc(doc(db, 'provisioned_accounts', emailLower)).catch(() => {});
+    } else {
+      await setDoc(doc(db, 'provisioned_accounts', emailLower), {
+        email: emailLower,
+        displayName: params.displayName,
+        gender: params.gender,
+        role: params.role,
+        phone: params.phone,
+        ...(params.studentCode ? { studentCode: params.studentCode } : {}),
+        ...(params.currentCourseId ? { currentCourseId: params.currentCourseId } : {}),
+        ...(params.assignedBatchIds ? { assignedBatchIds: params.assignedBatchIds } : {}),
+        ...(params.assignedTeacherUid ? { assignedTeacherUid: params.assignedTeacherUid } : {}),
+        ...(params.assignedTeacherName ? { assignedTeacherName: params.assignedTeacherName } : {}),
+        ...(params.linkedParentUids ? { linkedParentUids: params.linkedParentUids } : {}),
+        ...(params.linkedParentNames ? { linkedParentNames: params.linkedParentNames } : {}),
+        ...(params.linkedStudentIds ? { linkedStudentIds: params.linkedStudentIds } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    return { uid, email: emailLower, alreadyExisted };
+  };
+
+  // 1. Provision Demo Teacher
+  const demoTeacher = await ensureAuthAccount({
+    email: teacherEmail,
+    password: teacherPassword,
+    displayName: teacherName,
+    role: 'male_teacher',
+    gender: 'male',
+    phone: '+91 98000 00100',
+    assignedBatchIds: [batchId],
+  });
+
+  const credentialList: DemoCredentialAccount[] = [
+    {
+      uid: demoTeacher.uid,
+      role: 'male_teacher',
+      portal: 'teacher',
+      displayName: teacherName,
+      email: teacherEmail,
+      password: teacherPassword,
+      batchName,
+    },
+  ];
+
+  // 2. Provision 5 Demo Parents + 5 Demo Students
+  const studentUids: string[] = [];
+  const parentUids: string[] = [];
+  const billingMonth = new Date().toISOString().slice(0, 7);
+  const dueDate = new Date(Date.now() + 7 * 86400000).toISOString().slice(0, 10);
+
+  for (let i = 1; i <= 5; i++) {
+    const num = String(i).padStart(2, '0');
+    const parentEmail = `demo.parent${num}@darulquran.test`;
+    const parentPassword = `DqaParent${num}#${demoRunSuffix}`;
+    const parentName = `Guardian Demo ${num} (DEMO)`;
+
+    const studentEmail = `demo.student${num}@darulquran.test`;
+    const studentPassword = `DqaStu${num}#${demoRunSuffix}`;
+    const studentName = `Demo Student ${num}`;
+    const studentCode = `DQA-DEMO-${num}`;
+    const gender: GenderType = i % 2 === 0 ? 'female' : 'male';
+    const studentRole: UserRole = gender === 'female' ? 'female_student' : 'male_student';
+
+    const parentAcc = await ensureAuthAccount({
+      email: parentEmail,
+      password: parentPassword,
+      displayName: parentName,
+      role: 'parent',
+      gender: 'male',
+      phone: `+91 98000 100${num}`,
+    });
+
+    const studentAcc = await ensureAuthAccount({
+      email: studentEmail,
+      password: studentPassword,
+      displayName: studentName,
+      role: studentRole,
+      gender,
+      phone: `+91 98000 200${num}`,
+      studentCode,
+      currentCourseId: targetCourse.id,
+      assignedBatchIds: autoApproveAdmissions ? [batchId] : [],
+      assignedTeacherUid: autoApproveAdmissions ? demoTeacher.uid : '',
+      assignedTeacherName: autoApproveAdmissions ? teacherName : '',
+      linkedParentUids: [parentAcc.uid],
+      linkedParentNames: [parentName],
+    });
+
+    if (!parentAcc.uid.startsWith('demo-')) {
+      await updateDoc(doc(db, 'users', parentAcc.uid), {
+        linkedStudentIds: arrayUnion(studentAcc.uid),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    studentUids.push(studentAcc.uid);
+    parentUids.push(parentAcc.uid);
+
+    credentialList.push(
+      {
+        uid: parentAcc.uid,
+        role: 'parent',
+        portal: 'parent',
+        displayName: parentName,
+        email: parentEmail,
+        password: parentPassword,
+        batchName,
+      },
+      {
+        uid: studentAcc.uid,
+        role: studentRole,
+        portal: 'student',
+        displayName: studentName,
+        email: studentEmail,
+        password: studentPassword,
+        studentCode,
+        linkedParentEmail: parentEmail,
+        batchName,
+      }
+    );
+
+    const admissionId = `adm-demo-${num}`;
+    const applicationNumber = `DQA-DEMO-2026-${num}`;
+    const admPayload: AdmissionApplication = {
+      id: admissionId,
+      applicationNumber,
+      studentName,
+      arabicName: '',
+      dateOfBirth: '2015-05-12',
+      gender,
+      parentName,
+      mobile: `+91 98000 100${num}`,
+      whatsapp: `+91 98000 100${num}`,
+      email: studentEmail,
+      address: `Demo Residence ${num}, Darul Quran Test Block`,
+      previousEducation: 'Grade 4',
+      quranExperience: 'Beginner',
+      courseId: targetCourse.id,
+      courseTitle: targetCourse.title,
+      preferredLanguage: 'English',
+      preferredTiming: 'Evening (5:00 PM – 6:30 PM)',
+      teacherGenderPref: 'male',
+      parentConsent: true,
+      status: autoApproveAdmissions ? 'approved' : 'pending',
+      adminNotes: autoApproveAdmissions
+        ? `DEMO: Auto-approved and assigned to ${batchName} under ${teacherName}.`
+        : 'DEMO: Pending Admin confirmation.',
+      ...(autoApproveAdmissions
+        ? {
+            assignedStudentCode: studentCode,
+            assignedBatchId: batchId,
+            assignedTeacherUid: demoTeacher.uid,
+          }
+        : {}),
+      admissionFeeInr: DEMO_FEE_SCHEDULE.admissionFeeInr,
+      submittedByUid: parentAcc.uid,
+      isDemo: true,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    const wb = writeBatch(db);
+    wb.set(doc(db, 'admissions', admissionId), admPayload);
+    wb.set(doc(db, 'admission_tracking', applicationNumber), {
+      applicationNumber,
+      studentName,
+      courseTitle: targetCourse.title,
+      status: autoApproveAdmissions ? 'approved' : 'pending',
+      ...(autoApproveAdmissions ? { assignedStudentCode: studentCode } : {}),
+      remarks: admPayload.adminNotes,
+      updatedAt: serverTimestamp(),
+    });
+
+    if (autoApproveAdmissions) {
+      const admFeeId = sanitizeId(`fee-demo-adm-${num}`);
+      const monthlyFeeId = sanitizeId(`fee-demo-mon-${num}-${billingMonth}`);
+      wb.set(doc(db, 'fee_records', admFeeId), {
+        id: admFeeId,
+        studentUid: studentAcc.uid,
+        studentName,
+        parentUid: parentAcc.uid,
+        linkedParentUids: [parentAcc.uid],
+        teacherUid: demoTeacher.uid,
+        courseId: targetCourse.id,
+        courseTitle: targetCourse.title,
+        feeType: 'admission',
+        billingMonth: 'Admission 2026',
+        baseAmountInr: DEMO_FEE_SCHEDULE.admissionFeeInr,
+        discountInr: 0,
+        lateFeeInr: 0,
+        totalAmountInr: DEMO_FEE_SCHEDULE.admissionFeeInr,
+        paidAmountInr: 0,
+        dueDate,
+        status: 'pending',
+        isDemo: true,
+        notes: `DEMO Admission Fee (${studentCode})`,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      } satisfies FeeRecord);
+
+      wb.set(doc(db, 'fee_records', monthlyFeeId), {
+        id: monthlyFeeId,
+        studentUid: studentAcc.uid,
+        studentName,
+        parentUid: parentAcc.uid,
+        linkedParentUids: [parentAcc.uid],
+        teacherUid: demoTeacher.uid,
+        courseId: targetCourse.id,
+        courseTitle: targetCourse.title,
+        feeType: 'monthly',
+        billingMonth,
+        baseAmountInr: DEMO_FEE_SCHEDULE.monthlyFeeInr,
+        discountInr: 0,
+        lateFeeInr: 0,
+        totalAmountInr: DEMO_FEE_SCHEDULE.monthlyFeeInr,
+        paidAmountInr: 0,
+        dueDate,
+        status: 'pending',
+        isDemo: true,
+        notes: `DEMO Monthly Tuition Fee (${studentCode})`,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      } satisfies FeeRecord);
+
+      const progId = sanitizeId(`prog-${studentAcc.uid.slice(0, 20)}-${targetCourse.id.slice(0, 20)}`);
+      wb.set(doc(db, 'student_progress', progId), {
+        id: progId,
+        studentUid: studentAcc.uid,
+        studentName,
+        linkedParentUids: [parentAcc.uid],
+        courseId: targetCourse.id,
+        courseTitle: targetCourse.title,
+        teacherUid: demoTeacher.uid,
+        currentLesson: 'Lesson 01 · Noorani Qaida Assessment (DEMO)',
+        completedLessonsCount: 0,
+        totalLessonsCount: targetCourse.totalLessons || 28,
+        memorizationSurah: 'Al-Fatihah',
+        memorizationPages: 0,
+        readingAccuracyPct: 0,
+        tajweedScorePct: 0,
+        revisionNotes: 'DEMO student ready for live class and recitation.',
+        overallPct: 0,
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await wb.commit();
+  }
+
+  // 3. Create / update Demo Group Batch
+  const demoBatch: MadrasaBatch = {
+    id: batchId,
+    name: batchName,
+    courseId: targetCourse.id,
+    courseTitle: targetCourse.title,
+    teacherUid: demoTeacher.uid,
+    teacherName,
+    teacherGender: 'male',
+    studentGenderGroup: 'mixed',
+    timingLabel: 'Daily 5:00 PM – 6:30 PM IST (DEMO)',
+    language: 'English',
+    zoomMeetingNumber: '98765432109',
+    studentUids: autoApproveAdmissions ? studentUids : [],
+    linkedParentUids: autoApproveAdmissions ? parentUids : [],
+    status: 'active',
+    isDemo: true,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  await setDoc(doc(db, 'batches', batchId), demoBatch);
+
+  const envRecord: DemoEnvironmentRecord = {
+    id: 'default_demo',
+    batchId,
+    batchName,
+    courseId: targetCourse.id,
+    teacherEmail,
+    accounts: credentialList,
+    admissionCount: 5,
+    admissionFeeTotalInr: DEMO_FEE_SCHEDULE.admissionFeeInr * 5,
+    monthlyFeeTotalInr: DEMO_FEE_SCHEDULE.monthlyFeeInr * 5,
+    updatedAt: serverTimestamp(),
+  };
+  await setDoc(doc(db, 'demo_test_credentials', 'default_demo'), envRecord);
+
+  await logAuditEvent({
+    actorUid: admin.uid,
+    actorEmail: admin.email,
+    actorRole: admin.role,
+    action: 'DEMO_ENVIRONMENT_PROVISIONED',
+    targetType: 'demo_test_credentials',
+    targetId: 'default_demo',
+    summary: `Provisioned 1 Demo Teacher, ${batchName}, 5 Demo Parents, and 5 Demo Students (${autoApproveAdmissions ? 'approved & billed' : 'pending review'})`,
+  });
+
+  return {
+    environment: envRecord,
+    summaryMessage: `Demo Environment ready: 1 Demo Teacher (${teacherEmail}), ${batchName}, 5 Demo Parents, and 5 Demo Students (${autoApproveAdmissions ? 'approved + ₹5,000 admission & ₹2,500 monthly invoices created' : 'awaiting manual Confirm/Reject in Admissions'}).`,
+  };
+}
 
