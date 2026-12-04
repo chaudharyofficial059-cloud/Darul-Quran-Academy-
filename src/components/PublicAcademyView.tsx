@@ -2,12 +2,10 @@ import { FormEvent, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Award,
-  BookOpen,
   CheckCircle2,
   Copy,
   ExternalLink,
   FileCheck,
-  GraduationCap,
   Lock,
   Search,
   ShieldCheck,
@@ -49,7 +47,7 @@ import {
 import { PWAInstallBanner } from './PWAInstallBanner';
 import { PrintableDocumentModal, PrintableDocPayload } from './PrintableDocumentModal';
 
-const HERO_IMAGE = '/src/assets/images/hero_islamic_academy_1795889734538.jpg';
+const HERO_IMAGE = '/assets/aistudio/file_00000000e50481fa8bc5ddfc882cbc32_15553bc2.png';
 
 interface PublicAcademyViewProps {
   courses: MadrasaCourse[];
@@ -75,7 +73,7 @@ export function PublicAcademyView({
   }, []);
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [selectedPortal, setSelectedPortal] = useState<PortalType>(dedicatedPortal || 'student');
+  const [selectedPortal, setSelectedPortal] = useState<PortalType>(dedicatedPortal || 'parent');
   const [authTab, setAuthTab] = useState<'signin' | 'register' | 'reset'>('signin');
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
@@ -83,7 +81,7 @@ export function PublicAcademyView({
   const [authGender, setAuthGender] = useState<GenderType>('male');
   const [authRole, setAuthRole] = useState<
     'male_student' | 'female_student' | 'parent' | 'male_teacher' | 'female_teacher'
-  >('male_student');
+  >('parent');
   const [authPhone, setAuthPhone] = useState('');
   const [authMsg, setAuthMsg] = useState('');
   const [authErr, setAuthErr] = useState('');
@@ -92,7 +90,7 @@ export function PublicAcademyView({
 
   const configurePortalState = (portal: PortalType, tab: 'signin' | 'register' = 'signin') => {
     setSelectedPortal(portal);
-    setAuthTab(portal === 'admin' ? 'signin' : tab);
+    setAuthTab(portal === 'admin' || portal === 'student' ? 'signin' : tab);
     setAuthErr('');
     setAuthMsg('');
     if (portal === 'teacher') {
@@ -203,8 +201,8 @@ export function PublicAcademyView({
       setPendingPortalHint(null);
       consumePendingAuthPortalTarget();
       const rawMsg = err instanceof Error ? err.message : 'Google Sign-In failed.';
-      const cleanMsg = rawMsg.replace(/^ADMIN_PORTAL_UNAUTHORIZED:\s*/i, '');
-      if (rawMsg.includes('ADMIN_PORTAL_UNAUTHORIZED')) {
+      const cleanMsg = rawMsg.replace(/^(ADMIN_PORTAL_UNAUTHORIZED|STUDENT_PORTAL_LOCKED):\s*/i, '');
+      if (rawMsg.includes('ADMIN_PORTAL_UNAUTHORIZED') || rawMsg.includes('STUDENT_PORTAL_LOCKED')) {
         setLastPortalAuthError({ portal: targetPortal, message: cleanMsg });
         await signOutUser().catch(() => {});
       }
@@ -255,6 +253,12 @@ export function PublicAcademyView({
           setAuthErr('Admin accounts cannot self-register.');
           return;
         }
+        if (targetPortal === 'student') {
+          setAuthErr(
+            'Student self-registration is locked. A Parent must log in at /parent, submit the child’s Admission Form, get Admin approval, and complete the Admission Fee payment first.'
+          );
+          return;
+        }
         const expectedRolePortal = getPortalForRole(authRole);
         if (expectedRolePortal !== targetPortal) {
           setAuthErr(`Selected account role must match the ${targetPortal} portal.`);
@@ -277,8 +281,8 @@ export function PublicAcademyView({
     } catch (err) {
       consumePendingAuthPortalTarget();
       const rawMsg = err instanceof Error ? err.message : 'Authentication failed.';
-      const msg = rawMsg.replace(/^ADMIN_PORTAL_UNAUTHORIZED:\s*/i, '');
-      if (rawMsg.includes('ADMIN_PORTAL_UNAUTHORIZED')) {
+      const msg = rawMsg.replace(/^(ADMIN_PORTAL_UNAUTHORIZED|STUDENT_PORTAL_LOCKED):\s*/i, '');
+      if (rawMsg.includes('ADMIN_PORTAL_UNAUTHORIZED') || rawMsg.includes('STUDENT_PORTAL_LOCKED')) {
         setLastPortalAuthError({ portal: targetPortal, message: msg });
         await signOutUser().catch(() => {});
         setAuthErr(msg);
@@ -421,16 +425,16 @@ export function PublicAcademyView({
         <div>
           <div className="text-[11px] font-semibold text-slate-500 mb-1.5">Select Portal</div>
           <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg text-[11px] font-semibold">
-            {(['student', 'parent'] as const).map((p) => (
+            {(['parent', 'student'] as const).map((p) => (
               <button
                 key={p}
                 type="button"
-                onClick={() => openPortalAuth(p, authTab === 'register' ? 'register' : 'signin')}
+                onClick={() => openPortalAuth(p, authTab === 'register' && p === 'parent' ? 'register' : 'signin')}
                 className={`py-1.5 rounded-md capitalize cursor-pointer ${
                   selectedPortal === p ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                 }`}
               >
-                {p === 'student' ? 'Student Portal' : 'Parent Portal'}
+                {p === 'parent' ? 'Parent Portal' : 'Student Portal (Locked)'}
               </button>
             ))}
           </div>
@@ -438,7 +442,7 @@ export function PublicAcademyView({
       )}
 
       <div className="flex gap-1 p-1 bg-slate-100 rounded-lg text-xs font-medium">
-        {(['signin', ...(selectedPortal !== 'admin' ? ['register' as const] : []), 'reset'] as const).map((t) => (
+        {(['signin', ...(selectedPortal !== 'admin' && selectedPortal !== 'student' ? ['register' as const] : []), 'reset'] as const).map((t) => (
           <button
             key={t}
             type="button"
@@ -456,7 +460,17 @@ export function PublicAcademyView({
         ))}
       </div>
 
-      {selectedPortal !== 'admin' ? (
+      {selectedPortal === 'student' ? (
+        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-1.5 text-[11px] text-amber-950">
+          <div className="inline-flex items-center gap-1.5 font-bold uppercase tracking-wide text-amber-800">
+            <Lock className="w-3.5 h-3.5" />
+            <span>Student Portal Access Gate</span>
+          </div>
+          <p className="leading-relaxed">
+            Student self-registration is locked. A Parent must sign in at <strong className="font-mono">/parent</strong>, submit the child&apos;s Admission Form, receive Admin confirmation, pay the Admission Fee, and activate the Student link before a student can log in here.
+          </p>
+        </div>
+      ) : selectedPortal !== 'admin' ? (
         <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2">
           <div className="text-[11px] text-slate-500">
             {authTab === 'register'
@@ -476,12 +490,6 @@ export function PublicAcademyView({
                 }}
                 className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
               >
-                {selectedPortal === 'student' && (
-                  <>
-                    <option value="male_student">Male Student</option>
-                    <option value="female_student">Female Student</option>
-                  </>
-                )}
                 {selectedPortal === 'teacher' && (
                   <>
                     <option value="male_teacher">Male Teacher (Ustadh)</option>
@@ -603,7 +611,13 @@ export function PublicAcademyView({
         onClick={() => void handleGoogleLogin()}
         className="w-full py-2.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer"
       >
-        Continue with Google ({selectedPortal === 'admin' ? 'Admin Only' : authRole.replace('_', ' ')})
+        Continue with Google (
+        {selectedPortal === 'admin'
+          ? 'Admin Only'
+          : selectedPortal === 'student'
+            ? 'Activated Student Only'
+            : authRole.replace('_', ' ')}
+        )
       </button>
     </div>
   );
@@ -624,8 +638,8 @@ export function PublicAcademyView({
         subtitle: 'Manage assigned Quran batches, start Live Zoom classes, mark attendance & grade work.',
       },
       parent: {
-        bg: 'from-[#0F1B44] via-[#1E3A8A] to-[#1D4ED8]',
-        headBg: 'bg-[#1E3A8A]',
+        bg: 'from-[#082B6B] via-[#0B4AA2] to-[#065F46]',
+        headBg: 'bg-gradient-to-r from-[#0B4AA2] to-[#059669]',
         title: 'Parent / Guardian Portal Login',
         subtitle: 'Track linked children, open Student Portal links, inspect reports & pay fees online.',
       },
@@ -637,38 +651,69 @@ export function PublicAcademyView({
       },
     };
     const meta = themeMap[dedicatedPortal];
+    const isParentDedicated = dedicatedPortal === 'parent';
 
     return (
       <div className={`min-h-screen bg-gradient-to-b ${meta.bg} flex flex-col`}>
         <PWAInstallBanner portalLabel={meta.title} />
 
-        <header className="px-6 py-4 flex flex-wrap items-center justify-between gap-4 border-b border-white/10 text-white max-w-6xl w-full mx-auto">
+        <header className="px-6 py-4 flex flex-wrap items-center justify-between gap-4 border-b border-white/15 text-white max-w-6xl w-full mx-auto">
           <button
             type="button"
             onClick={() => onNavigateRoute?.('/')}
-            className="inline-flex items-center gap-2 text-xs font-medium text-amber-200 hover:text-amber-100 cursor-pointer"
+            className="inline-flex items-center gap-2 text-xs font-medium text-emerald-200 hover:text-white cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" />
             <span>Back to DARUL QURAN ACADEMY Home</span>
           </button>
-          <span className="px-2.5 py-1 rounded-md border border-white/15 bg-white/10 text-[11px] font-mono text-amber-200">
+          <span className="px-2.5 py-1 rounded-md border border-white/20 bg-white/10 text-[11px] font-mono text-emerald-200">
             Role-Locked Access · /{dedicatedPortal}
           </span>
         </header>
 
         <main className="flex-1 flex items-center justify-center p-4 sm:p-8">
-          <div className="max-w-md w-full bg-white rounded-2xl border border-slate-200 shadow-2xl overflow-hidden">
-            <div className={`${meta.headBg} text-white px-6 py-5 space-y-1.5`}>
-              <div className="flex items-center justify-between">
-                <span className="font-arabic text-2xl font-bold text-amber-300">دار القرآن أكاديمي</span>
-                <span className="text-[11px] font-mono bg-white/15 px-2 py-0.5 rounded">
-                  /{dedicatedPortal}
-                </span>
+          <div
+            className={`${
+              isParentDedicated ? 'max-w-4xl grid grid-cols-1 md:grid-cols-12' : 'max-w-md'
+            } w-full bg-white rounded-2xl border border-blue-200/60 shadow-2xl overflow-hidden`}
+          >
+            {isParentDedicated && (
+              <div className="hidden md:flex md:col-span-5 bg-gradient-to-b from-blue-50 via-white to-emerald-50 border-r border-slate-200 p-4 flex-col items-center justify-center">
+                <img
+                  src={HERO_IMAGE}
+                  alt="Darul Quran Academy Online Madrasa"
+                  className="w-full max-h-[470px] object-contain rounded-xl shadow-md border border-blue-100 bg-white"
+                />
               </div>
-              <h1 className="text-lg font-bold">{meta.title}</h1>
-              <p className="text-xs text-white/80 leading-relaxed">{meta.subtitle}</p>
+            )}
+
+            <div className={isParentDedicated ? 'md:col-span-7 flex flex-col' : ''}>
+              <div className={`${meta.headBg} text-white px-6 py-5 space-y-2`}>
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <img
+                      src="/darul-quran-logo.png"
+                      alt="Darul Quran Academy"
+                      className="w-11 h-9 rounded-lg bg-white p-0.5 object-contain border border-white/30 shrink-0 shadow-xs"
+                    />
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold tracking-wider text-white truncate">
+                        DARUL QURAN ACADEMY
+                      </div>
+                      <div className="text-[11px] text-emerald-200 truncate">
+                        Online Madrasa · دار القرآن أكاديمي
+                      </div>
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-mono bg-white/15 px-2 py-0.5 rounded shrink-0">
+                    /{dedicatedPortal}
+                  </span>
+                </div>
+                <h1 className="text-lg font-bold">{meta.title}</h1>
+                <p className="text-xs text-white/85 leading-relaxed">{meta.subtitle}</p>
+              </div>
+              {renderAuthCardBody(true)}
             </div>
-            {renderAuthCardBody(true)}
           </div>
         </main>
       </div>
@@ -679,26 +724,30 @@ export function PublicAcademyView({
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       <PWAInstallBanner />
       {/* 3-Zone Top Header */}
-      <header className="sticky top-0 z-40 bg-[#0A1931] text-white border-b border-amber-500/30">
+      <header className="sticky top-0 z-40 bg-[#0B4AA2] text-white border-b border-emerald-400/40 shadow-sm">
         <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
           <a href="#top" className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
-            <span className="font-arabic text-xl font-bold text-amber-300">اقرأ</span>
+            <img
+              src="/darul-quran-logo.png"
+              alt="Darul Quran Academy"
+              className="w-10 h-8 rounded-lg bg-white p-0.5 object-contain border border-white/30 shrink-0"
+            />
             <span className="font-display text-sm sm:text-base font-bold tracking-wide text-white">
               DARUL QURAN ACADEMY
             </span>
           </a>
 
-          <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-slate-200">
-            <a href="#portals" className="hover:text-amber-300 transition-colors whitespace-nowrap shrink-0">
+          <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-blue-100">
+            <a href="#portals" className="hover:text-emerald-300 transition-colors whitespace-nowrap shrink-0">
               Student &amp; Parent
             </a>
-            <a href="#programs" className="hover:text-amber-300 transition-colors whitespace-nowrap shrink-0">
+            <a href="#programs" className="hover:text-emerald-300 transition-colors whitespace-nowrap shrink-0">
               Programs
             </a>
-            <a href="#admissions" className="hover:text-amber-300 transition-colors whitespace-nowrap shrink-0">
+            <a href="#admissions" className="hover:text-emerald-300 transition-colors whitespace-nowrap shrink-0">
               Online Admission
             </a>
-            <a href="#verify" className="hover:text-amber-300 transition-colors whitespace-nowrap shrink-0">
+            <a href="#verify" className="hover:text-emerald-300 transition-colors whitespace-nowrap shrink-0">
               Track &amp; Verify
             </a>
           </nav>
@@ -706,10 +755,10 @@ export function PublicAcademyView({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => openPortalAuth('student', 'signin')}
-              className="px-4 py-2 text-xs font-semibold text-[#0A1931] bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => openPortalAuth('parent', 'signin')}
+              className="px-4 py-2 text-xs font-semibold text-white bg-emerald-500 hover:bg-emerald-400 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
             >
-              Student / Parent Sign In
+              Parent Login
             </button>
           </div>
         </div>
@@ -717,80 +766,86 @@ export function PublicAcademyView({
 
       <main id="top" className="flex-1">
         {/* Hero Split */}
-        <section className="bg-[#0F2547] text-white border-b border-amber-500/30 islamic-lattice-bg">
-          <div className="max-w-7xl mx-auto px-6 py-12 lg:py-16">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
-              <div className="lg:col-span-6 flex flex-col justify-center space-y-5">
-                <div className="flex items-center gap-3 text-amber-300">
-                  <span className="font-arabic text-3xl font-bold leading-none">دار القرآن أكاديمي</span>
+        <section className="bg-gradient-to-br from-[#072661] via-[#0B4AA2] to-[#065F46] text-white border-b border-emerald-400/35">
+          <div className="max-w-7xl mx-auto px-6 py-10 lg:py-14">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
+              <div className="lg:col-span-7 flex flex-col justify-center space-y-5">
+                <div className="inline-flex items-center gap-3">
+                  <img
+                    src="/darul-quran-logo.png"
+                    alt="Darul Quran Academy Crest"
+                    className="w-14 h-11 rounded-xl bg-white p-1 object-contain shadow-md border border-emerald-300/60 shrink-0"
+                  />
+                  <div>
+                    <span className="font-arabic text-2xl sm:text-3xl font-bold text-white leading-none block">
+                      دار القرآن أكاديمي
+                    </span>
+                    <span className="text-xs font-semibold tracking-wider text-emerald-300">
+                      ONLINE ISLAMIC MADRASA
+                    </span>
+                  </div>
                 </div>
-                <p className="text-xs font-medium text-amber-200/90">
+                <p className="text-xs font-medium text-emerald-200">
                   {policy.admissionBannerText}
                 </p>
-                <h1 className="font-display text-3xl sm:text-5xl font-bold tracking-tight leading-[1.1] text-balance">
+                <h1 className="font-display text-3xl sm:text-5xl font-bold tracking-tight leading-[1.1] text-balance text-white">
                   {policy.academyTagline}
                 </h1>
-                <p className="text-sm sm:text-base text-slate-200 leading-relaxed max-w-xl">
+                <p className="text-sm sm:text-base text-blue-100 leading-relaxed max-w-xl">
                   {policy.academySubtitle}
                 </p>
 
                 <div className="flex flex-wrap items-center gap-4 pt-2">
                   <a
                     href="#admissions"
-                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-[#0A1931] bg-amber-400 hover:bg-amber-300 rounded-lg transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-emerald-500 hover:bg-emerald-400 rounded-lg transition-colors whitespace-nowrap shrink-0 shadow-md"
                   >
                     <UserPlus className="w-4 h-4" />
                     <span>Apply for Admission</span>
                   </a>
                   <button
                     type="button"
-                    onClick={() => openPortalAuth('student', 'signin')}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-white/10 hover:bg-white/20 border border-white/20 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    onClick={() => openPortalAuth('parent', 'signin')}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-[#0B4AA2] bg-white hover:bg-blue-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-md"
                   >
                     <Lock className="w-4 h-4" />
-                    <span>Student &amp; Parent Portal Login</span>
+                    <span>Parent Portal Login</span>
                   </button>
                 </div>
               </div>
 
-              <div className="lg:col-span-6">
-                <div className="relative h-72 sm:h-96 lg:h-full min-h-[340px] rounded-xl overflow-hidden border border-amber-400/30 bg-slate-900">
+              <div className="lg:col-span-5 flex justify-center">
+                <div className="relative w-full max-w-sm rounded-2xl overflow-hidden border-2 border-emerald-300/60 bg-white p-2 shadow-2xl">
                   <img
                     src={HERO_IMAGE}
-                    alt="Darul Quran Academy Islamic Study Hall"
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
+                    alt="Darul Quran Academy — Children reading Quran at the Masjid"
+                    className="w-full max-h-[500px] object-contain rounded-xl bg-white"
                   />
-                  <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/40 to-transparent p-6">
-                    <div className="text-xs text-amber-200 font-medium">
-                      Live Zoom Classroom · Audio Sabak Recitation · Gender-Separated Batches
-                    </div>
-                  </div>
                 </div>
               </div>
             </div>
 
             {/* 4-Column Metric Strip */}
-            <div className="mt-12 pt-8 border-t border-white/15 grid grid-cols-2 lg:grid-cols-4 gap-6 text-xs">
+            <div className="mt-12 pt-8 border-t border-white/20 grid grid-cols-2 lg:grid-cols-4 gap-6 text-xs">
               <div>
-                <div className="text-slate-300 mb-1">Active Islamic Programs</div>
-                <div className="text-2xl font-bold tabular-nums text-amber-300">
+                <div className="text-blue-200 mb-1">Active Islamic Programs</div>
+                <div className="text-2xl font-bold tabular-nums text-emerald-300">
                   {displayCourses.length}
                 </div>
               </div>
               <div>
-                <div className="text-slate-300 mb-1">Safeguarding Policy</div>
+                <div className="text-blue-200 mb-1">Safeguarding Policy</div>
                 <div className="text-lg font-bold text-white">
                   {policy.enforceGenderSeparation ? 'Separate Male & Female' : 'Flexible Batches'}
                 </div>
               </div>
               <div>
-                <div className="text-slate-300 mb-1">Family &amp; Learning Access</div>
+                <div className="text-blue-200 mb-1">Family &amp; Learning Access</div>
                 <div className="text-lg font-bold text-white">Student Portal · Parent App</div>
               </div>
               <div>
-                <div className="text-slate-300 mb-1">Admissions Desk</div>
-                <div className="text-sm font-mono text-amber-200 truncate">{policy.contactEmail}</div>
+                <div className="text-blue-200 mb-1">Admissions Desk</div>
+                <div className="text-sm font-mono text-emerald-200 truncate">{policy.contactEmail}</div>
               </div>
             </div>
           </div>
@@ -800,8 +855,8 @@ export function PublicAcademyView({
         <section id="portals" className="bg-white border-b border-slate-200 py-12">
           <div className="max-w-7xl mx-auto px-6">
             <div className="mb-7">
-              <div className="text-xs font-semibold text-amber-700 mb-1">STUDENT &amp; PARENT ACCESS</div>
-              <h2 className="text-2xl sm:text-3xl font-bold text-[#0F2547]">
+              <div className="text-xs font-semibold text-[#059669] mb-1">STUDENT &amp; PARENT ACCESS</div>
+              <h2 className="text-2xl sm:text-3xl font-bold text-[#0B4AA2]">
                 Sign In to Your Student or Parent Portal
               </h2>
               <p className="text-xs text-slate-600 mt-1">
@@ -810,65 +865,20 @@ export function PublicAcademyView({
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {/* Student Portal */}
-              <div className="rounded-xl border border-blue-200 bg-gradient-to-b from-[#0A1931] to-[#133262] text-white p-6 flex flex-col justify-between gap-4">
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <div className="w-10 h-10 rounded-lg bg-amber-400/15 border border-amber-300/40 flex items-center justify-center text-amber-300">
-                      <BookOpen className="w-5 h-5" />
-                    </div>
-                    <span className="text-[11px] font-mono text-amber-200/90">/student</span>
-                  </div>
-                  <h3 className="text-base font-bold text-amber-300">Student Portal (Web / Chrome)</h3>
-                  <p className="text-xs text-slate-200 leading-relaxed">
-                    Activated automatically after Admin approval and verified admission fee payment. Join Live Sabak, record &amp; submit Quran Audio Sabak, view homework, attendance, exams, and certificates.
-                  </p>
-                </div>
-                <div className="space-y-2">
-                  <div className="flex gap-2">
-                    <a
-                      href="/student"
-                      onClick={(e) => {
-                        if (onNavigateRoute) {
-                          e.preventDefault();
-                          onNavigateRoute('/student');
-                        }
-                      }}
-                      className="flex-1 py-2 text-center text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-[#0A1931] rounded-lg"
-                    >
-                      Open /student
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => openPortalAuth('student', 'register')}
-                      className="px-3 py-2 text-xs font-medium bg-white/10 hover:bg-white/20 text-white rounded-lg cursor-pointer"
-                    >
-                      Register
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => copyUrl('/student')}
-                    className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 text-[11px] text-slate-200 bg-white/5 hover:bg-white/15 rounded-md cursor-pointer"
-                  >
-                    <Copy className="w-3 h-3" />
-                    <span>{copiedPortalUrl === '/student' ? 'Copied /student URL!' : 'Copy Student Portal URL'}</span>
-                  </button>
-                </div>
-              </div>
-
               {/* Parent Portal & Android App */}
-              <div className="rounded-xl border border-sky-200 bg-gradient-to-b from-[#172554] to-[#1D4ED8] text-white p-6 flex flex-col justify-between gap-4">
+              <div className="rounded-xl border border-emerald-200 bg-gradient-to-br from-[#082B6B] via-[#0B4AA2] to-[#047857] text-white p-6 flex flex-col justify-between gap-4 shadow-lg">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <div className="w-10 h-10 rounded-lg bg-amber-400/15 border border-amber-300/40 flex items-center justify-center text-amber-300">
-                      <Users className="w-5 h-5" />
-                    </div>
-                    <span className="text-[11px] font-mono text-amber-200/90">/parent · Android App</span>
+                    <img
+                      src="/pwa-192x192.png"
+                      alt="Darul Quran Parent App Icon"
+                      className="w-12 h-12 rounded-xl object-cover border-2 border-white/40 bg-white shadow-sm"
+                    />
+                    <span className="text-[11px] font-mono text-emerald-200">/parent · Darul Quran App</span>
                   </div>
-                  <h3 className="text-base font-bold text-amber-300">Parent Portal &amp; Android App</h3>
+                  <h3 className="text-base font-bold text-white">Parent Portal &amp; Android App</h3>
                   <p className="text-xs text-blue-100 leading-relaxed">
-                    Submit child admissions, monitor attendance &amp; Quran progress, open Student Portal activation links after verified fee payment, and pay monthly fees via Razorpay or UPI QR.
+                    Start here: Parents log in or register at /parent, submit child admissions, pay Admission Fees after Admin confirmation, and unlock their child&apos;s Student Portal login link.
                   </p>
                 </div>
                 <div className="space-y-2">
@@ -881,21 +891,21 @@ export function PublicAcademyView({
                           onNavigateRoute('/parent');
                         }
                       }}
-                      className="flex-1 py-2 text-center text-xs font-semibold bg-amber-400 hover:bg-amber-300 text-[#172554] rounded-lg min-w-[120px]"
+                      className="flex-1 py-2 text-center text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-white rounded-lg min-w-[120px]"
                     >
                       Open /parent
                     </a>
                     <a
                       href="/downloads/darul-quran-parent-release.apk"
                       download="darul-quran-parent-release.apk"
-                      className="px-3 py-2 text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-lg"
+                      className="px-3 py-2 text-xs font-semibold bg-white hover:bg-blue-50 text-[#0B4AA2] rounded-lg"
                     >
                       Download Android APK
                     </a>
                     <button
                       type="button"
                       onClick={() => openPortalAuth('parent', 'register')}
-                      className="px-3 py-2 text-xs font-medium bg-white/10 hover:bg-white/20 text-white rounded-lg cursor-pointer"
+                      className="px-3 py-2 text-xs font-medium bg-white/15 hover:bg-white/25 text-white rounded-lg cursor-pointer"
                     >
                       Register
                     </button>
@@ -903,10 +913,51 @@ export function PublicAcademyView({
                   <button
                     type="button"
                     onClick={() => copyUrl('/parent')}
-                    className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 text-[11px] text-blue-100 bg-white/5 hover:bg-white/15 rounded-md cursor-pointer"
+                    className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 text-[11px] text-blue-100 bg-white/10 hover:bg-white/20 rounded-md cursor-pointer"
                   >
                     <Copy className="w-3 h-3" />
                     <span>{copiedPortalUrl === '/parent' ? 'Copied /parent URL!' : 'Copy Parent Portal URL'}</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Student Portal (Locked Until Parent Admission + Fee Payment) */}
+              <div className="rounded-xl border border-blue-200 bg-gradient-to-b from-[#0A1931] to-[#133262] text-white p-6 flex flex-col justify-between gap-4">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <div className="w-10 h-10 rounded-lg bg-amber-400/15 border border-amber-300/40 flex items-center justify-center text-amber-300">
+                      <Lock className="w-5 h-5" />
+                    </div>
+                    <span className="text-[11px] font-mono text-amber-200/90">/student · Locked</span>
+                  </div>
+                  <h3 className="text-base font-bold text-amber-300">Student Portal (Locked Until Fee Paid)</h3>
+                  <p className="text-xs text-slate-200 leading-relaxed">
+                    Direct student registration is locked. Students can sign in here ONLY after a Parent logs into /parent, submits admission, Admin approves, and the Admission Fee is paid &amp; activated.
+                  </p>
+                </div>
+                <div className="space-y-2">
+                  <div className="flex gap-2">
+                    <a
+                      href="/student"
+                      onClick={(e) => {
+                        if (onNavigateRoute) {
+                          e.preventDefault();
+                          onNavigateRoute('/student');
+                        }
+                      }}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 text-center text-xs font-semibold bg-white/15 hover:bg-white/25 text-amber-200 border border-amber-300/30 rounded-lg"
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>Student Login (Activated Only)</span>
+                    </a>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => openPortalAuth('parent', 'signin')}
+                    className="w-full inline-flex items-center justify-center gap-1.5 py-1.5 text-[11px] text-amber-200 bg-white/5 hover:bg-white/15 rounded-md cursor-pointer"
+                  >
+                    <Users className="w-3 h-3" />
+                    <span>Parent Login Needed to Unlock Student Access</span>
                   </button>
                 </div>
               </div>
@@ -916,21 +967,24 @@ export function PublicAcademyView({
             <div className="mt-6 bg-slate-50 border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
               <div className="space-y-0.5">
                 <div className="font-semibold text-slate-900">
-                  Public Portal URLs (Role-Isolated Login)
+                  Parent-First Admission &amp; Activation Flow
                 </div>
                 <div className="text-slate-600">
-                  Student Portal: <span className="font-mono text-slate-800">{originUrl}/student</span> · Parent Portal:{' '}
-                  <span className="font-mono text-slate-800">{originUrl}/parent</span>.
+                  Share Parent Portal (<span className="font-mono text-slate-800">{originUrl}/parent</span>) with families. Activated students receive their <span className="font-mono text-slate-800">{originUrl}/student</span> link inside Parent Portal once Admission Fee payment is complete.
                 </div>
               </div>
               <a
-                href="/student"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-[#0F2547] bg-white border border-slate-300 rounded-lg hover:bg-slate-100 shrink-0"
+                href="/parent"
+                onClick={(e) => {
+                  if (onNavigateRoute) {
+                    e.preventDefault();
+                    onNavigateRoute('/parent');
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-[#0B4AA2] rounded-lg hover:bg-[#08367A] shrink-0"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
-                <span>Open Student Portal</span>
+                <span>Open Parent Portal</span>
               </a>
             </div>
           </div>
@@ -939,8 +993,8 @@ export function PublicAcademyView({
         {/* Programs Section */}
         <section id="programs" className="max-w-7xl mx-auto px-6 py-14">
           <div className="mb-8">
-            <div className="text-xs font-semibold text-amber-700 mb-1">STRUCTURED ISLAMIC CURRICULUM</div>
-            <h2 className="text-2xl sm:text-3xl font-bold text-[#0F2547]">
+            <div className="text-xs font-semibold text-[#059669] mb-1">STRUCTURED ISLAMIC CURRICULUM</div>
+            <h2 className="text-2xl sm:text-3xl font-bold text-[#0B4AA2]">
               Academy Courses &amp; Tarbiyah Tracks
             </h2>
           </div>
@@ -994,15 +1048,24 @@ export function PublicAcademyView({
         {/* Online Admission Application Section */}
         <section id="admissions" className="bg-white border-y border-slate-200 py-14">
           <div className="max-w-5xl mx-auto px-6">
-            <div className="mb-8">
-              <div className="text-xs font-semibold text-amber-700 mb-1">ONLINE ADMISSION SYSTEM</div>
-              <h2 className="text-2xl sm:text-3xl font-bold text-[#0F2547]">
-                Student Admission Application Form
-              </h2>
-              <p className="text-xs text-slate-600 mt-1">
-                Submit your child&apos;s or your own application. Admissions Committee reviews every
-                application, assigns a dedicated batch and Ustadh/Ustadha, and issues a Student ID.
-              </p>
+            <div className="mb-8 flex flex-wrap items-end justify-between gap-4">
+              <div>
+                <div className="text-xs font-semibold text-amber-700 mb-1">ONLINE ADMISSION SYSTEM</div>
+                <h2 className="text-2xl sm:text-3xl font-bold text-[#0F2547]">
+                  Student Admission Application Form
+                </h2>
+                <p className="text-xs text-slate-600 mt-1">
+                  Parents/Guardians should preferably log in at <span className="font-mono font-semibold">/parent</span> so this admission links automatically to your Parent Portal for approval tracking, Admission Fee payment, and Student login activation.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => openPortalAuth('parent', 'signin')}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#1E3A8A] hover:bg-[#1D4ED8] rounded-lg cursor-pointer shrink-0"
+              >
+                <Users className="w-3.5 h-3.5" />
+                <span>Login at /parent to Apply</span>
+              </button>
             </div>
 
             {submittedAdm ? (
@@ -1383,10 +1446,14 @@ export function PublicAcademyView({
         </section>
       </main>
 
-      <footer className="bg-[#0A1931] text-slate-300 py-8 border-t border-amber-500/30">
+      <footer className="bg-[#082B6B] text-blue-100 py-8 border-t border-emerald-400/35">
         <div className="max-w-7xl mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs">
-          <div className="flex items-center gap-2">
-            <GraduationCap className="w-4 h-4 text-amber-300" />
+          <div className="flex items-center gap-2.5">
+            <img
+              src="/darul-quran-logo.png"
+              alt="Darul Quran Academy"
+              className="w-8 h-7 rounded bg-white p-0.5 object-contain shrink-0"
+            />
             <span>DARUL QURAN ACADEMY · دار القرآن أكاديمي</span>
           </div>
           <div>Contact: {policy.contactEmail} · {policy.contactPhone}</div>
@@ -1406,14 +1473,18 @@ export function PublicAcademyView({
                 selectedPortal === 'teacher'
                   ? 'bg-[#064E3B]'
                   : selectedPortal === 'parent'
-                    ? 'bg-[#1E3A8A]'
+                    ? 'bg-gradient-to-r from-[#0B4AA2] to-[#059669]'
                     : selectedPortal === 'admin'
                       ? 'bg-[#3B0764]'
                       : 'bg-[#0F2547]'
               }`}
             >
-              <div className="flex items-center gap-2">
-                <BookOpen className="w-4 h-4 text-amber-300" />
+              <div className="flex items-center gap-2.5">
+                <img
+                  src="/darul-quran-logo.png"
+                  alt="Darul Quran Academy"
+                  className="w-8 h-7 rounded bg-white p-0.5 object-contain shrink-0"
+                />
                 <h3 className="text-sm font-bold capitalize">
                   {selectedPortal} Portal — Access
                 </h3>

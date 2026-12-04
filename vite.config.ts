@@ -19,6 +19,7 @@ export default defineConfig(() => {
         },
         includeAssets: [
           'icon.svg',
+          'darul-quran-logo.png',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
@@ -31,8 +32,8 @@ export default defineConfig(() => {
           short_name: 'Darul Quran',
           description:
             'Connected Student, Teacher, Parent & Admin Portals for Quran, Tajweed, Hifz, Live Zoom Sabak & Fees.',
-          theme_color: '#0A1931',
-          background_color: '#0A1931',
+          theme_color: '#0B4AA2',
+          background_color: '#FFFFFF',
           display: 'standalone',
           orientation: 'any',
           scope: '/',

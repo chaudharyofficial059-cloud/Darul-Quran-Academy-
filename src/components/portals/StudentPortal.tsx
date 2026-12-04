@@ -516,7 +516,13 @@ export function StudentPortal({ student, firebaseUser, courses, onSignOut }: Stu
 
   const isActivationLocked =
     !isReadOnlyPreview &&
-    (student.studentActivated === false || (admissionFeeUnsettled && student.studentActivated !== true));
+    !student.isDemo &&
+    (student.studentActivated === false ||
+      (admissionFeeUnsettled && student.studentActivated !== true) ||
+      (!student.studentCode &&
+        !student.admissionId &&
+        (!student.assignedBatchIds || student.assignedBatchIds.length === 0) &&
+        student.studentActivated !== true));
 
   if (isActivationLocked) {
     return (

@@ -293,14 +293,17 @@ export async function registerUserWithEmail(input: {
   if (emailLower === BOOTSTRAP_ADMIN_EMAIL) {
     throw new Error('This email address is reserved for the Super Admin Portal (/admin).');
   }
+  if (input.role === 'male_student' || input.role === 'female_student') {
+    throw new Error(
+      'STUDENT_PORTAL_LOCKED: Student accounts cannot self-register. A Parent must log in at /parent, submit the child’s Admission Form, wait for Admin approval, and complete the Admission Fee payment first.'
+    );
+  }
   const allowedSelfRoles = [
-    'male_student',
-    'female_student',
     'parent',
     'male_teacher',
     'female_teacher',
   ] as const;
-  if (!allowedSelfRoles.includes(input.role)) {
+  if (!allowedSelfRoles.includes(input.role as (typeof allowedSelfRoles)[number])) {
     throw new Error('Selected registration role is invalid.');
   }
 
@@ -590,6 +593,26 @@ export async function ensureMadrasaUser(
           // Keep existing profile if claim update was blocked
         }
       }
+      if (
+        (data.role === 'male_student' || data.role === 'female_student') &&
+        !data.isDemo
+      ) {
+        if (data.studentActivated === false) {
+          throw new Error(
+            'STUDENT_PORTAL_LOCKED: Student Portal is locked until the Admission Fee payment is completed and your Parent activates your Student login link inside /parent.'
+          );
+        }
+        if (
+          data.studentActivated !== true &&
+          !data.studentCode &&
+          !data.admissionId &&
+          (!data.assignedBatchIds || data.assignedBatchIds.length === 0)
+        ) {
+          throw new Error(
+            'STUDENT_PORTAL_LOCKED: Student Portal is locked. Self-created student accounts require a Parent-submitted Admission Form, Admin approval, and verified Admission Fee payment.'
+          );
+        }
+      }
       return data;
     }
 
@@ -610,19 +633,38 @@ export async function ensureMadrasaUser(
       );
     }
 
+    if (!isBootstrapAdmin && !isInAdminTable) {
+      if (provisioned?.role === 'male_student' || provisioned?.role === 'female_student') {
+        if (!provisioned.isDemo && provisioned.studentActivated === false) {
+          throw new Error(
+            'STUDENT_PORTAL_LOCKED: Your admission has been approved, but the Student Portal stays locked until the Admission Fee payment is completed and your Parent activates your Student link in /parent.'
+          );
+        }
+      } else if (!provisioned?.role) {
+        const attemptingStudentLogin =
+          portalTarget === 'student' ||
+          resolvedHint?.role === 'male_student' ||
+          resolvedHint?.role === 'female_student' ||
+          (!portalTarget && !resolvedHint);
+        if (attemptingStudentLogin) {
+          throw new Error(
+            'STUDENT_PORTAL_LOCKED: Student Portal is locked. A Parent must log in at /parent, submit the child’s Admission Form, get Admin approval, and pay the Admission Fee before a student can sign in.'
+          );
+        }
+      }
+    }
+
     let safeHintRole: UserRole =
       resolvedHint?.role &&
-      ['male_student', 'female_student', 'parent', 'male_teacher', 'female_teacher'].includes(resolvedHint.role)
+      ['parent', 'male_teacher', 'female_teacher'].includes(resolvedHint.role)
         ? resolvedHint.role
-        : 'male_student';
+        : 'parent';
 
     if (!provisioned?.role && portalTarget) {
       if (portalTarget === 'teacher' && safeHintRole !== 'male_teacher' && safeHintRole !== 'female_teacher') {
         safeHintRole = resolvedHint?.gender === 'female' ? 'female_teacher' : 'male_teacher';
       } else if (portalTarget === 'parent') {
         safeHintRole = 'parent';
-      } else if (portalTarget === 'student' && safeHintRole !== 'male_student' && safeHintRole !== 'female_student') {
-        safeHintRole = resolvedHint?.gender === 'female' ? 'female_student' : 'male_student';
       }
     }
 
@@ -2762,6 +2804,9 @@ export async function admitStudentDirectlyByAdmin(input: {
 
   let studentUid = existing?.uid || '';
   let statusNote = '';
+  const isZeroDirectFee = Number(input.course.admissionFeeInr || 0) <= 0;
+  const provisionalFeeKey = studentUid || sanitizeId(`stu-dir-${Date.now()}`);
+  const feeId = sanitizeId(`fee-adm-${provisionalFeeKey.slice(0, 14)}-${Date.now().toString().slice(-6)}`);
 
   if (existing) {
     studentUid = existing.uid;
@@ -2772,6 +2817,9 @@ export async function admitStudentDirectlyByAdmin(input: {
       role: studentRole,
       phone: clampStr(input.phone, MADRASA_LIMITS.phoneMax),
       currentCourseId: input.course.id,
+      admissionFeeId: feeId,
+      studentActivated: isZeroDirectFee,
+      ...(isZeroDirectFee ? { activatedAt: serverTimestamp() } : {}),
       ...(input.batch
         ? {
             assignedBatchIds: arrayUnion(input.batch.id),
@@ -2789,7 +2837,9 @@ export async function admitStudentDirectlyByAdmin(input: {
       isActive: true,
       updatedAt: serverTimestamp(),
     });
-    statusNote = 'Enrolled existing account immediately.';
+    statusNote = isZeroDirectFee
+      ? 'Enrolled existing account immediately.'
+      : 'Enrolled existing account; Student Portal unlocks after Admission Fee settlement.';
   } else if (input.password && input.password.trim().length >= 6) {
     try {
       const created = await createProvisionedAuthUser(emailLower, input.password.trim(), displayName);
@@ -2809,6 +2859,9 @@ export async function admitStudentDirectlyByAdmin(input: {
         approvalStatus: 'approved',
         isActive: true,
         currentCourseId: input.course.id,
+        admissionFeeId: feeId,
+        studentActivated: isZeroDirectFee,
+        ...(isZeroDirectFee ? { activatedAt: serverTimestamp() } : {}),
         ...(input.batch
           ? {
               assignedBatchIds: [input.batch.id],
@@ -2826,14 +2879,16 @@ export async function admitStudentDirectlyByAdmin(input: {
         updatedAt: serverTimestamp(),
       };
       await setDoc(doc(db, 'users', studentUid), newUser);
-      statusNote = 'Created Firebase login + live student profile.';
+      statusNote = isZeroDirectFee
+        ? 'Created Firebase login + live student profile.'
+        : 'Created Firebase login; Student Portal stays locked until Admission Fee is paid.';
     } catch {
-      studentUid = sanitizeId(`stu-dir-${Date.now()}`);
+      studentUid = provisionalFeeKey;
     }
   }
 
   if (!studentUid || studentUid.startsWith('stu-dir-')) {
-    studentUid = studentUid || sanitizeId(`stu-dir-${Date.now()}`);
+    studentUid = studentUid || provisionalFeeKey;
     await setDoc(doc(db, 'provisioned_accounts', emailLower), {
       email: emailLower,
       displayName,
@@ -2843,6 +2898,9 @@ export async function admitStudentDirectlyByAdmin(input: {
       role: studentRole,
       studentCode,
       placeholderStudentUid: studentUid,
+      admissionFeeId: feeId,
+      studentActivated: isZeroDirectFee,
+      ...(isZeroDirectFee ? { activatedAt: serverTimestamp() } : {}),
       currentCourseId: input.course.id,
       assignedBatchIds: input.batch ? [input.batch.id] : [],
       assignedTeacherUid: input.batch?.teacherUid || '',
@@ -2851,7 +2909,9 @@ export async function admitStudentDirectlyByAdmin(input: {
       linkedParentNames: input.parentUser ? [input.parentUser.displayName] : [],
       updatedAt: serverTimestamp(),
     });
-    statusNote = 'Pre-provisioned student profile; student claims batch & fees on Google Sign-In.';
+    statusNote = isZeroDirectFee
+      ? 'Pre-provisioned student profile; student claims batch on Google Sign-In.'
+      : 'Pre-provisioned student profile; locked until Admission Fee is paid.';
   }
 
   const wb = writeBatch(db);
@@ -2869,7 +2929,6 @@ export async function admitStudentDirectlyByAdmin(input: {
     });
   }
 
-  const feeId = sanitizeId(`fee-adm-${studentUid.slice(0, 14)}-${Date.now().toString().slice(-6)}`);
   wb.set(doc(db, 'fee_records', feeId), {
     id: feeId,
     studentUid,
@@ -4742,6 +4801,12 @@ export async function adminReviewFeePayment(input: {
   if (fee.feeType === 'admission' && fee.admissionId) {
     await updateDoc(doc(db, 'admissions', fee.admissionId), {
       admissionFeeStatus: decision === 'verified' ? 'verified' : 'pending',
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  } else if (fee.feeType === 'admission' && !fee.admissionId && decision === 'verified' && fee.studentUid) {
+    await updateDoc(doc(db, 'users', fee.studentUid), {
+      studentActivated: true,
+      activatedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     }).catch(() => {});
   }

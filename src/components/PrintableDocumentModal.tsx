@@ -277,17 +277,19 @@ export function PrintableDocumentModal({ doc, onClose }: PrintableDocumentModalP
 
         <div ref={containerRef} className="p-6 sm:p-8 print-only-container space-y-6 bg-white">
           {/* Academy Official Header */}
-          <div className="border-b-2 border-amber-600/60 pb-4 flex items-center justify-between gap-4">
+          <div className="border-b-2 border-[#0B4AA2] pb-4 flex items-center justify-between gap-4">
             <div>
-              <div className="text-xs font-semibold tracking-wider text-amber-700">
+              <div className="text-xs font-semibold tracking-wider text-[#059669]">
                 OFFICIAL ACADEMY DOCUMENT
               </div>
-              <h2 className="text-xl font-bold text-[#0F2547]">DARUL QURAN ACADEMY</h2>
+              <h2 className="text-xl font-bold text-[#0B4AA2]">DARUL QURAN ACADEMY</h2>
               <div className="font-arabic text-base text-slate-700">دار القرآن أكاديمي</div>
             </div>
-            <div className="w-12 h-12 rounded-lg bg-[#0F2547] text-amber-300 flex items-center justify-center font-arabic text-2xl font-bold">
-              اقرأ
-            </div>
+            <img
+              src="/darul-quran-logo.png"
+              alt="Darul Quran Academy Logo"
+              className="w-16 h-14 object-contain rounded-lg bg-white border border-slate-200 p-1 shrink-0"
+            />
           </div>
 
           {doc.type === 'receipt' && (

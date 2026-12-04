@@ -194,16 +194,20 @@ export function ProfileSettingsPanel({
     <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-200">
         <div className="flex items-center gap-4">
-          <div className="w-16 h-16 rounded-xl bg-slate-100 border border-slate-200 overflow-hidden flex items-center justify-center shrink-0">
+          <div className="w-16 h-16 rounded-xl bg-white border border-slate-200 overflow-hidden flex items-center justify-center shrink-0 p-1">
             {userProfile.photoURL ? (
               <img
                 src={userProfile.photoURL}
                 alt={userProfile.displayName}
                 referrerPolicy="no-referrer"
-                className="w-full h-full object-cover"
+                className="w-full h-full object-cover rounded-lg"
               />
             ) : (
-              <span className="font-arabic text-2xl font-bold text-[#0F2547]">اقرأ</span>
+              <img
+                src="/darul-quran-logo.png"
+                alt="Darul Quran Academy"
+                className="w-full h-full object-contain"
+              />
             )}
           </div>
           <div>

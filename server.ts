@@ -108,8 +108,39 @@ async function firestorePatchDoc(
   docPath: string,
   idToken: string,
   fields: Record<string, unknown>,
-  fieldPaths: string[]
+  fieldPaths: string[],
+  serverTimestampFields: string[] = []
 ): Promise<{ ok: boolean; status: number }> {
+  if (serverTimestampFields.length > 0) {
+    const commitUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      firebaseConfig.projectId
+    )}/databases/${encodeURIComponent(FIRESTORE_DB_ID)}/documents:commit`;
+    const docName = `projects/${firebaseConfig.projectId}/databases/${FIRESTORE_DB_ID}/documents/${docPath}`;
+    const writeObj: Record<string, unknown> = {
+      update: {
+        name: docName,
+        fields,
+      },
+      updateMask: {
+        fieldPaths,
+      },
+      updateTransforms: serverTimestampFields.map((fp) => ({
+        fieldPath: fp,
+        setToServerValue: 'REQUEST_TIME',
+      })),
+    };
+    const res = await fetch(commitUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ writes: [writeObj] }),
+      signal: AbortSignal.timeout(10000),
+    });
+    return { ok: res.ok, status: res.status };
+  }
+
   const maskParams = fieldPaths.map((fp) => `updateMask.fieldPaths=${encodeURIComponent(fp)}`).join('&');
   const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
     firebaseConfig.projectId
@@ -2067,7 +2098,6 @@ async function startServer() {
     // Attempt Firestore settlement if caller is Admin (non-admin requires deployed Cloud Function verifyRazorpayFeePayment)
     let serverSettled = false;
     if (await isCallerAdmin(user, idToken)) {
-      const nowIso = new Date().toISOString();
       const patchRes = await firestorePatchDoc(
         `fee_records/${encodeURIComponent(feeId)}`,
         idToken,
@@ -2079,8 +2109,6 @@ async function startServer() {
           razorpayPaymentId: { stringValue: razorpayPaymentId },
           transactionId: { stringValue: razorpayPaymentId },
           receiptNumber: { stringValue: receiptNumber },
-          paidAt: { timestampValue: nowIso },
-          updatedAt: { timestampValue: nowIso },
         },
         [
           'paidAmountInr',
@@ -2090,9 +2118,8 @@ async function startServer() {
           'razorpayPaymentId',
           'transactionId',
           'receiptNumber',
-          'paidAt',
-          'updatedAt',
-        ]
+        ],
+        ['paidAt', 'updatedAt']
       );
       serverSettled = patchRes.ok;
       if (serverSettled && fee.feeType === 'admission' && typeof fee.admissionId === 'string' && SAFE_ID_REGEX.test(fee.admissionId)) {
@@ -2101,9 +2128,9 @@ async function startServer() {
           idToken,
           {
             admissionFeeStatus: { stringValue: 'paid' },
-            updatedAt: { timestampValue: nowIso },
           },
-          ['admissionFeeStatus', 'updatedAt']
+          ['admissionFeeStatus'],
+          ['updatedAt']
         ).catch(() => {});
       }
     }
@@ -2516,10 +2543,9 @@ async function startServer() {
       idToken,
       {
         studentActivated: { booleanValue: true },
-        activatedAt: { timestampValue: nowIso },
-        updatedAt: { timestampValue: nowIso },
       },
-      ['studentActivated', 'activatedAt', 'updatedAt']
+      ['studentActivated'],
+      ['activatedAt', 'updatedAt']
     );
     if (!admPatch.ok) {
       res.status(403).json({ error: 'Admission activation was rejected by security rules.' });
@@ -2540,10 +2566,9 @@ async function startServer() {
           idToken,
           {
             studentActivated: { booleanValue: true },
-            activatedAt: { timestampValue: nowIso },
-            updatedAt: { timestampValue: nowIso },
           },
-          ['studentActivated', 'activatedAt', 'updatedAt']
+          ['studentActivated'],
+          ['activatedAt', 'updatedAt']
         ).catch(() => {});
       }
     }
@@ -2557,10 +2582,9 @@ async function startServer() {
         idToken,
         {
           studentActivated: { booleanValue: true },
-          activatedAt: { timestampValue: nowIso },
-          updatedAt: { timestampValue: nowIso },
         },
-        ['studentActivated', 'activatedAt', 'updatedAt']
+        ['studentActivated'],
+        ['activatedAt', 'updatedAt']
       ).catch(() => {});
     }
 

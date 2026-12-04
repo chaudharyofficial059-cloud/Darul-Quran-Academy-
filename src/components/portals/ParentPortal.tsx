@@ -817,9 +817,11 @@ export function ParentPortal({
     return (
       <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-lg bg-[#1E40AF]/10 text-[#1E40AF] flex items-center justify-center font-arabic text-lg font-bold">
-            اقرأ
-          </div>
+          <img
+            src="/darul-quran-logo.png"
+            alt="Darul Quran Academy"
+            className="w-11 h-10 rounded-lg bg-white border border-blue-200 p-0.5 object-contain shrink-0"
+          />
           <div>
             <div className="text-[11px] text-slate-500">Monitoring Student</div>
             <div className="text-sm font-bold text-slate-900">
@@ -2244,16 +2246,20 @@ export function ParentPortal({
           {selectedChild && (
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
               <div className="flex items-center gap-4 pb-4 border-b border-slate-200">
-                <div className="w-16 h-16 rounded-xl bg-slate-100 border border-slate-200 overflow-hidden flex items-center justify-center">
+                <div className="w-16 h-16 rounded-xl bg-white border border-slate-200 overflow-hidden flex items-center justify-center p-1">
                   {selectedChild.photoURL ? (
                     <img
                       src={selectedChild.photoURL}
                       alt={selectedChild.displayName}
                       referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover"
+                      className="w-full h-full object-cover rounded-lg"
                     />
                   ) : (
-                    <span className="font-arabic text-2xl font-bold text-[#1E40AF]">اقرأ</span>
+                    <img
+                      src="/darul-quran-logo.png"
+                      alt="Darul Quran Academy"
+                      className="w-full h-full object-contain"
+                    />
                   )}
                 </div>
                 <div>

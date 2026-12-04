@@ -491,6 +491,7 @@ service cloud.firestore {
                 hasProvisionedAccount() &&
                 incoming().role == getProvisionedAccount().role &&
                 incoming().approvalStatus == 'approved' &&
+                (!(incoming().role in ['male_student', 'female_student']) || !('studentActivated' in getProvisionedAccount()) || getProvisionedAccount().studentActivated == true) &&
                 (!('studentActivated' in getProvisionedAccount()) || incoming().studentActivated == getProvisionedAccount().studentActivated) &&
                 (!('admissionId' in getProvisionedAccount()) || incoming().admissionId == getProvisionedAccount().admissionId) &&
                 (!('admissionFeeId' in getProvisionedAccount()) || incoming().admissionFeeId == getProvisionedAccount().admissionFeeId)
@@ -507,9 +508,9 @@ service cloud.firestore {
                 !('activatedAt' in incoming()) &&
                 !('admissionId' in incoming()) &&
                 !('admissionFeeId' in incoming()) &&
-                incoming().role in ['male_student', 'female_student', 'parent', 'male_teacher', 'female_teacher'] && (
+                incoming().role in ['parent', 'male_teacher', 'female_teacher'] && (
                   (incoming().role in ['male_teacher', 'female_teacher'] && incoming().approvalStatus == 'pending') ||
-                  (incoming().role in ['male_student', 'female_student', 'parent'] && incoming().approvalStatus == 'approved')
+                  (incoming().role == 'parent' && incoming().approvalStatus == 'approved')
                 )
               )
             )

@@ -192,6 +192,14 @@ function AppContent() {
           });
           consumePendingAuthPortalTarget();
           await signOutUser().catch(() => {});
+        } else if (rawMsg.includes('STUDENT_PORTAL_LOCKED')) {
+          const cleanMsg = rawMsg.replace(/^STUDENT_PORTAL_LOCKED:\s*/i, '');
+          setLastPortalAuthError({
+            portal: pendingTarget || liveRoutePortal || 'student',
+            message: cleanMsg,
+          });
+          consumePendingAuthPortalTarget();
+          await signOutUser().catch(() => {});
         } else {
           console.error('Auth profile error:', err);
         }
@@ -262,13 +270,17 @@ function AppContent() {
 
   if (!authReady || (firebaseUser && !userProfile) || (firebaseUser && !adminCheckDone)) {
     return (
-      <div className="min-h-screen bg-[#07152B] text-white flex flex-col items-center justify-center p-6 gap-4">
-        <div className="w-14 h-14 rounded-2xl bg-amber-500/15 border border-amber-400/40 flex items-center justify-center">
-          <span className="font-arabic text-3xl font-bold text-amber-300">اقرأ</span>
+      <div className="min-h-screen bg-gradient-to-b from-[#082B6B] via-[#0B4AA2] to-[#065F46] text-white flex flex-col items-center justify-center p-6 gap-4">
+        <div className="w-24 h-20 rounded-2xl bg-white shadow-xl border-2 border-emerald-400/50 flex items-center justify-center p-2">
+          <img
+            src="/darul-quran-logo.png"
+            alt="Darul Quran Academy"
+            className="w-full h-full object-contain"
+          />
         </div>
         <div className="text-center">
-          <div className="text-sm font-bold tracking-wider text-amber-300">DARUL QURAN ACADEMY</div>
-          <div className="text-xs text-slate-300 mt-1">Loading secure portal session...</div>
+          <div className="text-sm font-bold tracking-wider text-white">DARUL QURAN ACADEMY</div>
+          <div className="text-xs text-emerald-200 mt-1">Loading secure portal session...</div>
         </div>
       </div>
     );

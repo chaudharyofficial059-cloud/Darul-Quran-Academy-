@@ -66,12 +66,12 @@ const PORTAL_THEMES: Record<
     portalTitle: 'Teacher Portal',
   },
   parent: {
-    sidebarBg: 'bg-gradient-to-b from-[#172554] via-[#1E3A8A] to-[#1D4ED8]',
-    sidebarBorder: 'border-blue-800/50',
-    activeItem: 'bg-amber-400/20 text-amber-100 border border-amber-300/30',
+    sidebarBg: 'bg-gradient-to-b from-[#082B6B] via-[#0B4AA2] to-[#065F46]',
+    sidebarBorder: 'border-emerald-400/25',
+    activeItem: 'bg-emerald-500/25 text-white border border-emerald-300/45',
     hoverItem: 'text-blue-100 hover:bg-white/10 hover:text-white',
-    accentBtn: 'bg-[#1E40AF] hover:bg-[#1D4ED8] text-white',
-    headerAccent: 'text-[#1E40AF]',
+    accentBtn: 'bg-[#0B4AA2] hover:bg-[#08367A] text-white',
+    headerAccent: 'text-[#0B4AA2]',
     portalTitle: 'Parent Portal',
   },
   admin: {
@@ -112,17 +112,17 @@ export function PortalShell({
       <div className={`px-5 py-5 border-b ${theme.sidebarBorder} flex items-center justify-between gap-3`}>
         <div className="min-w-0">
           <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-lg bg-amber-500/15 border border-amber-400/40 flex items-center justify-center shrink-0">
-              <span className="font-arabic text-lg font-bold text-amber-300 leading-none">
-                اقرأ
-              </span>
-            </div>
+            <img
+              src="/darul-quran-logo.png"
+              alt="Darul Quran Academy"
+              className="w-10 h-10 rounded-lg bg-white p-0.5 object-contain border border-white/30 shrink-0 shadow-xs"
+            />
             <div className="min-w-0">
-              <div className="text-xs font-bold tracking-wider text-amber-300 truncate">
+              <div className="text-xs font-bold tracking-wider text-white truncate">
                 DARUL QURAN
               </div>
-              <div className="font-arabic text-xs text-white/80 truncate">
-                دار القرآن أكاديمي
+              <div className="text-[11px] font-medium text-emerald-300 truncate">
+                ACADEMY · Online Madrasa
               </div>
             </div>
           </div>
