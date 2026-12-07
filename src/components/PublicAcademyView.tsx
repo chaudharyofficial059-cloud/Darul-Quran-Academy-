@@ -44,8 +44,8 @@ import {
   SafeguardingPolicy,
   getPortalForRole,
 } from '../types/madrasa';
-import { PWAInstallBanner } from './PWAInstallBanner';
 import { PrintableDocumentModal, PrintableDocPayload } from './PrintableDocumentModal';
+import { LanguageSwitcherCompact, useLanguage } from '../i18n/LanguageContext';
 
 const HERO_IMAGE = '/assets/aistudio/file_00000000e50481fa8bc5ddfc882cbc32_15553bc2.png';
 
@@ -64,6 +64,7 @@ export function PublicAcademyView({
   dedicatedPortal = null,
   onNavigateRoute,
 }: PublicAcademyViewProps) {
+  const { t, dir } = useLanguage();
   const displayCourses = courses.length > 0 ? courses : INITIAL_MADRASA_COURSES;
   const [feeSettings, setFeeSettings] = useState<AcademyFeeSettings>(DEFAULT_FEE_SETTINGS);
 
@@ -276,7 +277,7 @@ export function PublicAcademyView({
         setAuthModalOpen(false);
       } else {
         await resetUserPassword(authEmail);
-        setAuthMsg('Password reset link sent to ' + authEmail);
+        setAuthMsg(`${t('passwordResetSent')} ${authEmail}`);
       }
     } catch (err) {
       consumePendingAuthPortalTarget();
@@ -310,7 +311,7 @@ export function PublicAcademyView({
     e.preventDefault();
     setAdmError('');
     if (!parentConsent) {
-      setAdmError('Parent / Guardian consent is mandatory to submit an admission application.');
+      setAdmError(t('parentConsentRequired'));
       return;
     }
     setSubmittingAdm(true);
@@ -423,18 +424,18 @@ export function PublicAcademyView({
     <div className="p-6 space-y-4">
       {!isLockedRoute && (
         <div>
-          <div className="text-[11px] font-semibold text-slate-500 mb-1.5">Select Portal</div>
+          <div className="text-[11px] font-semibold text-slate-500 mb-1.5">{t('selectPortal')}</div>
           <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg text-[11px] font-semibold">
             {(['parent', 'student'] as const).map((p) => (
               <button
                 key={p}
                 type="button"
                 onClick={() => openPortalAuth(p, authTab === 'register' && p === 'parent' ? 'register' : 'signin')}
-                className={`py-1.5 rounded-md capitalize cursor-pointer ${
+                className={`py-1.5 rounded-md cursor-pointer ${
                   selectedPortal === p ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
                 }`}
               >
-                {p === 'parent' ? 'Parent Portal' : 'Student Portal (Locked)'}
+                {p === 'parent' ? t('parentPortalOption') : t('studentPortalLockedOption')}
               </button>
             ))}
           </div>
@@ -442,20 +443,20 @@ export function PublicAcademyView({
       )}
 
       <div className="flex gap-1 p-1 bg-slate-100 rounded-lg text-xs font-medium">
-        {(['signin', ...(selectedPortal !== 'admin' && selectedPortal !== 'student' ? ['register' as const] : []), 'reset'] as const).map((t) => (
+        {(['signin', ...(selectedPortal !== 'admin' && selectedPortal !== 'student' ? ['register' as const] : []), 'reset'] as const).map((tabKey) => (
           <button
-            key={t}
+            key={tabKey}
             type="button"
             onClick={() => {
-              setAuthTab(t);
+              setAuthTab(tabKey);
               setAuthErr('');
               setAuthMsg('');
             }}
             className={`flex-1 py-1.5 rounded-md cursor-pointer ${
-              authTab === t ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+              authTab === tabKey ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
             }`}
           >
-            {t === 'signin' ? 'Sign In' : t === 'register' ? 'Register' : 'Reset Password'}
+            {tabKey === 'signin' ? t('signIn') : tabKey === 'register' ? t('register') : t('resetPassword')}
           </button>
         ))}
       </div>
@@ -464,22 +465,22 @@ export function PublicAcademyView({
         <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-1.5 text-[11px] text-amber-950">
           <div className="inline-flex items-center gap-1.5 font-bold uppercase tracking-wide text-amber-800">
             <Lock className="w-3.5 h-3.5" />
-            <span>Student Portal Access Gate</span>
+            <span>{t('studentAccessGateTitle')}</span>
           </div>
           <p className="leading-relaxed">
-            Student self-registration is locked. A Parent must sign in at <strong className="font-mono">/parent</strong>, submit the child&apos;s Admission Form, receive Admin confirmation, pay the Admission Fee, and activate the Student link before a student can log in here.
+            {t('studentAccessGateDesc')}
           </p>
         </div>
       ) : selectedPortal !== 'admin' ? (
         <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 space-y-2">
           <div className="text-[11px] text-slate-500">
             {authTab === 'register'
-              ? 'Select your portal role & gender for this new account:'
-              : 'Existing accounts always verify their database role; below applies only to first-time Google sign-ups:'}
+              ? t('selectPortalRoleDesc')
+              : t('existingAccountsHint')}
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-[11px] font-medium text-slate-700 mb-1">Portal Role</label>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">{t('portalRoleLabel')}</label>
               <select
                 value={authRole}
                 onChange={(e) => {
@@ -492,31 +493,31 @@ export function PublicAcademyView({
               >
                 {selectedPortal === 'teacher' && (
                   <>
-                    <option value="male_teacher">Male Teacher (Ustadh)</option>
-                    <option value="female_teacher">Female Teacher (Ustadha)</option>
+                    <option value="male_teacher">{t('maleTeacherOption')}</option>
+                    <option value="female_teacher">{t('femaleTeacherOption')}</option>
                   </>
                 )}
                 {selectedPortal === 'parent' && (
-                  <option value="parent">Parent / Guardian</option>
+                  <option value="parent">{t('parentGuardianOption')}</option>
                 )}
               </select>
             </div>
             <div>
-              <label className="block text-[11px] font-medium text-slate-700 mb-1">Gender</label>
+              <label className="block text-[11px] font-medium text-slate-700 mb-1">{t('genderLabel')}</label>
               <select
                 value={authGender}
                 onChange={(e) => setAuthGender(e.target.value as GenderType)}
                 className="w-full px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white"
               >
-                <option value="male">Male</option>
-                <option value="female">Female</option>
+                <option value="male">{t('maleLabel')}</option>
+                <option value="female">{t('femaleLabel')}</option>
               </select>
             </div>
           </div>
         </div>
       ) : (
         <div className="bg-purple-50 border border-purple-200 rounded-lg p-2.5 text-[11px] text-purple-900">
-          Authorized Academy Administration only. Teachers, Students, and Parents must sign in using their separate accounts on their own portals.
+          {t('adminOnlyNotice')}
         </div>
       )}
 
@@ -524,7 +525,7 @@ export function PublicAcademyView({
         {authTab === 'register' && selectedPortal !== 'admin' && (
           <>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">{t('fullNameLabel')}</label>
               <input
                 type="text"
                 required
@@ -534,7 +535,7 @@ export function PublicAcademyView({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Mobile / WhatsApp</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">{t('mobileWhatsappLabel')}</label>
               <input
                 type="tel"
                 value={authPhone}
@@ -547,21 +548,21 @@ export function PublicAcademyView({
 
         <div>
           <label className="block text-xs font-medium text-slate-700 mb-1">
-            {selectedPortal.charAt(0).toUpperCase() + selectedPortal.slice(1)} Email Address
+            {t('emailAddressLabel')}
           </label>
           <input
             type="email"
             required
             value={authEmail}
             onChange={(e) => setAuthEmail(e.target.value)}
-            placeholder={`Enter your ${selectedPortal} account email`}
+            placeholder={t('enterEmailPlaceholder')}
             className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
           />
         </div>
 
         {authTab !== 'reset' && (
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Password</label>
+            <label className="block text-xs font-medium text-slate-700 mb-1">{t('passwordLabel')}</label>
             <input
               type="password"
               required
@@ -590,18 +591,18 @@ export function PublicAcademyView({
           className="w-full py-2.5 text-xs font-semibold text-white bg-[#0F2547] hover:bg-[#163668] rounded-lg cursor-pointer"
         >
           {authBusy
-            ? 'Please wait...'
+            ? t('pleaseWait')
             : authTab === 'signin'
-              ? `Sign In to ${selectedPortal.charAt(0).toUpperCase() + selectedPortal.slice(1)} Portal`
+              ? t('signInToPortal')
               : authTab === 'register'
-                ? `Create ${selectedPortal.charAt(0).toUpperCase() + selectedPortal.slice(1)} Account`
-                : 'Send Password Reset Email'}
+                ? t('createAccount')
+                : t('sendPasswordReset')}
         </button>
       </form>
 
       <div className="relative flex py-1 items-center">
         <div className="flex-grow border-t border-slate-200" />
-        <span className="shrink mx-3 text-[11px] text-slate-400">or instant verified login</span>
+        <span className="shrink mx-3 text-[11px] text-slate-400">{t('orInstantLogin')}</span>
         <div className="flex-grow border-t border-slate-200" />
       </div>
 
@@ -611,12 +612,16 @@ export function PublicAcademyView({
         onClick={() => void handleGoogleLogin()}
         className="w-full py-2.5 text-xs font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg cursor-pointer"
       >
-        Continue with Google (
+        {t('continueWithGoogle')} (
         {selectedPortal === 'admin'
-          ? 'Admin Only'
+          ? t('googleAdminOnly')
           : selectedPortal === 'student'
-            ? 'Activated Student Only'
-            : authRole.replace('_', ' ')}
+            ? t('googleStudentOnly')
+            : selectedPortal === 'parent'
+              ? t('parentGuardianOption')
+              : authGender === 'female'
+                ? t('femaleTeacherOption')
+                : t('maleTeacherOption')}
         )
       </button>
     </div>
@@ -628,57 +633,58 @@ export function PublicAcademyView({
       student: {
         bg: 'from-[#07152B] via-[#0F2547] to-[#133262]',
         headBg: 'bg-[#0F2547]',
-        title: 'Student Portal Login',
-        subtitle: 'Live Zoom Sabak, Audio Sabak Recitation, Homework, Attendance & Progress.',
+        title: t('studentPortalLoginTitle'),
+        subtitle: t('studentPortalLoginSubtitle'),
       },
       teacher: {
         bg: 'from-[#02261D] via-[#064E3B] to-[#065F46]',
         headBg: 'bg-[#064E3B]',
-        title: 'Teacher Portal Login (Ustadh / Ustadha)',
-        subtitle: 'Manage assigned Quran batches, start Live Zoom classes, mark attendance & grade work.',
+        title: t('teacherPortalLoginTitle'),
+        subtitle: t('teacherPortalLoginSubtitle'),
       },
       parent: {
         bg: 'from-[#082B6B] via-[#0B4AA2] to-[#065F46]',
         headBg: 'bg-gradient-to-r from-[#0B4AA2] to-[#059669]',
-        title: 'Parent / Guardian Portal Login',
-        subtitle: 'Track linked children, open Student Portal links, inspect reports & pay fees online.',
+        title: t('parentPortalLoginTitle'),
+        subtitle: t('parentPortalLoginSubtitle'),
       },
       admin: {
         bg: 'from-[#1F0438] via-[#3B0764] to-[#4C1D95]',
         headBg: 'bg-[#3B0764]',
-        title: 'Super Admin / Admin Portal Login',
-        subtitle: 'Authorized Academy Administration only. Teachers, Students & Parents must use their own portal URL.',
+        title: t('adminPortalLoginTitle'),
+        subtitle: t('adminPortalLoginSubtitle'),
       },
     };
     const meta = themeMap[dedicatedPortal];
     const isParentDedicated = dedicatedPortal === 'parent';
 
     return (
-      <div className={`min-h-screen bg-gradient-to-b ${meta.bg} flex flex-col`}>
-        <PWAInstallBanner portalLabel={meta.title} />
-
-        <header className="px-6 py-4 flex flex-wrap items-center justify-between gap-4 border-b border-white/15 text-white max-w-6xl w-full mx-auto">
+      <div dir={dir} className={`min-h-screen bg-[#082B6B] bg-gradient-to-b ${meta.bg} flex flex-col`}>
+        <header className="px-6 py-4 flex flex-wrap items-center justify-between gap-4 border-b border-amber-300/20 text-white max-w-6xl w-full mx-auto">
           <button
             type="button"
             onClick={() => onNavigateRoute?.('/')}
             className="inline-flex items-center gap-2 text-xs font-medium text-emerald-200 hover:text-white cursor-pointer"
           >
-            <ArrowLeft className="w-4 h-4" />
-            <span>Back to DARUL QURAN ACADEMY Home</span>
+            <ArrowLeft className="w-4 h-4 rtl:rotate-180" />
+            <span>{t('backToHome')}</span>
           </button>
-          <span className="px-2.5 py-1 rounded-md border border-white/20 bg-white/10 text-[11px] font-mono text-emerald-200">
-            Role-Locked Access · /{dedicatedPortal}
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            <LanguageSwitcherCompact variant="dark" />
+            <span className="px-2.5 py-1 rounded-md border border-amber-300/30 bg-white/10 text-[11px] font-mono text-amber-200">
+              {t('roleLockedAccess')} · /{dedicatedPortal}
+            </span>
+          </div>
         </header>
 
         <main className="flex-1 flex items-center justify-center p-4 sm:p-8">
           <div
             className={`${
               isParentDedicated ? 'max-w-4xl grid grid-cols-1 md:grid-cols-12' : 'max-w-md'
-            } w-full bg-white rounded-2xl border border-blue-200/60 shadow-2xl overflow-hidden`}
+            } w-full bg-white rounded-2xl border border-amber-200/70 shadow-2xl overflow-hidden`}
           >
             {isParentDedicated && (
-              <div className="hidden md:flex md:col-span-5 bg-gradient-to-b from-blue-50 via-white to-emerald-50 border-r border-slate-200 p-4 flex-col items-center justify-center">
+              <div className="hidden md:flex md:col-span-5 bg-gradient-to-b from-blue-50 via-white to-emerald-50 border-e border-slate-200 p-4 flex-col items-center justify-center">
                 <img
                   src={HERO_IMAGE}
                   alt="Darul Quran Academy Online Madrasa"
@@ -688,7 +694,7 @@ export function PublicAcademyView({
             )}
 
             <div className={isParentDedicated ? 'md:col-span-7 flex flex-col' : ''}>
-              <div className={`${meta.headBg} text-white px-6 py-5 space-y-2`}>
+              <div className={`${meta.headBg} text-white px-6 py-5 space-y-2 border-b border-amber-400/25`}>
                 <div className="flex items-center justify-between gap-3">
                   <div className="flex items-center gap-3 min-w-0">
                     <img
@@ -701,7 +707,7 @@ export function PublicAcademyView({
                         DARUL QURAN ACADEMY
                       </div>
                       <div className="text-[11px] text-emerald-200 truncate">
-                        Online Madrasa · دار القرآن أكاديمي
+                        {t('onlineMadrasaSubtitle')}
                       </div>
                     </div>
                   </div>
@@ -716,49 +722,89 @@ export function PublicAcademyView({
             </div>
           </div>
         </main>
+        <footer className="px-6 py-4 flex flex-wrap items-center justify-center gap-4 text-[11px] text-blue-100/80 border-t border-white/10">
+          <a
+            href="/privacy-policy"
+            onClick={(e) => {
+              if (onNavigateRoute) {
+                e.preventDefault();
+                onNavigateRoute('/privacy-policy');
+              }
+            }}
+            className="hover:text-amber-300 underline"
+          >
+            {t('privacyPolicySafeguarding')}
+          </a>
+          <span>·</span>
+          <a
+            href="/terms-and-conditions"
+            onClick={(e) => {
+              if (onNavigateRoute) {
+                e.preventDefault();
+                onNavigateRoute('/terms-and-conditions');
+              }
+            }}
+            className="hover:text-amber-300 underline"
+          >
+            Terms &amp; Conditions
+          </a>
+          <span>·</span>
+          <a
+            href="/refund-policy"
+            onClick={(e) => {
+              if (onNavigateRoute) {
+                e.preventDefault();
+                onNavigateRoute('/refund-policy');
+              }
+            }}
+            className="hover:text-amber-300 underline"
+          >
+            Refund Policy
+          </a>
+        </footer>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      <PWAInstallBanner />
+    <div dir={dir} className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       {/* 3-Zone Top Header */}
-      <header className="sticky top-0 z-40 bg-[#0B4AA2] text-white border-b border-emerald-400/40 shadow-sm">
-        <div className="max-w-7xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-40 bg-[#082B6B]/95 backdrop-blur-sm text-white border-b border-amber-400/35 shadow-sm">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-6">
           <a href="#top" className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
             <img
               src="/darul-quran-logo.png"
               alt="Darul Quran Academy"
-              className="w-10 h-8 rounded-lg bg-white p-0.5 object-contain border border-white/30 shrink-0"
+              className="w-10 h-8 rounded-lg bg-white p-0.5 object-contain border border-amber-300/60 shrink-0 shadow-xs"
             />
             <span className="font-display text-sm sm:text-base font-bold tracking-wide text-white">
               DARUL QURAN ACADEMY
             </span>
           </a>
 
-          <nav className="hidden md:flex items-center gap-6 text-xs font-medium text-blue-100">
-            <a href="#portals" className="hover:text-emerald-300 transition-colors whitespace-nowrap shrink-0">
-              Student &amp; Parent
+          <nav className="hidden lg:flex items-center gap-6 text-xs font-medium text-blue-100">
+            <a href="#portals" className="hover:text-amber-300 transition-colors whitespace-nowrap shrink-0">
+              {t('parentPortalOption')}
             </a>
-            <a href="#programs" className="hover:text-emerald-300 transition-colors whitespace-nowrap shrink-0">
-              Programs
+            <a href="#programs" className="hover:text-amber-300 transition-colors whitespace-nowrap shrink-0">
+              {t('enrolledProgram')}
             </a>
-            <a href="#admissions" className="hover:text-emerald-300 transition-colors whitespace-nowrap shrink-0">
-              Online Admission
+            <a href="#admissions" className="hover:text-amber-300 transition-colors whitespace-nowrap shrink-0">
+              {t('applyChildAdmissionBtn')}
             </a>
-            <a href="#verify" className="hover:text-emerald-300 transition-colors whitespace-nowrap shrink-0">
-              Track &amp; Verify
+            <a href="#verify" className="hover:text-amber-300 transition-colors whitespace-nowrap shrink-0">
+              {t('trackBtn')} &amp; {t('verifyBtn')}
             </a>
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            <LanguageSwitcherCompact variant="dark" />
             <button
               type="button"
               onClick={() => openPortalAuth('parent', 'signin')}
-              className="px-4 py-2 text-xs font-semibold text-white bg-emerald-500 hover:bg-emerald-400 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
+              className="px-3.5 sm:px-4 py-2 text-xs font-semibold text-white bg-[#047857] hover:bg-[#059669] border border-emerald-400/30 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-xs"
             >
-              Parent Login
+              {t('parentPortalOption')}
             </button>
           </div>
         </div>
@@ -766,7 +812,7 @@ export function PublicAcademyView({
 
       <main id="top" className="flex-1">
         {/* Hero Split */}
-        <section className="bg-gradient-to-br from-[#072661] via-[#0B4AA2] to-[#065F46] text-white border-b border-emerald-400/35">
+        <section className="bg-gradient-to-br from-[#072255] via-[#0B4AA2] to-[#064E3B] islamic-lattice-bg text-white border-b border-amber-400/40">
           <div className="max-w-7xl mx-auto px-6 py-10 lg:py-14">
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-center">
               <div className="lg:col-span-7 flex flex-col justify-center space-y-5">
@@ -774,13 +820,13 @@ export function PublicAcademyView({
                   <img
                     src="/darul-quran-logo.png"
                     alt="Darul Quran Academy Crest"
-                    className="w-14 h-11 rounded-xl bg-white p-1 object-contain shadow-md border border-emerald-300/60 shrink-0"
+                    className="w-14 h-11 rounded-xl bg-white p-1 object-contain shadow-md border border-amber-300/70 shrink-0"
                   />
                   <div>
                     <span className="font-arabic text-2xl sm:text-3xl font-bold text-white leading-none block">
                       دار القرآن أكاديمي
                     </span>
-                    <span className="text-xs font-semibold tracking-wider text-emerald-300">
+                    <span className="text-xs font-semibold tracking-wider text-amber-300">
                       ONLINE ISLAMIC MADRASA
                     </span>
                   </div>
@@ -798,24 +844,24 @@ export function PublicAcademyView({
                 <div className="flex flex-wrap items-center gap-4 pt-2">
                   <a
                     href="#admissions"
-                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-emerald-500 hover:bg-emerald-400 rounded-lg transition-colors whitespace-nowrap shrink-0 shadow-md"
+                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#059669] hover:bg-[#047857] border border-emerald-300/35 rounded-lg transition-colors whitespace-nowrap shrink-0 shadow-md"
                   >
                     <UserPlus className="w-4 h-4" />
-                    <span>Apply for Admission</span>
+                    <span>{t('applyChildAdmissionBtn')}</span>
                   </a>
                   <button
                     type="button"
                     onClick={() => openPortalAuth('parent', 'signin')}
-                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-[#0B4AA2] bg-white hover:bg-blue-50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-md"
+                    className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-[#082B6B] bg-white hover:bg-amber-50 border border-amber-200/80 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer shadow-md"
                   >
                     <Lock className="w-4 h-4" />
-                    <span>Parent Portal Login</span>
+                    <span>{t('parentPortalLoginTitle')}</span>
                   </button>
                 </div>
               </div>
 
               <div className="lg:col-span-5 flex justify-center">
-                <div className="relative w-full max-w-sm rounded-2xl overflow-hidden border-2 border-emerald-300/60 bg-white p-2 shadow-2xl">
+                <div className="relative w-full max-w-sm rounded-2xl overflow-hidden border-2 border-amber-300/60 bg-white p-2 shadow-2xl">
                   <img
                     src={HERO_IMAGE}
                     alt="Darul Quran Academy — Children reading Quran at the Masjid"
@@ -825,11 +871,13 @@ export function PublicAcademyView({
               </div>
             </div>
 
+            <div className="mt-10 academy-gold-divider" />
+
             {/* 4-Column Metric Strip */}
-            <div className="mt-12 pt-8 border-t border-white/20 grid grid-cols-2 lg:grid-cols-4 gap-6 text-xs">
+            <div className="pt-8 grid grid-cols-2 lg:grid-cols-4 gap-6 text-xs">
               <div>
                 <div className="text-blue-200 mb-1">Active Islamic Programs</div>
-                <div className="text-2xl font-bold tabular-nums text-emerald-300">
+                <div className="text-2xl font-bold font-mono tabular-nums text-amber-300">
                   {displayCourses.length}
                 </div>
               </div>
@@ -841,7 +889,7 @@ export function PublicAcademyView({
               </div>
               <div>
                 <div className="text-blue-200 mb-1">Family &amp; Learning Access</div>
-                <div className="text-lg font-bold text-white">Student Portal · Parent App</div>
+                <div className="text-lg font-bold text-white">Student Portal · Parent Portal</div>
               </div>
               <div>
                 <div className="text-blue-200 mb-1">Admissions Desk</div>
@@ -860,23 +908,23 @@ export function PublicAcademyView({
                 Sign In to Your Student or Parent Portal
               </h2>
               <p className="text-xs text-slate-600 mt-1">
-                Students join Live Zoom Sabak and submit Audio Sabak in Google Chrome. Parents manage admissions, fees, and child progress via the Parent Portal or Android App.
+                Students join Live Zoom Sabak and submit Audio Sabak in Google Chrome. Parents manage admissions, fees, and child progress securely via the online Parent Portal.
               </p>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-              {/* Parent Portal & Android App */}
+              {/* Parent & Guardian Portal */}
               <div className="rounded-xl border border-emerald-200 bg-gradient-to-br from-[#082B6B] via-[#0B4AA2] to-[#047857] text-white p-6 flex flex-col justify-between gap-4 shadow-lg">
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <img
-                      src="/pwa-192x192.png"
-                      alt="Darul Quran Parent App Icon"
-                      className="w-12 h-12 rounded-xl object-cover border-2 border-white/40 bg-white shadow-sm"
+                      src="/darul-quran-logo.png"
+                      alt="Darul Quran Parent Portal"
+                      className="w-12 h-12 rounded-xl object-contain border-2 border-white/40 bg-white p-1 shadow-sm"
                     />
-                    <span className="text-[11px] font-mono text-emerald-200">/parent · Darul Quran App</span>
+                    <span className="text-[11px] font-mono text-emerald-200">/parent · Family Portal</span>
                   </div>
-                  <h3 className="text-base font-bold text-white">Parent Portal &amp; Android App</h3>
+                  <h3 className="text-base font-bold text-white">Parent &amp; Guardian Portal</h3>
                   <p className="text-xs text-blue-100 leading-relaxed">
                     Start here: Parents log in or register at /parent, submit child admissions, pay Admission Fees after Admin confirmation, and unlock their child&apos;s Student Portal login link.
                   </p>
@@ -895,17 +943,10 @@ export function PublicAcademyView({
                     >
                       Open /parent
                     </a>
-                    <a
-                      href="/downloads/darul-quran-parent-release.apk"
-                      download="darul-quran-parent-release.apk"
-                      className="px-3 py-2 text-xs font-semibold bg-white hover:bg-blue-50 text-[#0B4AA2] rounded-lg"
-                    >
-                      Download Android APK
-                    </a>
                     <button
                       type="button"
                       onClick={() => openPortalAuth('parent', 'register')}
-                      className="px-3 py-2 text-xs font-medium bg-white/15 hover:bg-white/25 text-white rounded-lg cursor-pointer"
+                      className="px-4 py-2 text-xs font-medium bg-white/15 hover:bg-white/25 text-white rounded-lg cursor-pointer"
                     >
                       Register
                     </button>
@@ -1003,7 +1044,7 @@ export function PublicAcademyView({
             {displayCourses.map((course) => (
               <article
                 key={course.id}
-                className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col"
+                className="bg-white border border-slate-200/90 academy-card hover:shadow-md transition-shadow rounded-xl overflow-hidden flex flex-col"
               >
                 <div className="aspect-[4/3] bg-slate-100 border-b border-slate-200 overflow-hidden">
                   <img
@@ -1072,14 +1113,14 @@ export function PublicAcademyView({
               <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-6 space-y-4">
                 <div className="flex items-center gap-2.5 text-emerald-900 font-bold text-base">
                   <CheckCircle2 className="w-5 h-5" />
-                  <span>Admission Application Submitted Successfully</span>
+                  <span>{t('admSubmittedSuccess')}</span>
                 </div>
                 <p className="text-xs text-slate-700">
-                  Save your Application Number to track status or print your admission copy:
+                  {t('admSaveAppNumHint')}
                 </p>
                 <div className="bg-white border border-emerald-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4">
                   <div>
-                    <div className="text-[11px] text-slate-500">Application Number</div>
+                    <div className="text-[11px] text-slate-500">{t('applicationNumber')}</div>
                     <div className="text-lg font-mono font-bold text-[#0F2547]">
                       {submittedAdm.applicationNumber}
                     </div>
@@ -1090,14 +1131,14 @@ export function PublicAcademyView({
                       onClick={() => setPrintableDoc({ type: 'admission', admission: submittedAdm })}
                       className="px-4 py-2 text-xs font-medium bg-[#0F2547] text-white rounded-lg cursor-pointer"
                     >
-                      Print / Save Admission Form
+                      {t('printSaveAdmForm')}
                     </button>
                     <button
                       type="button"
                       onClick={() => setSubmittedAdm(null)}
                       className="px-4 py-2 text-xs font-medium border border-slate-200 bg-white rounded-lg cursor-pointer"
                     >
-                      Submit Another
+                      {t('submitAnother')}
                     </button>
                   </div>
                 </div>
@@ -1340,8 +1381,7 @@ export function PublicAcademyView({
                       className="mt-0.5"
                     />
                     <span>
-                      I confirm parent/guardian consent for enrollment and agree to Darul Quran
-                      Academy&apos;s safeguarding, attendance, and Islamic conduct guidelines.
+                      {t('parentConsentText')}
                     </span>
                   </label>
                 </div>
@@ -1358,7 +1398,7 @@ export function PublicAcademyView({
                     disabled={submittingAdm}
                     className="px-6 py-2.5 text-xs font-semibold text-white bg-[#0F2547] hover:bg-[#163668] disabled:opacity-60 rounded-lg cursor-pointer"
                   >
-                    {submittingAdm ? 'Submitting Application...' : 'Submit Admission Application'}
+                    {submittingAdm ? t('submittingAdmission') : t('submitAdmAppBtn')}
                   </button>
                 </div>
               </form>
@@ -1371,14 +1411,14 @@ export function PublicAcademyView({
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <div className="flex items-center gap-2 text-[#0F2547] font-bold text-base">
               <FileCheck className="w-5 h-5 text-amber-600" />
-              <h3>Track Admission Application</h3>
+              <h3>{t('trackAdmissionTitle')}</h3>
             </div>
             <form onSubmit={(e) => void handleTrackLookup(e)} className="flex gap-2">
               <input
                 type="text"
                 value={trackCode}
                 onChange={(e) => setTrackCode(e.target.value)}
-                placeholder="Enter Application # (e.g. DQA-2026-123456)"
+                placeholder="DQA-2026-123456"
                 className="flex-1 px-3 py-2 text-xs border border-slate-200 rounded-lg font-mono"
               />
               <button
@@ -1386,7 +1426,7 @@ export function PublicAcademyView({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#0F2547] text-white rounded-lg cursor-pointer"
               >
                 <Search className="w-3.5 h-3.5" />
-                <span>Track</span>
+                <span>{t('trackBtn')}</span>
               </button>
             </form>
             {trackError && <p className="text-xs text-red-700">{trackError}</p>}
@@ -1396,7 +1436,7 @@ export function PublicAcademyView({
                   {trackResult.studentName} · {trackResult.courseTitle}
                 </div>
                 <div>
-                  Status: <strong className="uppercase text-amber-800">{trackResult.status}</strong>
+                  {t('status')}: <strong className="uppercase text-amber-800">{trackResult.status}</strong>
                 </div>
                 {trackResult.assignedStudentCode && (
                   <div className="font-mono">Student ID: {trackResult.assignedStudentCode}</div>
@@ -1409,14 +1449,14 @@ export function PublicAcademyView({
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
             <div className="flex items-center gap-2 text-[#0F2547] font-bold text-base">
               <Award className="w-5 h-5 text-amber-600" />
-              <h3>Verify Academy Certificate</h3>
+              <h3>{t('verifyCertificateTitle')}</h3>
             </div>
             <form onSubmit={(e) => void handleCertLookup(e)} className="flex gap-2">
               <input
                 type="text"
                 value={certCode}
                 onChange={(e) => setCertCode(e.target.value)}
-                placeholder="Enter Certificate Code (e.g. DQA-CERT-123456)"
+                placeholder="DQA-CERT-123456"
                 className="flex-1 px-3 py-2 text-xs border border-slate-200 rounded-lg font-mono"
               />
               <button
@@ -1424,7 +1464,7 @@ export function PublicAcademyView({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-emerald-800 text-white rounded-lg cursor-pointer"
               >
                 <ShieldCheck className="w-3.5 h-3.5" />
-                <span>Verify</span>
+                <span>{t('verifyBtn')}</span>
               </button>
             </form>
             {certError && <p className="text-xs text-red-700">{certError}</p>}
@@ -1456,7 +1496,48 @@ export function PublicAcademyView({
             />
             <span>DARUL QURAN ACADEMY · دار القرآن أكاديمي</span>
           </div>
-          <div>Contact: {policy.contactEmail} · {policy.contactPhone}</div>
+          <div className="flex flex-wrap items-center justify-center gap-4">
+            <a
+              href="/privacy-policy"
+              onClick={(e) => {
+                if (onNavigateRoute) {
+                  e.preventDefault();
+                  onNavigateRoute('/privacy-policy');
+                }
+              }}
+              className="text-amber-200 hover:text-white underline"
+            >
+              Privacy Policy
+            </a>
+            <span>·</span>
+            <a
+              href="/terms-and-conditions"
+              onClick={(e) => {
+                if (onNavigateRoute) {
+                  e.preventDefault();
+                  onNavigateRoute('/terms-and-conditions');
+                }
+              }}
+              className="text-amber-200 hover:text-white underline"
+            >
+              Terms &amp; Conditions
+            </a>
+            <span>·</span>
+            <a
+              href="/refund-policy"
+              onClick={(e) => {
+                if (onNavigateRoute) {
+                  e.preventDefault();
+                  onNavigateRoute('/refund-policy');
+                }
+              }}
+              className="text-amber-200 hover:text-white underline"
+            >
+              Refund Policy
+            </a>
+            <span>·</span>
+            <span>Contact: {policy.contactEmail} · {policy.contactPhone}</span>
+          </div>
         </div>
       </footer>
 
@@ -1485,15 +1566,22 @@ export function PublicAcademyView({
                   alt="Darul Quran Academy"
                   className="w-8 h-7 rounded bg-white p-0.5 object-contain shrink-0"
                 />
-                <h3 className="text-sm font-bold capitalize">
-                  {selectedPortal} Portal — Access
+                <h3 className="text-sm font-bold">
+                  {(selectedPortal === 'parent'
+                    ? t('parentPortalOption')
+                    : selectedPortal === 'student'
+                      ? t('portalStudentTitle')
+                      : selectedPortal === 'teacher'
+                        ? t('portalTeacherTitle')
+                        : t('portalAdminTitle'))}{' '}
+                  · {t('signIn')}
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => setAuthModalOpen(false)}
                 className="text-white/70 hover:text-white cursor-pointer"
-                aria-label="Close sign in"
+                aria-label={t('close')}
               >
                 <X className="w-4 h-4" />
               </button>

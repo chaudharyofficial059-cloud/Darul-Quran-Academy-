@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { User, onAuthStateChanged } from 'firebase/auth';
 import { doc, getDoc, onSnapshot } from 'firebase/firestore';
 import { ArrowRight, Lock, LogOut, Mail, ShieldAlert } from 'lucide-react';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { PrivacyPolicyView } from './components/PrivacyPolicyView';
 import { PublicAcademyView } from './components/PublicAcademyView';
 import { AdminPortal } from './components/portals/AdminPortal';
 import { ParentPortal } from './components/portals/ParentPortal';
 import { StudentPortal } from './components/portals/StudentPortal';
 import { TeacherPortal } from './components/portals/TeacherPortal';
+import { LanguageProvider } from './i18n/LanguageContext';
 import { OperationType, auth, db, logFirestoreError, signInWithGoogle, signOutUser } from './firebase';
 import {
   DEFAULT_SAFEGUARDING_POLICY,
@@ -21,6 +23,7 @@ import {
   subscribeSafeguardingPolicy,
 } from './services/madrasaService';
 import {
+  AdmissionApplication,
   BOOTSTRAP_ADMIN_EMAIL,
   MadrasaCourse,
   MadrasaUser,
@@ -28,6 +31,8 @@ import {
   SafeguardingPolicy,
   getPortalForRole,
   getPortalRoutePath,
+  isStudentAccountDeactivated,
+  parseLegalPolicyPath,
   parsePortalRoute,
 } from './types/madrasa';
 
@@ -47,6 +52,7 @@ function AppContent() {
   const [hasAdminDoc, setHasAdminDoc] = useState(false);
   const [adminCheckDone, setAdminCheckDone] = useState(false);
   const [adminVerifyNotice, setAdminVerifyNotice] = useState('');
+  const [linkedAdmission, setLinkedAdmission] = useState<AdmissionApplication | null>(null);
 
   const autoSeededRef = useRef(false);
 
@@ -268,6 +274,51 @@ function AppContent() {
 
   const effectivePortal = authorizedPortal;
 
+  // Real-time admission status sync for students (enforces Admin deactivation even if linked only on admission)
+  useEffect(() => {
+    const admId = userProfile?.admissionId;
+    if (!firebaseUser || !userProfile || effectivePortal !== 'student' || !admId) {
+      setLinkedAdmission(null);
+      return;
+    }
+    const unsubAdm = onSnapshot(
+      doc(db, 'admissions', admId),
+      (snap) => {
+        if (snap.exists()) {
+          setLinkedAdmission(snap.data() as AdmissionApplication);
+        } else {
+          setLinkedAdmission(null);
+        }
+      },
+      () => {
+        // Ignore if student doesn't have read access to parent-submitted admission doc
+        setLinkedAdmission(null);
+      }
+    );
+    return () => unsubAdm();
+  }, [firebaseUser, userProfile?.uid, userProfile?.admissionId, effectivePortal]);
+
+  const wrapLang = (node: ReactNode) => (
+    <LanguageProvider
+      activeUserUid={userProfile?.uid}
+      activeUserPreferredLanguage={userProfile?.preferredLanguage}
+      canPersistProfileLanguage={Boolean(firebaseUser && userProfile && firebaseUser.uid === userProfile.uid)}
+    >
+      {node}
+    </LanguageProvider>
+  );
+
+  const legalSection = parseLegalPolicyPath(currentPath);
+  if (legalSection) {
+    return wrapLang(
+      <PrivacyPolicyView
+        policy={policy}
+        section={legalSection}
+        onNavigateRoute={navigateToRoute}
+      />
+    );
+  }
+
   if (!authReady || (firebaseUser && !userProfile) || (firebaseUser && !adminCheckDone)) {
     return (
       <div className="min-h-screen bg-gradient-to-b from-[#082B6B] via-[#0B4AA2] to-[#065F46] text-white flex flex-col items-center justify-center p-6 gap-4">
@@ -287,7 +338,7 @@ function AppContent() {
   }
 
   if (!firebaseUser || !userProfile) {
-    return (
+    return wrapLang(
       <PublicAcademyView
         courses={courses}
         policy={policy}
@@ -297,20 +348,31 @@ function AppContent() {
     );
   }
 
-  if (!userProfile.isActive || userProfile.approvalStatus === 'deactivated') {
+  const isAccountDeactivated =
+    isStudentAccountDeactivated(userProfile) ||
+    (effectivePortal === 'student' && isStudentAccountDeactivated(linkedAdmission));
+
+  if (isAccountDeactivated) {
     return (
-      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
-        <div className="bg-white border border-red-200 rounded-xl max-w-md w-full p-8 text-center space-y-4">
-          <ShieldAlert className="w-10 h-10 text-red-600 mx-auto" />
-          <h1 className="text-lg font-bold text-slate-900">Account Deactivated</h1>
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4 sm:p-6 overflow-x-hidden">
+        <div className="bg-white border-2 border-red-200 rounded-2xl max-w-md w-full p-6 sm:p-8 text-center space-y-4 shadow-lg">
+          <div className="w-12 h-12 rounded-full bg-red-100 text-red-700 flex items-center justify-center mx-auto">
+            <ShieldAlert className="w-6 h-6" />
+          </div>
+          <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-red-50 border border-red-200 text-red-700 text-[11px] font-bold uppercase tracking-wider">
+            <Lock className="w-3 h-3" />
+            <span>Portal Access Locked</span>
+          </div>
+          <h1 className="text-lg font-bold text-slate-900">Account Deactivated by Admin</h1>
           <p className="text-xs text-slate-600 leading-relaxed">
-            Your DARUL QURAN ACADEMY account ({userProfile.email}) is currently inactive. Please
-            contact Academy Administration at {policy.contactEmail}.
+            Your DARUL QURAN ACADEMY account ({userProfile.email}) has been deactivated by Academy
+            Administration. All Student Portal classes, lessons, and features are locked until the
+            Admin reactivates your account. Please contact Administration at {policy.contactEmail}.
           </p>
           <button
             type="button"
             onClick={() => void handleFullSignOut('/')}
-            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium bg-slate-900 text-white rounded-lg cursor-pointer"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-white rounded-lg cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>Sign Out</span>
@@ -444,36 +506,38 @@ function AppContent() {
     );
   }
 
-  return effectivePortal === 'admin' ? (
-    <AdminPortal
-      admin={userProfile}
-      firebaseUser={firebaseUser}
-      courses={courses}
-      policy={policy}
-      onSignOut={() => void handleFullSignOut('/')}
-    />
-  ) : effectivePortal === 'teacher' ? (
-    <TeacherPortal
-      teacher={userProfile}
-      firebaseUser={firebaseUser}
-      courses={courses}
-      onSignOut={() => void handleFullSignOut('/')}
-    />
-  ) : effectivePortal === 'parent' ? (
-    <ParentPortal
-      parent={userProfile}
-      firebaseUser={firebaseUser}
-      courses={courses}
-      policy={policy}
-      onSignOut={() => void handleFullSignOut('/')}
-    />
-  ) : (
-    <StudentPortal
-      student={userProfile}
-      firebaseUser={firebaseUser}
-      courses={courses}
-      onSignOut={() => void handleFullSignOut('/')}
-    />
+  return wrapLang(
+    effectivePortal === 'admin' ? (
+      <AdminPortal
+        admin={userProfile}
+        firebaseUser={firebaseUser}
+        courses={courses}
+        policy={policy}
+        onSignOut={() => void handleFullSignOut('/')}
+      />
+    ) : effectivePortal === 'teacher' ? (
+      <TeacherPortal
+        teacher={userProfile}
+        firebaseUser={firebaseUser}
+        courses={courses}
+        onSignOut={() => void handleFullSignOut('/')}
+      />
+    ) : effectivePortal === 'parent' ? (
+      <ParentPortal
+        parent={userProfile}
+        firebaseUser={firebaseUser}
+        courses={courses}
+        policy={policy}
+        onSignOut={() => void handleFullSignOut('/')}
+      />
+    ) : (
+      <StudentPortal
+        student={userProfile}
+        firebaseUser={firebaseUser}
+        courses={courses}
+        onSignOut={() => void handleFullSignOut('/')}
+      />
+    )
   );
 }
 

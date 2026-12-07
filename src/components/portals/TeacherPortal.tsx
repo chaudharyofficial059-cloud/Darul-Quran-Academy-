@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   AlertCircle,
+  ArrowRight,
   BarChart3,
   Bell,
   BookMarked,
@@ -13,14 +14,18 @@ import {
   Download,
   Edit2,
   Film,
+  FileSpreadsheet,
   GraduationCap,
   Headphones,
   LayoutDashboard,
   MessageSquare,
   MessageSquareHeart,
   Mic,
+  Paperclip,
+  PenTool,
   RefreshCw,
   Settings,
+  Trash2,
   TrendingUp,
   Upload,
   User as UserIcon,
@@ -34,6 +39,11 @@ import {
   attachSessionRecording,
   cancelLiveClassSession,
   createZoomLiveSession,
+  deleteAudioLessonPermanently,
+  deleteRecordedLessonPermanently,
+  deleteSessionRecordingPermanently,
+  deleteSupportAttachmentPermanently,
+  deleteSupportMessagePermanently,
   downloadCsvReport,
   editLiveClassSession,
   endZoomLiveSession,
@@ -46,6 +56,7 @@ import {
   notifyBatchLiveClassStarted,
   recordLoginActivity,
   registerLiveSessionForSmsReminder,
+  removeTeacherSignatureAsset,
   repairLiveSessionRoom,
   replySupportThread,
   resolveSessionTargetRecipients,
@@ -53,21 +64,30 @@ import {
   sanitizeId,
   sendInAppNotification,
   sendManualClassSmsReminder,
-  sendTeacherParentMessage,
+  sendSupportMessageWithAttachment,
+  subscribeAcademyBranding,
+  subscribeCollectionAll,
+  subscribeGradeConfiguration,
+  subscribeOfficialMarksheets,
   subscribeWhere,
   syncZoomSessionRecordings,
   toggleSessionRecordingPublished,
   uploadAcademyFile,
   uploadAudioBlob,
   uploadSessionRecordingBlob,
+  uploadTeacherSignatureAsset,
 } from '../../services/madrasaService';
 import {
+  AcademyBrandingSettings,
   AttendanceRecord,
   AttendanceStatus,
   AudioLesson,
   AudioSubmission,
+  DEFAULT_ACADEMY_BRANDING,
+  DEFAULT_GRADE_CONFIGURATION,
   ExamResult,
   FeeRecord,
+  GradeConfiguration,
   HomeworkAssignment,
   HomeworkSubmission,
   INITIAL_LIBRARY_RESOURCES,
@@ -78,7 +98,9 @@ import {
   MadrasaExam,
   MadrasaLiveSession,
   MadrasaNotification,
+  MadrasaSubject,
   MadrasaUser,
+  OfficialMarksheet,
   ParentTeacherMessageType,
   RecordedLesson,
   StudentProgressRecord,
@@ -87,14 +109,19 @@ import {
   TimetableEntry,
   getFeeStatusLabel,
   isFeeSettledStatus,
+  isStudentAccountDeactivated,
 } from '../../types/madrasa';
 import { AudioPlayer, AudioRecorder } from '../AudioPlayer';
 import { BookReaderModal } from '../BookReaderModal';
 import { PWAInstallBanner } from '../PWAInstallBanner';
+import { HeroCurvedGoldWave, TeacherHeroArtwork } from '../PortalArtwork';
 import { NavGroup, PortalShell } from '../PortalShell';
+import { PrintableDocPayload, PrintableDocumentModal } from '../PrintableDocumentModal';
 import { RecordedLecturePlayer } from '../RecordedLecturePlayer';
 import { NotificationsPanel, ProfileSettingsPanel } from '../SharedAccountPanels';
 import { ZoomLiveClassroom } from '../ZoomLiveClassroom';
+import { useLanguage } from '../../i18n/LanguageContext';
+import { MarksheetManager } from '../admin/MarksheetManager';
 
 interface TeacherPortalProps {
   teacher: MadrasaUser;
@@ -104,6 +131,7 @@ interface TeacherPortalProps {
 }
 
 export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: TeacherPortalProps) {
+  const { t } = useLanguage();
   const [activeTab, setActiveTab] = useState('dashboard');
 
   const [batches, setBatches] = useState<MadrasaBatch[]>([]);
@@ -126,6 +154,12 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
   const [timetables, setTimetables] = useState<TimetableEntry[]>([]);
   const [feeRecords, setFeeRecords] = useState<FeeRecord[]>([]);
   const [library, setLibrary] = useState<LibraryResource[]>([]);
+  const [subjects, setSubjects] = useState<MadrasaSubject[]>([]);
+  const [officialMarksheets, setOfficialMarksheets] = useState<OfficialMarksheet[]>([]);
+  const [gradeConfig, setGradeConfig] = useState<GradeConfiguration>(DEFAULT_GRADE_CONFIGURATION);
+  const [academyBranding, setAcademyBranding] = useState<AcademyBrandingSettings>(DEFAULT_ACADEMY_BRANDING);
+  const [printableDoc, setPrintableDoc] = useState<PrintableDocPayload | null>(null);
+  const [uploadingSignature, setUploadingSignature] = useState(false);
   const [readingBook, setReadingBook] = useState<LibraryResource | null>(null);
   const [actionError, setActionError] = useState('');
   const [actionNotice, setActionNotice] = useState('');
@@ -211,6 +245,8 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
   const [hwDueDate, setHwDueDate] = useState(new Date(Date.now() + 3 * 86400000).toISOString().slice(0, 10));
   const [hwMaxMarks, setHwMaxMarks] = useState(20);
   const [hwFile, setHwFile] = useState<File | null>(null);
+  const [hwFileKey, setHwFileKey] = useState(0);
+  const [gradingHwSubId, setGradingHwSubId] = useState<string | null>(null);
   const [hwMarksMap, setHwMarksMap] = useState<Record<string, number>>({});
   const [hwCommentMap, setHwCommentMap] = useState<Record<string, string>>({});
 
@@ -219,6 +255,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
   const [libAuthor, setLibAuthor] = useState(teacher.displayName);
   const [libCourseId, setLibCourseId] = useState(courses[0]?.id || 'noorani-qaida-foundation');
   const [libFile, setLibFile] = useState<File | null>(null);
+  const [libFileKey, setLibFileKey] = useState(0);
   const [uploadingLib, setUploadingLib] = useState(false);
   const [libSearch, setLibSearch] = useState('');
 
@@ -255,11 +292,13 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
 
   // Parent Communication State
   const [replyMap, setReplyMap] = useState<Record<string, string>>({});
+  const [replyBusyId, setReplyBusyId] = useState<string | null>(null);
   const [msgStudentUid, setMsgStudentUid] = useState('');
   const [msgParentUid, setMsgParentUid] = useState('');
   const [msgType, setMsgType] = useState<ParentTeacherMessageType>('progress_report');
   const [msgSubject, setMsgSubject] = useState('');
   const [msgBody, setMsgBody] = useState('');
+  const [msgAttachmentFile, setMsgAttachmentFile] = useState<File | null>(null);
   const [sendingMsg, setSendingMsg] = useState(false);
 
   const parentMessages = useMemo(() => {
@@ -299,6 +338,10 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
       subscribeWhere<SupportMessage>('support_tickets', 'senderUid', '==', teacher.uid, setMessagesSent),
       subscribeWhere<LoginActivityEntry>('login_activity', 'uid', '==', teacher.uid, setLoginActivity),
       subscribeWhere<TimetableEntry>('timetables', 'teacherUid', '==', teacher.uid, setTimetables),
+      subscribeCollectionAll<MadrasaSubject>('subjects', setSubjects),
+      subscribeOfficialMarksheets({ teacherUid: teacher.uid }, setOfficialMarksheets),
+      subscribeGradeConfiguration(setGradeConfig),
+      subscribeAcademyBranding(setAcademyBranding),
       ...(isApprovedTeacherOrAdmin
         ? [subscribeWhere<FeeRecord>('fee_records', 'teacherUid', '==', teacher.uid, setFeeRecords)]
         : []),
@@ -334,6 +377,22 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!attBatchId || !attDate) return;
+    const existingForDate = attendance.filter(
+      (a) => a.batchId === attBatchId && a.date === attDate
+    );
+    if (existingForDate.length === 0) {
+      setAttStatusMap({});
+      return;
+    }
+    const nextMap: Record<string, AttendanceStatus> = {};
+    for (const rec of existingForDate) {
+      nextMap[rec.studentUid] = rec.status;
+    }
+    setAttStatusMap(nextMap);
+  }, [attBatchId, attDate, attendance]);
 
   useEffect(() => {
     if (!isApprovedTeacherOrAdmin || batches.length === 0 || liveSessions.length === 0) return;
@@ -416,46 +475,47 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
 
   const navGroups: NavGroup[] = [
     {
-      groupLabel: 'Overview',
+      groupLabel: t('navGroupOverview'),
       items: [
-        { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
-        { id: 'profile', label: 'My Profile', icon: <UserIcon className="w-4 h-4" /> },
-        { id: 'classes', label: 'My Classes', icon: <Calendar className="w-4 h-4" /> },
-        { id: 'students', label: 'My Students', icon: <Users className="w-4 h-4" /> },
+        { id: 'dashboard', label: t('dashboard'), icon: <LayoutDashboard className="w-4 h-4" /> },
+        { id: 'profile', label: t('myProfile'), icon: <UserIcon className="w-4 h-4" /> },
+        { id: 'classes', label: t('navMyClasses'), icon: <Calendar className="w-4 h-4" /> },
+        { id: 'students', label: t('navMyStudents'), icon: <Users className="w-4 h-4" /> },
       ],
     },
     {
-      groupLabel: 'Teaching & Sabak',
+      groupLabel: t('navGroupClassesLessons'),
       items: [
-        { id: 'live-classes', label: 'Live Video Classes', icon: <Video className="w-4 h-4" /> },
-        { id: 'audio-lessons', label: 'Audio Lessons', icon: <Headphones className="w-4 h-4" /> },
-        { id: 'recorded-lessons', label: 'Recorded Lessons', icon: <Film className="w-4 h-4" /> },
-        { id: 'audio-submissions', label: 'Student Audio Submissions', icon: <Mic className="w-4 h-4" />, badgeCount: pendingAudioCount },
-        { id: 'library', label: 'Books Library', icon: <BookMarked className="w-4 h-4" /> },
+        { id: 'live-classes', label: t('navLiveVideoSabak'), icon: <Video className="w-4 h-4" /> },
+        { id: 'audio-lessons', label: t('navAudioLessons'), icon: <Headphones className="w-4 h-4" /> },
+        { id: 'recorded-lessons', label: t('navRecordedLessons'), icon: <Film className="w-4 h-4" /> },
+        { id: 'audio-submissions', label: t('navStudentAudioSubs'), icon: <Mic className="w-4 h-4" />, badgeCount: pendingAudioCount },
+        { id: 'library', label: t('navBooksLibraryShort'), icon: <BookMarked className="w-4 h-4" /> },
       ],
     },
     {
-      groupLabel: 'Assessment & Records',
+      groupLabel: t('navGroupAcademicTracking'),
       items: [
-        { id: 'homework', label: 'Homework Management', icon: <ClipboardList className="w-4 h-4" />, badgeCount: pendingHwCount },
-        { id: 'attendance', label: 'Attendance', icon: <ClipboardCheck className="w-4 h-4" /> },
-        { id: 'progress', label: 'Student Progress', icon: <TrendingUp className="w-4 h-4" /> },
-        { id: 'exams', label: 'Exams & Assessment', icon: <GraduationCap className="w-4 h-4" /> },
-        { id: 'remarks', label: 'Teacher Remarks', icon: <MessageSquareHeart className="w-4 h-4" /> },
-        { id: 'reports', label: 'Reports', icon: <BarChart3 className="w-4 h-4" /> },
+        { id: 'homework', label: t('navHomeworkShort'), icon: <ClipboardList className="w-4 h-4" />, badgeCount: pendingHwCount },
+        { id: 'attendance', label: t('navAttendance'), icon: <ClipboardCheck className="w-4 h-4" /> },
+        { id: 'progress', label: t('navLearningProgress'), icon: <TrendingUp className="w-4 h-4" /> },
+        { id: 'exams', label: t('navExamsResults'), icon: <GraduationCap className="w-4 h-4" /> },
+        { id: 'marksheets', label: t('navDraftMarksheets'), icon: <FileSpreadsheet className="w-4 h-4" /> },
+        { id: 'remarks', label: t('navTeacherRemarks'), icon: <MessageSquareHeart className="w-4 h-4" /> },
+        { id: 'reports', label: t('navTeacherReports'), icon: <BarChart3 className="w-4 h-4" /> },
       ],
     },
     {
-      groupLabel: 'Communication',
+      groupLabel: t('navGroupFeesComm'),
       items: [
         {
           id: 'parent-messages',
-          label: 'Parent Communication',
+          label: t('navContactTeacherShort'),
           icon: <MessageSquare className="w-4 h-4" />,
           badgeCount: openParentInboxCount,
         },
-        { id: 'notifications', label: 'Notifications', icon: <Bell className="w-4 h-4" />, badgeCount: notifications.filter((n) => !n.isRead).length },
-        { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
+        { id: 'notifications', label: t('notifications'), icon: <Bell className="w-4 h-4" />, badgeCount: notifications.filter((n) => !n.isRead).length },
+        { id: 'settings', label: t('settings'), icon: <Settings className="w-4 h-4" /> },
       ],
     },
   ];
@@ -831,6 +891,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
       setHwTitle('');
       setHwInstructions('');
       setHwFile(null);
+      setHwFileKey((k) => k + 1);
       setActionNotice('Homework assigned and batch students notified.');
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to assign homework.');
@@ -969,123 +1030,290 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
         const todaysAtt = attendance.filter((a) => a.date === todayStr);
         const todayPresent = todaysAtt.filter((a) => a.status === 'present' || a.status === 'late').length;
         const todayAbsent = todaysAtt.filter((a) => a.status === 'absent').length;
-        return (
-        <div className="space-y-6">
-          <PWAInstallBanner compact portalLabel="Teacher Portal" />
+        const overallAttRatePct =
+          attendance.length > 0
+            ? Math.round(
+                (attendance.filter((a) => a.status === 'present' || a.status === 'late').length /
+                  attendance.length) *
+                  100
+              )
+            : 100;
+        const recentActivities = [
+          ...liveSessions.slice(0, 2).map((s) => ({
+            id: `ls-${s.id}`,
+            title: s.status === 'live' ? `Live Class Active: ${s.title}` : `Class: ${s.title}`,
+            sub: `${s.scheduledDate} · ${s.scheduledTime} · ${s.batchName}`,
+            kind: 'live' as const,
+            tab: 'live-classes',
+          })),
+          ...audioLessons.slice(0, 2).map((l) => ({
+            id: `al-${l.id}`,
+            title: `Audio Lesson: ${l.title}`,
+            sub: `${l.courseTitle} · ${l.surahOrLesson || 'Sabak Audio'}`,
+            kind: 'audio' as const,
+            tab: 'audio-lessons',
+          })),
+          ...homework.slice(0, 2).map((h) => ({
+            id: `hw-${h.id}`,
+            title: `Homework Assigned: ${h.title}`,
+            sub: `${h.batchName} · Due ${h.dueDate}`,
+            kind: 'homework' as const,
+            tab: 'homework',
+          })),
+        ].slice(0, 4);
 
-          <div className="bg-gradient-to-r from-[#064E3B] to-[#047857] text-white rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="font-arabic text-xl text-amber-300">
-                السَّلَامُ عَلَيْكُمْ، {teacher.displayName}
-              </div>
-              <h2 className="text-xl font-bold">Ustadh / Ustadha Teaching Console</h2>
-              <p className="text-xs text-emerald-100 mt-1">
-                {batches.length} Assigned Groups · {assignedStudents.length} Assigned Students ·
-                Gender Safeguarding Enforced
-              </p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={batches.length === 0 || startingBatchId !== null}
-                onClick={() => {
-                  if (batches[0]) {
-                    void handleInstantGoLive(batches[0]);
-                  } else {
-                    setActiveTab('live-classes');
-                  }
-                }}
-                className="px-4 py-2 text-xs font-bold bg-amber-400 text-slate-950 rounded-lg cursor-pointer disabled:opacity-60"
-              >
-                START LIVE CLASS
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('live-classes')}
-                className="px-4 py-2 text-xs font-semibold bg-white/15 hover:bg-white/25 text-white rounded-lg cursor-pointer"
-              >
-                SCHEDULE CLASS
-              </button>
-              {activeLive && (
-                <>
+        return (
+          <div className="space-y-6">
+            <PWAInstallBanner compact portalLabel="Teacher Portal" />
+
+            {/* Hero Banner */}
+            <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-[#043628] via-[#06523D] to-[#0B6A50] text-white p-5 sm:p-7 border border-[#E3B857]/40 shadow-sm flex items-center justify-between gap-4">
+              <HeroCurvedGoldWave />
+              <div className="relative z-10 max-w-xl space-y-2.5">
+                <div className="font-arabic text-base sm:text-lg text-[#F6D58E] leading-snug">
+                  السَّلَامُ عَلَيْكُمْ، {teacher.displayName}
+                </div>
+                <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight leading-tight">
+                  Teacher Panel
+                </h2>
+                <p className="text-xs sm:text-sm text-emerald-100/95 font-medium">
+                  Teach with Wisdom, Inspire with Knowledge · {batches.length} Groups · {assignedStudents.length} Students
+                </p>
+                <div className="flex flex-wrap items-center gap-2.5 pt-1">
                   <button
                     type="button"
+                    disabled={startingBatchId !== null}
                     onClick={() => {
-                      setActiveZoomSession(activeLive);
-                      setActiveTab('live-classes');
-                    }}
-                    className="px-4 py-2 text-xs font-bold bg-emerald-300 text-slate-950 rounded-lg cursor-pointer"
-                  >
-                    JOIN LIVE CLASS
-                  </button>
-                  <button
-                    type="button"
-                    disabled={endingSessionId === activeLive.id}
-                    onClick={async () => {
-                      setEndingSessionId(activeLive.id);
-                      setActionError('');
-                      try {
-                        await endZoomLiveSession({
-                          session: activeLive,
-                          completedDurationMinutes: activeLive.durationMinutes,
-                        });
-                        if (activeZoomSession?.id === activeLive.id) setActiveZoomSession(null);
-                        setActionNotice(`Ended live class "${activeLive.title}".`);
-                      } catch (err) {
-                        setActionError(err instanceof Error ? err.message : 'Unable to end live class.');
-                      } finally {
-                        setEndingSessionId(null);
+                      if (batches[0]) {
+                        void handleInstantGoLive(batches[0]);
+                      } else {
+                        setActiveTab('live-classes');
                       }
                     }}
-                    className="px-4 py-2 text-xs font-bold bg-red-600 hover:bg-red-700 text-white rounded-lg cursor-pointer disabled:opacity-60"
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-xs sm:text-sm font-bold bg-[#F6D58E] hover:bg-[#FBE2A8] text-slate-950 shadow-sm whitespace-nowrap cursor-pointer disabled:opacity-60 transition-colors"
                   >
-                    {endingSessionId === activeLive.id ? 'ENDING...' : 'END CLASS'}
+                    <span>Start New Class</span>
+                    <ArrowRight className="w-4 h-4" />
                   </button>
-                </>
-              )}
-              <button
-                type="button"
-                onClick={() => setActiveTab('audio-submissions')}
-                className="px-4 py-2 text-xs font-medium bg-white/15 text-white rounded-lg cursor-pointer"
-              >
-                Review Audio ({pendingAudioCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('parent-messages')}
-                className="px-4 py-2 text-xs font-medium bg-white/15 text-white rounded-lg cursor-pointer"
-              >
-                Message Parents
-              </button>
+                  {activeLive && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveZoomSession(activeLive);
+                          setActiveTab('live-classes');
+                        }}
+                        className="px-4 py-2.5 text-xs font-bold bg-emerald-300 hover:bg-emerald-200 text-slate-950 rounded-full whitespace-nowrap cursor-pointer"
+                      >
+                        Join Live Class
+                      </button>
+                      <button
+                        type="button"
+                        disabled={endingSessionId === activeLive.id}
+                        onClick={async () => {
+                          setEndingSessionId(activeLive.id);
+                          setActionError('');
+                          try {
+                            await endZoomLiveSession({
+                              session: activeLive,
+                              completedDurationMinutes: activeLive.durationMinutes,
+                            });
+                            if (activeZoomSession?.id === activeLive.id) setActiveZoomSession(null);
+                            setActionNotice(`Ended live class "${activeLive.title}".`);
+                          } catch (err) {
+                            setActionError(err instanceof Error ? err.message : 'Unable to end live class.');
+                          } finally {
+                            setEndingSessionId(null);
+                          }
+                        }}
+                        className="px-4 py-2.5 text-xs font-bold bg-red-600 hover:bg-red-700 text-white rounded-full whitespace-nowrap cursor-pointer disabled:opacity-60"
+                      >
+                        {endingSessionId === activeLive.id ? 'Ending...' : 'End Class'}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+              <div className="hidden sm:flex items-center justify-end h-40 md:h-44 shrink-0 relative z-10">
+                <TeacherHeroArtwork />
+              </div>
             </div>
-          </div>
 
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Assigned Students &amp; Groups</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-[#064E3B]">
-                {assignedStudents.length} <span className="text-sm font-normal text-slate-500">/ {batches.length} groups</span>
+            {/* My Classes 4 Vibrant Gradient Cards */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-slate-900">
+                  <GraduationCap className="w-5 h-5 text-[#064E3B]" />
+                  <h3 className="text-sm sm:text-base font-bold tracking-tight">My Classes</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('live-classes')}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold text-[#064E3B] bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                >
+                  <span>View All</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                <div className="rounded-2xl p-4 sm:p-5 bg-gradient-to-b from-[#07664B] to-[#044734] text-white shadow-sm flex flex-col items-center text-center gap-1.5">
+                  <span className="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center mb-1">
+                    <Users className="w-5 h-5 text-white" />
+                  </span>
+                  <div className="text-xs font-medium text-emerald-100">Total Students</div>
+                  <div className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums">
+                    {assignedStudents.length}
+                  </div>
+                  <div className="text-[11px] text-emerald-100/80">{batches.length} Assigned Groups</div>
+                </div>
+
+                <div className="rounded-2xl p-4 sm:p-5 bg-gradient-to-b from-[#1B6EF3] to-[#0D46B5] text-white shadow-sm flex flex-col items-center text-center gap-1.5">
+                  <span className="w-10 h-10 rounded-xl bg-white/18 flex items-center justify-center mb-1">
+                    <Video className="w-5 h-5 text-white" />
+                  </span>
+                  <div className="text-xs font-medium text-blue-100">Live Classes</div>
+                  <div className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums">
+                    {todaysSessions.length} Today
+                  </div>
+                  <div className="text-[11px] text-blue-100/80">
+                    {liveSessions.filter((s) => s.status !== 'cancelled').length} total scheduled
+                  </div>
+                </div>
+
+                <div className="rounded-2xl p-4 sm:p-5 bg-gradient-to-b from-[#20AD52] to-[#137C37] text-white shadow-sm flex flex-col items-center text-center gap-1.5">
+                  <span className="w-10 h-10 rounded-xl bg-white/18 flex items-center justify-center mb-1">
+                    <BookOpen className="w-5 h-5 text-white" />
+                  </span>
+                  <div className="text-xs font-medium text-emerald-50">Lessons</div>
+                  <div className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums">
+                    {audioLessons.length + recordedLessons.length}
+                  </div>
+                  <div className="text-[11px] text-emerald-50/85">
+                    {pendingAudioCount} Audio · {pendingHwCount} HW pending
+                  </div>
+                </div>
+
+                <div className="rounded-2xl p-4 sm:p-5 bg-gradient-to-b from-[#7D3FE8] to-[#571FB8] text-white shadow-sm flex flex-col items-center text-center gap-1.5">
+                  <span className="w-10 h-10 rounded-xl bg-white/18 flex items-center justify-center mb-1">
+                    <TrendingUp className="w-5 h-5 text-white" />
+                  </span>
+                  <div className="text-xs font-medium text-purple-100">Attendance</div>
+                  <div className="text-2xl sm:text-3xl font-extrabold font-mono tabular-nums">
+                    {overallAttRatePct}%
+                  </div>
+                  <div className="text-[11px] text-purple-100/85">
+                    Today: {todayPresent}P / {todayAbsent}A
+                  </div>
+                </div>
               </div>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Today&apos;s Live &amp; Scheduled</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-slate-900">
-                {todaysSessions.length} <span className="text-sm font-normal text-slate-500">({liveSessions.filter((s) => s.status !== 'cancelled').length} total)</span>
+
+            {/* Bottom 2-Column Split: Recent Activity + Quick Actions */}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+              <div className="lg:col-span-7 bg-white border border-slate-200/90 academy-card rounded-2xl p-5 space-y-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm sm:text-base font-bold text-slate-900">Recent Activity</h3>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('live-classes')}
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#064E3B] hover:underline cursor-pointer"
+                  >
+                    <span>View All</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                {recentActivities.length === 0 ? (
+                  <p className="text-xs text-slate-500 py-3">
+                    No classes, lessons, or assignments recorded yet. Use Quick Actions to get started.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {recentActivities.map((act) => (
+                      <button
+                        key={act.id}
+                        type="button"
+                        onClick={() => setActiveTab(act.tab)}
+                        className="w-full text-left flex items-center gap-3.5 p-3 rounded-xl border border-slate-100 bg-slate-50/70 hover:bg-slate-100/80 transition-colors cursor-pointer"
+                      >
+                        <span
+                          className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
+                            act.kind === 'live'
+                              ? 'bg-blue-100 text-blue-700'
+                              : act.kind === 'audio'
+                                ? 'bg-indigo-100 text-indigo-700'
+                                : 'bg-emerald-100 text-emerald-700'
+                          }`}
+                        >
+                          {act.kind === 'live' ? (
+                            <Video className="w-4 h-4" />
+                          ) : act.kind === 'audio' ? (
+                            <Headphones className="w-4 h-4" />
+                          ) : (
+                            <ClipboardList className="w-4 h-4" />
+                          )}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs sm:text-sm font-bold text-slate-900 truncate">
+                            {act.title}
+                          </div>
+                          <div className="text-[11px] text-slate-500 truncate mt-0.5">{act.sub}</div>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="lg:col-span-5 bg-white border border-slate-200/90 academy-card rounded-2xl p-5 space-y-3.5">
+                <h3 className="text-sm sm:text-base font-bold text-slate-900">Quick Actions</h3>
+                <div className="space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('live-classes')}
+                    className="w-full flex items-center gap-3.5 px-4 py-3 rounded-xl border border-slate-200 bg-white hover:bg-blue-50/60 transition-colors text-left cursor-pointer"
+                  >
+                    <span className="w-9 h-9 rounded-full bg-[#1B6EF3] text-white flex items-center justify-center shrink-0">
+                      <Video className="w-4 h-4" />
+                    </span>
+                    <span className="text-xs sm:text-sm font-bold text-slate-900">Start Live Class</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('audio-lessons')}
+                    className="w-full flex items-center gap-3.5 px-4 py-3 rounded-xl border border-slate-200 bg-white hover:bg-emerald-50/60 transition-colors text-left cursor-pointer"
+                  >
+                    <span className="w-9 h-9 rounded-full bg-[#16A34A] text-white flex items-center justify-center shrink-0">
+                      <Mic className="w-4 h-4" />
+                    </span>
+                    <span className="text-xs sm:text-sm font-bold text-slate-900">Add Audio Lesson</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('recorded-lessons')}
+                    className="w-full flex items-center gap-3.5 px-4 py-3 rounded-xl border border-slate-200 bg-white hover:bg-purple-50/60 transition-colors text-left cursor-pointer"
+                  >
+                    <span className="w-9 h-9 rounded-full bg-[#7C3AED] text-white flex items-center justify-center shrink-0">
+                      <Upload className="w-4 h-4" />
+                    </span>
+                    <span className="text-xs sm:text-sm font-bold text-slate-900">Upload Recorded Lesson</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('audio-submissions')}
+                    className="w-full flex items-center justify-between gap-3 px-4 py-2.5 rounded-xl bg-amber-50/80 border border-amber-200/80 hover:bg-amber-100/70 transition-colors text-xs font-bold text-amber-950 cursor-pointer"
+                  >
+                    <span>Review Student Audio Sabak</span>
+                    <span className="px-2 py-0.5 rounded-md bg-amber-400 text-slate-950 font-mono tabular-nums">
+                      {pendingAudioCount}
+                    </span>
+                  </button>
+                </div>
               </div>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Today&apos;s Attendance (P / A)</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-emerald-700">
-                {todayPresent}P <span className="text-slate-400">/</span> <span className="text-amber-700">{todayAbsent}A</span>
-              </div>
-            </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Pending Audio &amp; Homework</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-amber-700">
-                {pendingAudioCount} <span className="text-sm font-normal text-slate-500">+ {pendingHwCount} HW</span>
-              </div>
-            </div>
-          </div>
 
           {batches.length > 0 && (
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
@@ -1186,18 +1414,27 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                         />
                         <button
                           type="button"
+                          disabled={replyBusyId === msg.id}
                           onClick={async () => {
-                            await replySupportThread({
-                              ticket: msg,
-                              replier: teacher,
-                              replyText: replyMap[msg.id] || 'Received, JazakAllahu Khairan.',
-                            });
-                            setReplyMap((p) => ({ ...p, [msg.id]: '' }));
-                            setActionNotice('Reply sent.');
+                            setReplyBusyId(msg.id);
+                            setActionError('');
+                            try {
+                              await replySupportThread({
+                                ticket: msg,
+                                replier: teacher,
+                                replyText: replyMap[msg.id] || 'Received, JazakAllahu Khairan.',
+                              });
+                              setReplyMap((p) => ({ ...p, [msg.id]: '' }));
+                              setActionNotice('Reply sent.');
+                            } catch (err) {
+                              setActionError(err instanceof Error ? err.message : 'Unable to send reply.');
+                            } finally {
+                              setReplyBusyId(null);
+                            }
                           }}
-                          className="px-3 py-1.5 bg-[#064E3B] text-white rounded-lg cursor-pointer"
+                          className="px-3 py-1.5 bg-[#064E3B] text-white rounded-lg cursor-pointer disabled:opacity-50"
                         >
-                          Reply
+                          {replyBusyId === msg.id ? 'Sending...' : 'Reply'}
                         </button>
                       </div>
                     )}
@@ -1210,22 +1447,86 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
         );
       })()}
 
-      {activeTab === 'profile' && (
-        <ProfileSettingsPanel
-          userProfile={teacher}
-          firebaseUser={firebaseUser}
-          loginActivity={loginActivity}
-          mode="profile"
-        />
-      )}
-
-      {activeTab === 'settings' && (
-        <ProfileSettingsPanel
-          userProfile={teacher}
-          firebaseUser={firebaseUser}
-          loginActivity={loginActivity}
-          mode="settings"
-        />
+      {(activeTab === 'profile' || activeTab === 'settings') && (
+        <div className="space-y-6">
+          <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <PenTool className="w-4 h-4 text-[#064E3B]" />
+                  <span>Authorized Teacher Signature (PNG with Transparent Background)</span>
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  Upload your clean signature PNG to display on draft marksheets prepared for your students.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <label className="inline-flex items-center gap-1.5 px-3.5 py-2 font-semibold bg-[#064E3B] text-white rounded-lg cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  <span>{uploadingSignature ? 'Uploading...' : teacher.signatureUrl ? 'Replace Signature PNG' : 'Upload Signature PNG'}</span>
+                  <input
+                    type="file"
+                    accept="image/png,image/webp,image/jpeg"
+                    disabled={uploadingSignature}
+                    className="sr-only"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      setUploadingSignature(true);
+                      setActionError('');
+                      try {
+                        await uploadTeacherSignatureAsset({ actor: teacher, teacher, file });
+                        setActionNotice('Your official teacher signature PNG has been saved.');
+                      } catch (err) {
+                        setActionError(err instanceof Error ? err.message : 'Unable to upload signature.');
+                      } finally {
+                        setUploadingSignature(false);
+                      }
+                    }}
+                  />
+                </label>
+                {teacher.signatureUrl && (
+                  <button
+                    type="button"
+                    disabled={uploadingSignature}
+                    onClick={async () => {
+                      if (!window.confirm('Remove your saved teacher signature?')) return;
+                      setUploadingSignature(true);
+                      try {
+                        await removeTeacherSignatureAsset({ actor: teacher, teacher });
+                        setActionNotice('Teacher signature removed.');
+                      } catch (err) {
+                        setActionError(err instanceof Error ? err.message : 'Unable to remove signature.');
+                      } finally {
+                        setUploadingSignature(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-3 py-2 border border-red-200 text-red-700 rounded-lg hover:bg-red-50 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Remove</span>
+                  </button>
+                )}
+              </div>
+            </div>
+            {teacher.signatureUrl ? (
+              <div className="p-4 rounded-xl border border-slate-200 bg-[linear-gradient(45deg,#f8fafc_25%,transparent_25%,transparent_75%,#f8fafc_75%),linear-gradient(45deg,#f8fafc_25%,transparent_25%,transparent_75%,#f8fafc_75%)] bg-[length:16px_16px] bg-[position:0_0,8px_8px] flex items-center justify-center min-h-[84px]">
+                <img src={teacher.signatureUrl} alt="Teacher Signature Preview" className="max-h-16 object-contain" />
+              </div>
+            ) : (
+              <div className="p-4 rounded-xl border border-dashed border-slate-300 bg-slate-50 text-xs text-slate-500 text-center">
+                No teacher signature uploaded yet.
+              </div>
+            )}
+          </div>
+          <ProfileSettingsPanel
+            userProfile={teacher}
+            firebaseUser={firebaseUser}
+            loginActivity={loginActivity}
+            mode={activeTab === 'profile' ? 'profile' : 'settings'}
+          />
+        </div>
       )}
 
       {activeTab === 'classes' && (
@@ -1312,69 +1613,147 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
           {filteredStudents.length === 0 ? (
             <div className="p-8 text-center text-xs text-slate-500">No students assigned in this group yet.</div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                  <tr>
-                    <th className="py-3 px-6">Student ID</th>
-                    <th className="py-3 px-6">Name &amp; Status</th>
-                    <th className="py-3 px-6">Program</th>
-                    <th className="py-3 px-6">Linked Parents</th>
-                    <th className="py-3 px-6">Attendance</th>
-                    <th className="py-3 px-6">Fee Status</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {filteredStudents.map((s) => {
-                    const stuCourse = courses.find((c) => c.id === s.currentCourseId);
-                    const stuAtt = attendance.filter((a) => a.studentUid === s.uid);
-                    const stuPresent = stuAtt.filter((a) => a.status === 'present' || a.status === 'late').length;
-                    const stuFees = feeRecords.filter((f) => f.studentUid === s.uid);
-                    const stuPendingFee = stuFees.find((f) => !isFeeSettledStatus(f.status) && f.status !== 'refunded');
-                    const latestFee = stuPendingFee || stuFees[0] || null;
-                    return (
-                      <tr key={s.uid}>
-                        <td className="py-3 px-6 font-mono">{s.studentCode || '—'}</td>
-                        <td className="py-3 px-6">
+            <>
+              <div className="lg:hidden divide-y divide-slate-200">
+                {filteredStudents.map((s) => {
+                  const stuCourse = courses.find((c) => c.id === s.currentCourseId);
+                  const stuAtt = attendance.filter((a) => a.studentUid === s.uid);
+                  const stuPresent = stuAtt.filter((a) => a.status === 'present' || a.status === 'late').length;
+                  const stuFees = feeRecords.filter((f) => f.studentUid === s.uid);
+                  const stuPendingFee = stuFees.find((f) => !isFeeSettledStatus(f.status) && f.status !== 'refunded');
+                  const latestFee = stuPendingFee || stuFees[0] || null;
+                  const stuDeactivated = isStudentAccountDeactivated(s);
+                  return (
+                    <div key={s.uid} className="p-4 space-y-2 text-xs">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0">
                           <div className="font-semibold text-slate-900">{s.displayName}</div>
-                          <div className="text-[11px] text-slate-500 capitalize">
-                            {s.gender} · {s.approvalStatus}
+                          <div className="text-[11px] text-slate-500 font-mono">
+                            {s.studentCode || '—'} · <span className="capitalize">{s.gender}</span> ·{' '}
+                            <span className="capitalize">{s.approvalStatus}</span>
                           </div>
-                        </td>
-                        <td className="py-3 px-6">{stuCourse?.title || s.currentCourseId || '—'}</td>
-                        <td className="py-3 px-6 text-slate-600">
-                          {s.linkedParentNames?.length
-                            ? s.linkedParentNames.join(', ')
-                            : s.linkedParentUids?.length
-                              ? `${s.linkedParentUids.length} Parent Linked`
-                              : 'No Parent Linked'}
-                        </td>
-                        <td className="py-3 px-6 font-mono">
-                          {stuAtt.length === 0 ? '0 classes' : `${stuPresent}/${stuAtt.length} P`}
-                        </td>
-                        <td className="py-3 px-6">
-                          {latestFee ? (
-                            <span
-                              className={`inline-block px-2 py-0.5 text-[11px] font-semibold uppercase border rounded ${
-                                isFeeSettledStatus(latestFee.status)
-                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                  : latestFee.status === 'rejected'
-                                    ? 'bg-red-50 text-red-800 border-red-200'
-                                    : 'bg-amber-50 text-amber-800 border-amber-200'
-                              }`}
-                            >
-                              {getFeeStatusLabel(latestFee.status)} ({stuFees.length})
-                            </span>
-                          ) : (
-                            <span className="text-slate-400">No Invoice</span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
+                        </div>
+                        {stuDeactivated && (
+                          <span className="px-2 py-0.5 text-[10px] font-bold uppercase bg-red-100 text-red-800 border border-red-200 rounded">
+                            Deactivated
+                          </span>
+                        )}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 text-[11px] bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                        <div>
+                          <div className="text-slate-500">Program</div>
+                          <div className="font-medium text-slate-900">{stuCourse?.title || s.currentCourseId || '—'}</div>
+                        </div>
+                        <div>
+                          <div className="text-slate-500">Attendance</div>
+                          <div className="font-mono font-semibold text-slate-900">
+                            {stuAtt.length === 0 ? '0 classes' : `${stuPresent}/${stuAtt.length} P`}
+                          </div>
+                        </div>
+                        <div className="col-span-2">
+                          <div className="text-slate-500">Linked Parents</div>
+                          <div className="text-slate-700">
+                            {s.linkedParentNames?.length
+                              ? s.linkedParentNames.join(', ')
+                              : s.linkedParentUids?.length
+                                ? `${s.linkedParentUids.length} Parent Linked`
+                                : 'No Parent Linked'}
+                          </div>
+                        </div>
+                      </div>
+                      <div>
+                        {latestFee ? (
+                          <span
+                            className={`inline-block px-2 py-0.5 text-[11px] font-semibold uppercase border rounded ${
+                              isFeeSettledStatus(latestFee.status)
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : latestFee.status === 'rejected'
+                                  ? 'bg-red-50 text-red-800 border-red-200'
+                                  : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            Fee: {getFeeStatusLabel(latestFee.status)} ({stuFees.length})
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">No Invoice</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="hidden lg:block overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                      <th className="py-3 px-6">Student ID</th>
+                      <th className="py-3 px-6">Name &amp; Status</th>
+                      <th className="py-3 px-6">Program</th>
+                      <th className="py-3 px-6">Linked Parents</th>
+                      <th className="py-3 px-6">Attendance</th>
+                      <th className="py-3 px-6">Fee Status</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {filteredStudents.map((s) => {
+                      const stuCourse = courses.find((c) => c.id === s.currentCourseId);
+                      const stuAtt = attendance.filter((a) => a.studentUid === s.uid);
+                      const stuPresent = stuAtt.filter((a) => a.status === 'present' || a.status === 'late').length;
+                      const stuFees = feeRecords.filter((f) => f.studentUid === s.uid);
+                      const stuPendingFee = stuFees.find((f) => !isFeeSettledStatus(f.status) && f.status !== 'refunded');
+                      const latestFee = stuPendingFee || stuFees[0] || null;
+                      const stuDeactivated = isStudentAccountDeactivated(s);
+                      return (
+                        <tr key={s.uid}>
+                          <td className="py-3 px-6 font-mono">{s.studentCode || '—'}</td>
+                          <td className="py-3 px-6">
+                            <div className="font-semibold text-slate-900 flex items-center gap-2">
+                              <span>{s.displayName}</span>
+                              {stuDeactivated && (
+                                <span className="px-1.5 py-0.5 text-[10px] font-bold uppercase bg-red-100 text-red-800 border border-red-200 rounded">
+                                  Deactivated
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500 capitalize">
+                              {s.gender} · {s.approvalStatus}
+                            </div>
+                          </td>
+                          <td className="py-3 px-6">{stuCourse?.title || s.currentCourseId || '—'}</td>
+                          <td className="py-3 px-6 text-slate-600">
+                            {s.linkedParentNames?.length
+                              ? s.linkedParentNames.join(', ')
+                              : s.linkedParentUids?.length
+                                ? `${s.linkedParentUids.length} Parent Linked`
+                                : 'No Parent Linked'}
+                          </td>
+                          <td className="py-3 px-6 font-mono">
+                            {stuAtt.length === 0 ? '0 classes' : `${stuPresent}/${stuAtt.length} P`}
+                          </td>
+                          <td className="py-3 px-6">
+                            {latestFee ? (
+                              <span
+                                className={`inline-block px-2 py-0.5 text-[11px] font-semibold uppercase border rounded ${
+                                  isFeeSettledStatus(latestFee.status)
+                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                    : latestFee.status === 'rejected'
+                                      ? 'bg-red-50 text-red-800 border-red-200'
+                                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                                }`}
+                              >
+                                {getFeeStatusLabel(latestFee.status)} ({stuFees.length})
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">No Invoice</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
         );
@@ -2214,9 +2593,29 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {audioLessons.map((l) => (
               <div key={l.id} className="bg-white border border-slate-200 rounded-xl p-4 space-y-2">
-                <div className="text-sm font-bold text-slate-900">{l.title}</div>
-                <div className="text-xs text-slate-500">
-                  {l.surahOrLesson} · {l.courseTitle}
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold text-slate-900">{l.title}</div>
+                    <div className="text-xs text-slate-500">
+                      {l.surahOrLesson} · {l.courseTitle}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!window.confirm(`Permanently delete audio lesson "${l.title}" from storage and database?`)) return;
+                      try {
+                        await deleteAudioLessonPermanently({ actor: teacher, lesson: l });
+                        setActionNotice(`Deleted audio lesson "${l.title}".`);
+                      } catch (err) {
+                        setActionError(err instanceof Error ? err.message : 'Unable to delete audio lesson.');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-red-700 border border-red-200 rounded-lg hover:bg-red-50 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Delete</span>
+                  </button>
                 </div>
                 <AudioPlayer src={l.audioUrl} knownDuration={l.durationSeconds} />
               </div>
@@ -2412,6 +2811,24 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                               className="sr-only"
                             />
                           </label>
+                          {hasPlayable && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!window.confirm(`Permanently delete recording for "${s.title}"?`)) return;
+                                try {
+                                  await deleteSessionRecordingPermanently({ actor: teacher, session: s });
+                                  setActionNotice(`Recording deleted for "${s.title}".`);
+                                } catch (err) {
+                                  setActionError(err instanceof Error ? err.message : 'Unable to delete recording.');
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-red-200 text-red-700 rounded-lg hover:bg-red-50 cursor-pointer font-medium"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Delete Recording</span>
+                            </button>
+                          )}
                         </div>
                       </div>
                     );
@@ -2423,8 +2840,28 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {recordedLessons.map((v) => (
               <div key={v.id} className="bg-white border border-slate-200 rounded-xl p-4 text-xs space-y-2">
-                <div className="font-bold text-slate-900 text-sm">{v.title}</div>
-                <div className="text-slate-500">{v.courseTitle} · {v.chapterName} · {v.durationMinutes} min</div>
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-slate-900 text-sm">{v.title}</div>
+                    <div className="text-slate-500">{v.courseTitle} · {v.chapterName} · {v.durationMinutes} min</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!window.confirm(`Permanently delete video lesson "${v.title}" from storage and database?`)) return;
+                      try {
+                        await deleteRecordedLessonPermanently({ actor: teacher, lesson: v });
+                        setActionNotice(`Deleted video "${v.title}".`);
+                      } catch (err) {
+                        setActionError(err instanceof Error ? err.message : 'Unable to delete video.');
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-red-700 border border-red-200 rounded-lg hover:bg-red-50 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Delete</span>
+                  </button>
+                </div>
                 <video src={v.videoUrl} controls className="w-full rounded-lg max-h-56 bg-slate-950" />
               </div>
             ))}
@@ -2695,6 +3132,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                 className="px-3 py-2 border border-slate-200 rounded-lg font-mono"
               />
               <input
+                key={hwFileKey}
                 type="file"
                 onChange={(e) => setHwFile(e.target.files?.[0] || null)}
                 className="sm:col-span-2 px-3 py-1.5 border border-slate-200 rounded-lg text-xs"
@@ -2741,17 +3179,28 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                     />
                     <button
                       type="button"
-                      onClick={() =>
-                        void gradeHomeworkSubmission({
-                          submission: sub,
-                          marksObtained: hwMarksMap[sub.id] ?? 18,
-                          grade: (hwMarksMap[sub.id] ?? 18) >= 16 ? 'A' : 'B',
-                          teacherComment: hwCommentMap[sub.id] || 'Good work, BarakAllahu Feek.',
-                        })
-                      }
-                      className="px-3 py-1.5 bg-[#064E3B] text-white rounded-lg cursor-pointer"
+                      disabled={gradingHwSubId === sub.id}
+                      onClick={async () => {
+                        setGradingHwSubId(sub.id);
+                        setActionError('');
+                        try {
+                          const score = hwMarksMap[sub.id] ?? 18;
+                          await gradeHomeworkSubmission({
+                            submission: sub,
+                            marksObtained: score,
+                            grade: score >= 16 ? 'A' : 'B',
+                            teacherComment: hwCommentMap[sub.id] || 'Good work, BarakAllahu Feek.',
+                          });
+                          setActionNotice(`Graded homework for ${sub.studentName}.`);
+                        } catch (err) {
+                          setActionError(err instanceof Error ? err.message : 'Unable to save homework grade.');
+                        } finally {
+                          setGradingHwSubId(null);
+                        }
+                      }}
+                      className="px-3 py-1.5 bg-[#064E3B] text-white rounded-lg cursor-pointer disabled:opacity-50"
                     >
-                      Save Grade
+                      {gradingHwSubId === sub.id ? 'Saving...' : 'Save Grade'}
                     </button>
                   </div>
                 ) : (
@@ -2890,28 +3339,45 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
             {filteredAttReport.length === 0 ? (
               <div className="p-6 text-xs text-slate-500">No attendance history in this period.</div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                    <tr>
-                      <th className="py-2.5 px-6 whitespace-nowrap">Date</th>
-                      <th className="py-2.5 px-6">Student</th>
-                      <th className="py-2.5 px-6 whitespace-nowrap">Group</th>
-                      <th className="py-2.5 px-6">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {filteredAttReport.slice(0, 40).map((r) => (
-                      <tr key={r.id}>
-                        <td className="py-2.5 px-6 font-mono whitespace-nowrap">{r.date}</td>
-                        <td className="py-2.5 px-6 font-semibold">{r.studentName}</td>
-                        <td className="py-2.5 px-6 whitespace-nowrap">{r.batchName}</td>
-                        <td className="py-2.5 px-6 uppercase font-semibold">{r.status}</td>
+              <>
+                <div className="lg:hidden divide-y divide-slate-200">
+                  {filteredAttReport.slice(0, 40).map((r) => (
+                    <div key={r.id} className="p-4 flex items-center justify-between gap-3 text-xs">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900">{r.studentName}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          {r.date} · {r.batchName}
+                        </div>
+                      </div>
+                      <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 uppercase font-semibold text-[11px] shrink-0">
+                        {r.status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      <tr>
+                        <th className="py-2.5 px-6 whitespace-nowrap">Date</th>
+                        <th className="py-2.5 px-6">Student</th>
+                        <th className="py-2.5 px-6 whitespace-nowrap">Group</th>
+                        <th className="py-2.5 px-6">Status</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {filteredAttReport.slice(0, 40).map((r) => (
+                        <tr key={r.id}>
+                          <td className="py-2.5 px-6 font-mono whitespace-nowrap">{r.date}</td>
+                          <td className="py-2.5 px-6 font-semibold">{r.studentName}</td>
+                          <td className="py-2.5 px-6 whitespace-nowrap">{r.batchName}</td>
+                          <td className="py-2.5 px-6 uppercase font-semibold">{r.status}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </div>
         </div>
@@ -2992,26 +3458,59 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
           </div>
 
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                <tr>
-                  <th className="py-3 px-5">Student</th>
-                  <th className="py-3 px-5">Current Lesson</th>
-                  <th className="py-3 px-5">Tajweed</th>
-                  <th className="py-3 px-5 text-right">Overall</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200">
-                {progressRecords.map((p) => (
-                  <tr key={p.id}>
-                    <td className="py-3 px-5 font-semibold">{p.studentName}</td>
-                    <td className="py-3 px-5">{p.currentLesson}</td>
-                    <td className="py-3 px-5 font-mono">{p.tajweedScorePct}%</td>
-                    <td className="py-3 px-5 text-right font-mono font-bold">{p.overallPct}%</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            {progressRecords.length === 0 ? (
+              <div className="p-6 text-xs text-slate-500">No student learning progress recorded yet.</div>
+            ) : (
+              <>
+                <div className="lg:hidden divide-y divide-slate-200">
+                  {progressRecords.map((p) => (
+                    <div key={p.id} className="p-4 space-y-2 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-slate-900">{p.studentName}</div>
+                          <div className="text-[11px] text-slate-500">Lesson: {p.currentLesson}</div>
+                        </div>
+                        <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-mono font-bold shrink-0">
+                          {p.overallPct}%
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2 text-[11px] bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                        <div>
+                          <div className="text-slate-500">Tajweed Score</div>
+                          <div className="font-mono font-semibold text-slate-900">{p.tajweedScorePct}%</div>
+                        </div>
+                        <div>
+                          <div className="text-slate-500">Overall Completion</div>
+                          <div className="font-mono font-bold text-emerald-700">{p.overallPct}%</div>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      <tr>
+                        <th className="py-3 px-5">Student</th>
+                        <th className="py-3 px-5">Current Lesson</th>
+                        <th className="py-3 px-5">Tajweed</th>
+                        <th className="py-3 px-5 text-right">Overall</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {progressRecords.map((p) => (
+                        <tr key={p.id}>
+                          <td className="py-3 px-5 font-semibold">{p.studentName}</td>
+                          <td className="py-3 px-5">{p.currentLesson}</td>
+                          <td className="py-3 px-5 font-mono">{p.tajweedScorePct}%</td>
+                          <td className="py-3 px-5 text-right font-mono font-bold">{p.overallPct}%</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}
@@ -3198,6 +3697,26 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
         </div>
       )}
 
+      {activeTab === 'marksheets' && (
+        <MarksheetManager
+          mode="marksheets"
+          actor={teacher}
+          students={assignedStudents}
+          teachers={[teacher]}
+          courses={courses}
+          batches={batches}
+          subjects={subjects}
+          marksheets={officialMarksheets}
+          gradeConfig={gradeConfig}
+          branding={academyBranding}
+          onOpenPreview={(d) => setPrintableDoc(d)}
+          onMessage={(msg, isErr) => {
+            if (isErr) setActionError(msg);
+            else setActionNotice(msg);
+          }}
+        />
+      )}
+
       {activeTab === 'remarks' && (
         <div className="space-y-6">
           <div className="bg-white border border-slate-200 rounded-xl p-6">
@@ -3355,6 +3874,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                   });
                   setLibTitle('');
                   setLibFile(null);
+                  setLibFileKey((k) => k + 1);
                   setActionNotice('Book uploaded to Islamic Library.');
                 } catch (err) {
                   setActionError(err instanceof Error ? err.message : 'Unable to upload book PDF.');
@@ -3382,6 +3902,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                 ))}
               </select>
               <input
+                key={libFileKey}
                 type="file"
                 accept=".pdf,application/pdf"
                 required
@@ -3453,6 +3974,9 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
 
       {activeTab === 'parent-messages' && (() => {
         const selectedStudentForMsg = assignedStudents.find((s) => s.uid === msgStudentUid) || null;
+        const selectedStudentDeactivated = selectedStudentForMsg
+          ? isStudentAccountDeactivated(selectedStudentForMsg)
+          : false;
         const availableParentOptions = selectedStudentForMsg
           ? (selectedStudentForMsg.linkedParentUids || []).map((pUid, idx) => ({
               uid: pUid,
@@ -3468,10 +3992,20 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                 Send structured academic updates, absence alerts, homework notices, or appreciation directly to linked parents.
               </p>
             </div>
+            {selectedStudentDeactivated && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-900 font-medium">
+                This student&apos;s account has been deactivated by Admin. Parent-teacher messaging for{' '}
+                <strong>{selectedStudentForMsg?.displayName}</strong> is currently locked.
+              </div>
+            )}
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
                 if (!selectedStudentForMsg) return;
+                if (selectedStudentDeactivated) {
+                  setActionError('This student account is deactivated by Admin. Messaging is locked.');
+                  return;
+                }
                 const resolvedParentUid = msgParentUid || availableParentOptions[0]?.uid || '';
                 const resolvedParentName =
                   availableParentOptions.find((p) => p.uid === resolvedParentUid)?.name ||
@@ -3483,19 +4017,21 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                 setSendingMsg(true);
                 setActionError('');
                 try {
-                  await sendTeacherParentMessage({
+                  await sendSupportMessageWithAttachment({
                     sender: teacher,
                     recipientUid: resolvedParentUid,
                     recipientName: resolvedParentName,
                     studentUid: selectedStudentForMsg.uid,
                     studentName: selectedStudentForMsg.displayName,
-                    batchId: selectedStudentForMsg.assignedBatchIds?.[0],
                     subject: msgSubject.trim(),
+                    category: 'parent_teacher_message',
                     messageType: msgType,
                     message: msgBody.trim(),
+                    attachmentFile: msgAttachmentFile,
                   });
                   setMsgSubject('');
                   setMsgBody('');
+                  setMsgAttachmentFile(null);
                   setActionNotice(`Sent ${msgType.replace('_', ' ')} message to ${resolvedParentName}.`);
                 } catch (err) {
                   setActionError(err instanceof Error ? err.message : 'Unable to send message to parent.');
@@ -3517,14 +4053,20 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                 <option value="">Select Assigned Student...</option>
                 {assignedStudents.map((s) => (
                   <option key={s.uid} value={s.uid}>
-                    {s.displayName} ({s.linkedParentUids?.length ? 'Parent Linked' : 'No Parent Linked'})
+                    {s.displayName} (
+                    {isStudentAccountDeactivated(s)
+                      ? 'Account Deactivated'
+                      : s.linkedParentUids?.length
+                        ? 'Parent Linked'
+                        : 'No Parent Linked'}
+                    )
                   </option>
                 ))}
               </select>
               <select
                 value={msgParentUid || availableParentOptions[0]?.uid || ''}
                 onChange={(e) => setMsgParentUid(e.target.value)}
-                disabled={availableParentOptions.length === 0}
+                disabled={availableParentOptions.length === 0 || selectedStudentDeactivated}
                 className="px-3 py-2 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100"
               >
                 {availableParentOptions.length === 0 ? (
@@ -3538,7 +4080,8 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
               <select
                 value={msgType}
                 onChange={(e) => setMsgType(e.target.value as ParentTeacherMessageType)}
-                className="px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                disabled={selectedStudentDeactivated}
+                className="px-3 py-2 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100"
               >
                 <option value="progress_report">Progress Report</option>
                 <option value="appreciation">Appreciation</option>
@@ -3551,26 +4094,44 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
               <input
                 type="text"
                 required
+                disabled={selectedStudentDeactivated}
                 placeholder="Subject (e.g. Excellent Tajweed in Today's Sabak)"
                 value={msgSubject}
                 onChange={(e) => setMsgSubject(e.target.value)}
-                className="px-3 py-2 border border-slate-200 rounded-lg"
+                className="px-3 py-2 border border-slate-200 rounded-lg disabled:bg-slate-100"
               />
               <textarea
                 rows={3}
                 required
+                disabled={selectedStudentDeactivated}
                 placeholder="Write clear feedback or instructions for the parent..."
                 value={msgBody}
                 onChange={(e) => setMsgBody(e.target.value)}
-                className="sm:col-span-2 px-3 py-2 border border-slate-200 rounded-lg"
+                className="sm:col-span-2 px-3 py-2 border border-slate-200 rounded-lg disabled:bg-slate-100"
               />
-              <button
-                type="submit"
-                disabled={sendingMsg || availableParentOptions.length === 0}
-                className="sm:w-fit px-5 py-2 font-semibold bg-[#064E3B] text-white rounded-lg cursor-pointer disabled:opacity-50"
-              >
-                {sendingMsg ? 'Sending...' : 'Send Message to Parent'}
-              </button>
+              <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 rounded-lg bg-slate-50 hover:bg-slate-100 cursor-pointer text-slate-700">
+                  <Paperclip className="w-3.5 h-3.5" />
+                  <span>{msgAttachmentFile ? msgAttachmentFile.name : 'Attach File (Optional PDF/Image/Audio)'}</span>
+                  <input
+                    type="file"
+                    disabled={selectedStudentDeactivated}
+                    onChange={(e) => setMsgAttachmentFile(e.target.files?.[0] || null)}
+                    className="sr-only"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  disabled={sendingMsg || availableParentOptions.length === 0 || selectedStudentDeactivated}
+                  className="px-5 py-2 font-semibold bg-[#064E3B] text-white rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {selectedStudentDeactivated
+                    ? 'Messaging Locked (Student Deactivated)'
+                    : sendingMsg
+                      ? 'Sending...'
+                      : 'Send Message to Parent'}
+                </button>
+              </div>
             </form>
           </div>
 
@@ -3582,10 +4143,15 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
               <div className="p-6 text-xs text-slate-500">No messages sent or received yet.</div>
             ) : (
               <div className="divide-y divide-slate-200">
-                {parentMessages.map((msg) => (
+                {parentMessages.map((msg) => {
+                  const threadStudent = msg.studentUid
+                    ? assignedStudents.find((s) => s.uid === msg.studentUid)
+                    : undefined;
+                  const threadLocked = threadStudent ? isStudentAccountDeactivated(threadStudent) : false;
+                  return (
                   <div key={msg.id} className="p-5 text-xs space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
+                      <div className="min-w-0">
                         <div className="font-bold text-slate-900 text-sm">{msg.subject}</div>
                         <div className="text-slate-500">
                           {msg.senderUid === teacher.uid
@@ -3594,7 +4160,7 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                           {msg.studentName ? ` · Student: ${msg.studentName}` : ''}
                         </div>
                       </div>
-                      <div className="flex items-center gap-2 font-mono text-[11px]">
+                      <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
                         {msg.messageType && (
                           <span className="px-2 py-0.5 bg-slate-100 border border-slate-200 rounded uppercase">
                             {msg.messageType.replace('_', ' ')}
@@ -3603,15 +4169,66 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                         <span className="px-2 py-0.5 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded uppercase font-semibold">
                           {msg.status}
                         </span>
+                        {msg.senderUid === teacher.uid && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!window.confirm('Delete this message? User accounts will remain untouched.')) return;
+                              try {
+                                await deleteSupportMessagePermanently({ actor: teacher, ticket: msg });
+                                setActionNotice('Message deleted.');
+                              } catch (err) {
+                                setActionError(err instanceof Error ? err.message : 'Unable to delete message.');
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-red-700 border border-red-200 rounded hover:bg-red-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Delete</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                     <p className="text-slate-700">{msg.message}</p>
+                    {msg.attachmentUrl && (
+                      <div className="flex flex-wrap items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-2 rounded-lg">
+                        <Paperclip className="w-3.5 h-3.5 text-[#064E3B]" />
+                        <a
+                          href={msg.attachmentUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="font-semibold text-[#064E3B] hover:underline"
+                        >
+                          {msg.attachmentName || 'View Attachment'}
+                        </a>
+                        {msg.senderUid === teacher.uid && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await deleteSupportAttachmentPermanently({ actor: teacher, ticket: msg });
+                                setActionNotice('Attachment removed.');
+                              } catch (err) {
+                                setActionError(err instanceof Error ? err.message : 'Unable to remove attachment.');
+                              }
+                            }}
+                            className="text-red-700 hover:underline ms-auto cursor-pointer"
+                          >
+                            Remove Attachment
+                          </button>
+                        )}
+                      </div>
+                    )}
                     {msg.replyText ? (
                       <div className="bg-emerald-50 border border-emerald-200 p-3 rounded-lg text-emerald-950">
                         <strong>Reply:</strong> {msg.replyText}
                       </div>
+                    ) : threadLocked ? (
+                      <div className="bg-red-50 border border-red-200 p-2.5 rounded-lg text-[11px] font-medium text-red-800">
+                        Replies disabled — student account deactivated by Admin.
+                      </div>
                     ) : (
-                      <div className="flex gap-2">
+                      <div className="flex flex-col sm:flex-row gap-2">
                         <input
                           type="text"
                           placeholder="Write reply..."
@@ -3621,23 +4238,33 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
                         />
                         <button
                           type="button"
+                          disabled={replyBusyId === msg.id}
                           onClick={async () => {
-                            await replySupportThread({
-                              ticket: msg,
-                              replier: teacher,
-                              replyText: replyMap[msg.id] || 'Received, JazakAllahu Khairan.',
-                            });
-                            setReplyMap((p) => ({ ...p, [msg.id]: '' }));
-                            setActionNotice('Reply sent.');
+                            setReplyBusyId(msg.id);
+                            setActionError('');
+                            try {
+                              await replySupportThread({
+                                ticket: msg,
+                                replier: teacher,
+                                replyText: replyMap[msg.id] || 'Received, JazakAllahu Khairan.',
+                              });
+                              setReplyMap((p) => ({ ...p, [msg.id]: '' }));
+                              setActionNotice('Reply sent.');
+                            } catch (err) {
+                              setActionError(err instanceof Error ? err.message : 'Unable to send reply.');
+                            } finally {
+                              setReplyBusyId(null);
+                            }
                           }}
-                          className="px-3.5 py-1.5 bg-[#064E3B] text-white font-semibold rounded-lg cursor-pointer"
+                          className="px-3.5 py-1.5 bg-[#064E3B] text-white font-semibold rounded-lg cursor-pointer disabled:opacity-50"
                         >
-                          Send Reply
+                          {replyBusyId === msg.id ? 'Sending...' : 'Send Reply'}
                         </button>
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -3648,6 +4275,13 @@ export function TeacherPortal({ teacher, firebaseUser, courses, onSignOut }: Tea
       {activeTab === 'notifications' && <NotificationsPanel notifications={notifications} />}
       {readingBook && (
         <BookReaderModal book={readingBook} onClose={() => setReadingBook(null)} />
+      )}
+      {printableDoc && (
+        <PrintableDocumentModal
+          doc={printableDoc}
+          branding={academyBranding}
+          onClose={() => setPrintableDoc(null)}
+        />
       )}
     </PortalShell>
   );

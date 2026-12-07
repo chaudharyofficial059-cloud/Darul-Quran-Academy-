@@ -765,7 +765,7 @@ export function ZoomLiveClassroom({
               value={wbArabicNote}
               onChange={(e) => setWbArabicNote(e.target.value)}
               placeholder="Type Arabic Ayah, Tajweed rule, or Urdu note to stamp on board..."
-              className="flex-1 min-w-[220px] px-3 py-1.5 bg-white border border-slate-200 rounded-lg"
+              className="w-full sm:flex-1 sm:min-w-[220px] px-3 py-1.5 bg-white border border-slate-200 rounded-lg"
             />
             <button
               type="button"

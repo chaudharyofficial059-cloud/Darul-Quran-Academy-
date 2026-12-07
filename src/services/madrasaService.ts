@@ -15,6 +15,7 @@ import {
   arrayUnion,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -26,7 +27,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
+import { deleteObject, getDownloadURL, ref, uploadBytesResumable } from 'firebase/storage';
 import {
   OperationType,
   auth,
@@ -37,6 +38,7 @@ import {
   storage,
 } from '../firebase';
 import {
+  AcademyBrandingSettings,
   AcademyFeeSettings,
   AdmissionApplication,
   AdmissionTracking,
@@ -47,7 +49,9 @@ import {
   AuditLogEntry,
   BOOTSTRAP_ADMIN_EMAIL,
   CertificateRecord,
+  DEFAULT_ACADEMY_BRANDING,
   DEFAULT_FEE_SETTINGS,
+  DEFAULT_GRADE_CONFIGURATION,
   DEMO_FEE_SCHEDULE,
   DemoCredentialAccount,
   DemoEnvironmentRecord,
@@ -55,6 +59,7 @@ import {
   ExpenseRecord,
   FeeRecord,
   GenderType,
+  GradeConfiguration,
   HomeworkAssignment,
   HomeworkSubmission,
   INITIAL_LIBRARY_RESOURCES,
@@ -70,10 +75,14 @@ import {
   MadrasaNotification,
   MadrasaSubject,
   MadrasaUser,
+  OfficialAward,
+  OfficialMarksheet,
   PortalType,
   QuranReadingLog,
   RecordedLesson,
   SafeguardingPolicy,
+  StudentAccountArchiveStatus,
+  StudentArchiveRecord,
   StudentProgressRecord,
   SupportMessage,
   TeacherRemark,
@@ -82,6 +91,8 @@ import {
   WatchProgress,
   getPortalForRole,
   isFeeSettledStatus,
+  isStudentAccountDeactivated,
+  recalculateMarksheetTotals,
 } from '../types/madrasa';
 
 export function sanitizeId(raw: string, maxLen = 80): string {
@@ -635,6 +646,11 @@ export async function ensureMadrasaUser(
 
     if (!isBootstrapAdmin && !isInAdminTable) {
       if (provisioned?.role === 'male_student' || provisioned?.role === 'female_student') {
+        if (isStudentAccountDeactivated(provisioned)) {
+          throw new Error(
+            'STUDENT_PORTAL_LOCKED: Your student account has been deactivated by the Admin. Access will unlock automatically once Admin activates your account.'
+          );
+        }
         if (!provisioned.isDemo && provisioned.studentActivated === false) {
           throw new Error(
             'STUDENT_PORTAL_LOCKED: Your admission has been approved, but the Student Portal stays locked until the Admission Fee payment is completed and your Parent activates your Student link in /parent.'
@@ -956,6 +972,102 @@ export async function adminUpdateUserRole(input: {
   });
 }
 
+export async function adminSetUserActiveStatus(input: {
+  admin: MadrasaUser;
+  targetUser: MadrasaUser;
+  nextActive: boolean;
+  relatedAdmissions?: AdmissionApplication[];
+  relatedUsers?: MadrasaUser[];
+}): Promise<void> {
+  const { admin, targetUser, nextActive } = input;
+  const emailLower = (targetUser.email || '').trim().toLowerCase();
+  const statusStr = nextActive ? 'active' : 'deactivated';
+  const approvalStr = nextActive ? 'approved' : 'deactivated';
+
+  const matchingUsers = new Map<string, MadrasaUser>();
+  matchingUsers.set(targetUser.uid, targetUser);
+  for (const u of input.relatedUsers || []) {
+    if (!u?.uid) continue;
+    const uEmail = (u.email || '').trim().toLowerCase();
+    const sameEmail = Boolean(emailLower && uEmail === emailLower);
+    const sameCode = Boolean(targetUser.studentCode && u.studentCode === targetUser.studentCode);
+    const sameAdmission = Boolean(targetUser.admissionId && u.admissionId === targetUser.admissionId);
+    if (u.uid === targetUser.uid || sameEmail || sameCode || sameAdmission) {
+      matchingUsers.set(u.uid, u);
+    }
+  }
+
+  const userUpdates = {
+    isActive: nextActive,
+    disabled: !nextActive,
+    status: statusStr,
+    approvalStatus: approvalStr,
+    updatedAt: serverTimestamp(),
+  };
+
+  await Promise.all(
+    Array.from(matchingUsers.keys()).map((uid) =>
+      updateDoc(doc(db, 'users', uid), userUpdates)
+    )
+  );
+
+  // Sync linked admission record(s) matched by admissionId, studentCode, or email
+  const matchingAdmIds = new Set<string>();
+  if (targetUser.admissionId) {
+    matchingAdmIds.add(targetUser.admissionId);
+  }
+  for (const adm of input.relatedAdmissions || []) {
+    if (!adm?.id) continue;
+    const admEmail = (adm.email || '').trim().toLowerCase();
+    const sameEmail = Boolean(emailLower && admEmail === emailLower);
+    const sameCode = Boolean(targetUser.studentCode && adm.assignedStudentCode === targetUser.studentCode);
+    if (adm.id === targetUser.admissionId || sameCode || sameEmail) {
+      matchingAdmIds.add(adm.id);
+    }
+  }
+
+  if (matchingAdmIds.size > 0) {
+    await Promise.all(
+      Array.from(matchingAdmIds).map((admId) =>
+        updateDoc(doc(db, 'admissions', admId), {
+          studentIsActive: nextActive,
+          studentDisabled: !nextActive,
+          studentAccountStatus: statusStr,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {})
+      )
+    );
+  }
+
+  if (emailLower) {
+    await updateDoc(doc(db, 'provisioned_accounts', emailLower), {
+      isActive: nextActive,
+      disabled: !nextActive,
+      status: statusStr,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+
+  await sendInAppNotification({
+    targetUid: targetUser.uid,
+    title: nextActive ? 'Account Activated' : 'Account Deactivated by Admin',
+    message: nextActive
+      ? 'Your Darul Quran Academy account has been reactivated by Administration. Portal access is restored.'
+      : 'Your Darul Quran Academy student account has been deactivated by Administration. Portal access and messaging are locked until reactivated.',
+    category: 'announcement',
+  }).catch(() => {});
+
+  await logAuditEvent({
+    actorUid: admin.uid,
+    actorEmail: admin.email,
+    actorRole: admin.role,
+    action: nextActive ? 'USER_ACTIVATED' : 'USER_DEACTIVATED',
+    targetType: 'users',
+    targetId: targetUser.uid,
+    summary: `${targetUser.displayName} (${targetUser.email}) set isActive=${nextActive}, disabled=${!nextActive}, status=${statusStr}`,
+  });
+}
+
 // ---------------- STORAGE UPLOAD & SAFE URL HELPERS ----------------
 
 export function isSafeAcademyUrl(url?: string | null): boolean {
@@ -1031,7 +1143,10 @@ async function decodeImageForCanvas(file: File): Promise<{ width: number; height
   return null;
 }
 
-async function compressImageIfNeeded(file: File): Promise<File> {
+async function compressImageIfNeeded(
+  file: File,
+  options?: { preserveTransparency?: boolean }
+): Promise<File> {
   const detectedMime = (!file.type || file.type === 'application/octet-stream')
     ? (await detectMimeFromMagicBytes(file)) || ''
     : file.type;
@@ -1046,10 +1161,14 @@ async function compressImageIfNeeded(file: File): Promise<File> {
     return file;
   }
 
+  const preservePngAlpha =
+    Boolean(options?.preserveTransparency) &&
+    (effectiveType === 'image/png' || effectiveType === 'image/webp' || /\.(png|webp)$/i.test(file.name));
+
   const isWebSafeImage = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(effectiveType) ||
     /\.(jpg|jpeg|png|webp)$/i.test(file.name);
 
-  if (isWebSafeImage && file.size <= 300 * 1024) {
+  if (isWebSafeImage && file.size <= (preservePngAlpha ? 2 * 1024 * 1024 : 300 * 1024)) {
     if (detectedMime && !file.type) {
       const nextName = /\.[a-z0-9]{2,5}$/i.test(file.name)
         ? file.name
@@ -1068,7 +1187,7 @@ async function compressImageIfNeeded(file: File): Promise<File> {
     if (!decoded) {
       return detectedMime && !file.type ? new File([file], file.name, { type: detectedMime }) : file;
     }
-    const maxDim = 1400;
+    const maxDim = preservePngAlpha ? 1200 : 1400;
     const scale = Math.min(1, maxDim / Math.max(decoded.width || 1, decoded.height || 1));
     const targetW = Math.max(1, Math.round(decoded.width * scale));
     const targetH = Math.max(1, Math.round(decoded.height * scale));
@@ -1080,14 +1199,17 @@ async function compressImageIfNeeded(file: File): Promise<File> {
       decoded.release();
       return file;
     }
+    ctx.clearRect(0, 0, targetW, targetH);
     decoded.draw(ctx, targetW, targetH);
     decoded.release();
+    const outMime = preservePngAlpha ? 'image/png' : 'image/jpeg';
+    const outExt = preservePngAlpha ? '.png' : '.jpg';
     const compressedBlob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, 'image/jpeg', 0.8)
+      canvas.toBlob(resolve, outMime, preservePngAlpha ? undefined : 0.8)
     );
     if (compressedBlob && compressedBlob.size > 0 && (!isWebSafeImage || compressedBlob.size < file.size)) {
       const baseName = file.name.replace(/\.[a-zA-Z0-9]+$/, '') || `photo_${Date.now()}`;
-      return new File([compressedBlob], `${baseName}.jpg`, { type: 'image/jpeg' });
+      return new File([compressedBlob], `${baseName}${outExt}`, { type: outMime });
     }
   } catch {
     // Fallback to original file if browser canvas fails
@@ -1436,9 +1558,15 @@ function uploadToFirebaseStorageWithTimeout(
 export async function uploadAcademyFile(
   storageFolderPath: string,
   file: File,
-  onProgress?: (pct: number) => void
+  onProgress?: (pct: number) => void,
+  options?: { preserveTransparency?: boolean }
 ): Promise<{ downloadUrl: string; storagePath: string; fileName: string; sizeBytes: number }> {
-  const preparedFile = await compressImageIfNeeded(file);
+  const preserveTransparency =
+    options?.preserveTransparency ||
+    storageFolderPath.startsWith('academy/signatures') ||
+    storageFolderPath.startsWith('academy/branding') ||
+    file.type === 'image/png';
+  const preparedFile = await compressImageIfNeeded(file, { preserveTransparency });
   const isRecordingPath =
     storageFolderPath.startsWith('academy/class_recordings') ||
     storageFolderPath.startsWith('academy/recorded_lessons');
@@ -3558,6 +3686,11 @@ export async function issueStudentCertificate(input: {
   course: MadrasaCourse;
   grade: string;
   completionDate: string;
+  teacherUid?: string;
+  teacherName?: string;
+  teacherSignatureUrl?: string;
+  principalSignatureUrl?: string;
+  academySealUrl?: string;
 }): Promise<CertificateRecord> {
   const certNum = `DQA-CERT-${Date.now().toString().slice(-6)}`;
   const id = sanitizeId(certNum);
@@ -3572,6 +3705,11 @@ export async function issueStudentCertificate(input: {
     completionDate: input.completionDate,
     grade: clampStr(input.grade, 20),
     issuedByUid: input.admin.uid,
+    ...(input.teacherUid ? { teacherUid: input.teacherUid } : {}),
+    ...(input.teacherName ? { teacherName: clampStr(input.teacherName, 120) } : {}),
+    ...(input.teacherSignatureUrl ? { teacherSignatureUrl: input.teacherSignatureUrl } : {}),
+    ...(input.principalSignatureUrl ? { principalSignatureUrl: input.principalSignatureUrl } : {}),
+    ...(input.academySealUrl ? { academySealUrl: input.academySealUrl } : {}),
     status: 'active',
     createdAt: serverTimestamp(),
   };
@@ -4449,6 +4587,19 @@ export async function sendTeacherParentMessage(input: {
   messageType: NonNullable<SupportMessage['messageType']>;
   message: string;
 }): Promise<string> {
+  if (
+    input.studentUid &&
+    input.sender.role !== 'admin' &&
+    input.sender.role !== 'super_admin'
+  ) {
+    const stuSnap = await getDoc(doc(db, 'users', input.studentUid)).catch(() => null);
+    if (stuSnap?.exists() && isStudentAccountDeactivated(stuSnap.data() as MadrasaUser)) {
+      throw new Error(
+        "Messaging Teacher is disabled because this child's account has been deactivated by the Admin. It will unlock automatically once Admin activates the account."
+      );
+    }
+  }
+
   const id = sanitizeId(`msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
   const docData: SupportMessage = {
     id,
@@ -4486,6 +4637,20 @@ export async function replySupportThread(input: {
   replier: MadrasaUser;
   replyText: string;
 }): Promise<void> {
+  if (
+    input.ticket.category === 'parent_teacher_message' &&
+    input.ticket.studentUid &&
+    input.replier.role !== 'admin' &&
+    input.replier.role !== 'super_admin'
+  ) {
+    const stuSnap = await getDoc(doc(db, 'users', input.ticket.studentUid)).catch(() => null);
+    if (stuSnap?.exists() && isStudentAccountDeactivated(stuSnap.data() as MadrasaUser)) {
+      throw new Error(
+        "Messaging is disabled because this child's account has been deactivated by the Admin."
+      );
+    }
+  }
+
   const cleanReply = clampStr(input.replyText, 1200);
   if (!cleanReply) return;
   await updateDoc(doc(db, 'support_tickets', input.ticket.id), {
@@ -5289,4 +5454,1442 @@ export async function adminProvisionDemoEnvironment(input: {
     summaryMessage: `Demo Environment ready: 1 Demo Teacher (${teacherEmail}), ${batchName}, 5 Demo Parents, and 5 Demo Students (${autoApproveAdmissions ? 'approved + ₹5,000 admission & ₹2,500 monthly invoices created' : 'awaiting manual Confirm/Reject in Admissions'}).`,
   };
 }
+
+// ---------------- STORAGE ASSET DELETION ----------------
+
+function extractStoredUploadFileId(url?: string | null, storagePath?: string | null): string | null {
+  const urlMatch = String(url || '').match(/\/api\/uploads\/([a-zA-Z0-9_-]{8,120}\.[a-z0-9]{2,5})/);
+  if (urlMatch?.[1]) return urlMatch[1];
+  const pathTail = String(storagePath || '').split('/').pop() || '';
+  if (/^[a-zA-Z0-9_-]{8,120}\.[a-z0-9]{2,5}$/.test(pathTail) && /^(admissions|academy|submissions|avatars)_/.test(pathTail)) {
+    return pathTail;
+  }
+  return null;
+}
+
+export async function deleteStoredMediaAsset(
+  url?: string | null,
+  storagePath?: string | null
+): Promise<void> {
+  const fileId = extractStoredUploadFileId(url, storagePath);
+
+  if (fileId) {
+    try {
+      const token = await auth.currentUser?.getIdToken().catch(() => undefined);
+      if (token) {
+        await fetch(`/api/uploads/${encodeURIComponent(fileId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        }).catch(() => {});
+      }
+    } catch {
+      // Non-fatal server disk cache cleanup
+    }
+
+    try {
+      const docId = fileId.replace(/\./g, '_');
+      const metaRef = doc(db, 'uploaded_files', docId);
+      const metaSnap = await getDoc(metaRef).catch(() => null);
+      const chunkCount = metaSnap?.exists() ? Number(metaSnap.data()?.chunkCount || 1) : 1;
+      for (let i = 0; i < Math.min(500, Math.max(0, chunkCount)); i += 1) {
+        await deleteDoc(doc(db, 'uploaded_files', docId, 'chunks', String(i))).catch(() => {});
+      }
+      await deleteDoc(metaRef).catch(() => {});
+    } catch {
+      // Non-fatal Firestore uploaded_files cleanup
+    }
+  }
+
+  const trimmedPath = String(storagePath || '').trim();
+  if (trimmedPath && !trimmedPath.startsWith('http') && !fileId) {
+    try {
+      await deleteObject(ref(storage, trimmedPath));
+    } catch {
+      // Ignore not-found or bucket unavailable
+    }
+  } else if (trimmedPath && trimmedPath.startsWith('academy/')) {
+    try {
+      await deleteObject(ref(storage, trimmedPath));
+    } catch {
+      // Ignore if file was in Firestore fallback
+    }
+  }
+
+  const trimmedUrl = String(url || '').trim();
+  if (trimmedUrl.includes('firebasestorage.googleapis.com')) {
+    try {
+      await deleteObject(ref(storage, trimmedUrl));
+    } catch {
+      // Ignore not-found or unavailable
+    }
+  }
+}
+
+// ---------------- ACADEMY BRANDING & SIGNATURES ----------------
+
+export function subscribeAcademyBranding(
+  onData: (branding: AcademyBrandingSettings) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'system_settings', 'academy_branding'),
+    (snap) => {
+      if (snap.exists()) {
+        onData({
+          ...DEFAULT_ACADEMY_BRANDING,
+          ...(snap.data() as Partial<AcademyBrandingSettings>),
+        });
+      } else {
+        onData(DEFAULT_ACADEMY_BRANDING);
+      }
+    },
+    () => onData(DEFAULT_ACADEMY_BRANDING)
+  );
+}
+
+export async function saveAcademyBranding(input: {
+  admin: MadrasaUser;
+  updates: Partial<AcademyBrandingSettings>;
+}): Promise<void> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can update Academy branding and Principal signature.');
+  }
+  const cleanUpdates: Record<string, unknown> = {
+    updatedByUid: input.admin.uid,
+    updatedAt: serverTimestamp(),
+  };
+  if (input.updates.principalSignatureUrl !== undefined) {
+    cleanUpdates.principalSignatureUrl = input.updates.principalSignatureUrl;
+  }
+  if (input.updates.principalSignatureStoragePath !== undefined) {
+    cleanUpdates.principalSignatureStoragePath = input.updates.principalSignatureStoragePath;
+  }
+  if (input.updates.principalNameTitle !== undefined) {
+    cleanUpdates.principalNameTitle = clampStr(input.updates.principalNameTitle, 120);
+  }
+  if (input.updates.academySealUrl !== undefined) {
+    cleanUpdates.academySealUrl = input.updates.academySealUrl;
+  }
+  if (input.updates.academySealStoragePath !== undefined) {
+    cleanUpdates.academySealStoragePath = input.updates.academySealStoragePath;
+  }
+  await setDoc(doc(db, 'system_settings', 'academy_branding'), cleanUpdates, { merge: true });
+}
+
+export async function uploadBrandingAsset(input: {
+  admin: MadrasaUser;
+  kind: 'principal_signature' | 'academy_seal';
+  file: File;
+  currentBranding?: AcademyBrandingSettings;
+}): Promise<{ url: string; storagePath: string }> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can update official Academy branding assets.');
+  }
+  const up = await uploadAcademyFile('academy/branding', input.file, undefined, {
+    preserveTransparency: true,
+  });
+
+  if (input.kind === 'principal_signature') {
+    if (input.currentBranding?.principalSignatureUrl || input.currentBranding?.principalSignatureStoragePath) {
+      await deleteStoredMediaAsset(
+        input.currentBranding.principalSignatureUrl,
+        input.currentBranding.principalSignatureStoragePath
+      );
+    }
+    await saveAcademyBranding({
+      admin: input.admin,
+      updates: {
+        principalSignatureUrl: up.downloadUrl,
+        principalSignatureStoragePath: up.storagePath,
+      },
+    });
+  } else {
+    if (input.currentBranding?.academySealUrl || input.currentBranding?.academySealStoragePath) {
+      await deleteStoredMediaAsset(
+        input.currentBranding.academySealUrl,
+        input.currentBranding.academySealStoragePath
+      );
+    }
+    await saveAcademyBranding({
+      admin: input.admin,
+      updates: {
+        academySealUrl: up.downloadUrl,
+        academySealStoragePath: up.storagePath,
+      },
+    });
+  }
+
+  await logAuditEvent({
+    actorUid: input.admin.uid,
+    actorEmail: input.admin.email,
+    actorRole: input.admin.role,
+    action: input.kind === 'principal_signature' ? 'PRINCIPAL_SIGNATURE_UPDATED' : 'ACADEMY_SEAL_UPDATED',
+    targetType: 'system_settings',
+    targetId: 'academy_branding',
+    summary: `Updated ${input.kind.replace('_', ' ')} PNG asset`,
+  });
+
+  return { url: up.downloadUrl, storagePath: up.storagePath };
+}
+
+export async function uploadTeacherSignatureAsset(input: {
+  actor: MadrasaUser;
+  teacher: MadrasaUser;
+  file: File;
+}): Promise<{ url: string; storagePath: string }> {
+  const isAdminActor = input.actor.role === 'admin' || input.actor.role === 'super_admin';
+  if (!isAdminActor && input.actor.uid !== input.teacher.uid) {
+    throw new Error('Only Admin or the teacher themselves can update this signature.');
+  }
+  const up = await uploadAcademyFile(
+    `academy/signatures/${sanitizeId(input.teacher.uid)}`,
+    input.file,
+    undefined,
+    { preserveTransparency: true }
+  );
+
+  if (input.teacher.signatureUrl || input.teacher.signatureStoragePath) {
+    await deleteStoredMediaAsset(input.teacher.signatureUrl, input.teacher.signatureStoragePath);
+  }
+
+  await updateDoc(doc(db, 'users', input.teacher.uid), {
+    signatureUrl: up.downloadUrl,
+    signatureStoragePath: up.storagePath,
+    updatedAt: serverTimestamp(),
+  });
+
+  await logAuditEvent({
+    actorUid: input.actor.uid,
+    actorEmail: input.actor.email,
+    actorRole: input.actor.role,
+    action: 'TEACHER_SIGNATURE_UPDATED',
+    targetType: 'users',
+    targetId: input.teacher.uid,
+    summary: `Uploaded authorized transparent PNG signature for ${input.teacher.displayName}`,
+  });
+
+  return { url: up.downloadUrl, storagePath: up.storagePath };
+}
+
+export async function removeTeacherSignatureAsset(input: {
+  actor: MadrasaUser;
+  teacher: MadrasaUser;
+}): Promise<void> {
+  const isAdminActor = input.actor.role === 'admin' || input.actor.role === 'super_admin';
+  if (!isAdminActor && input.actor.uid !== input.teacher.uid) {
+    throw new Error('Only Admin or the teacher themselves can remove this signature.');
+  }
+  if (input.teacher.signatureUrl || input.teacher.signatureStoragePath) {
+    await deleteStoredMediaAsset(input.teacher.signatureUrl, input.teacher.signatureStoragePath);
+  }
+  await updateDoc(doc(db, 'users', input.teacher.uid), {
+    signatureUrl: '',
+    signatureStoragePath: '',
+    updatedAt: serverTimestamp(),
+  });
+}
+
+// ---------------- SUBJECTS, GRADE CONFIG & OFFICIAL MARKSHEETS ----------------
+
+export function subscribeGradeConfiguration(
+  onData: (config: GradeConfiguration) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'system_settings', 'grade_configuration'),
+    (snap) => {
+      if (snap.exists()) {
+        const data = snap.data() as Partial<GradeConfiguration>;
+        onData({
+          rules: Array.isArray(data.rules) && data.rules.length > 0 ? data.rules : DEFAULT_GRADE_CONFIGURATION.rules,
+          overallPassingPercentage:
+            typeof data.overallPassingPercentage === 'number'
+              ? data.overallPassingPercentage
+              : DEFAULT_GRADE_CONFIGURATION.overallPassingPercentage,
+          updatedByUid: data.updatedByUid,
+          updatedAt: data.updatedAt,
+        });
+      } else {
+        onData(DEFAULT_GRADE_CONFIGURATION);
+      }
+    },
+    () => onData(DEFAULT_GRADE_CONFIGURATION)
+  );
+}
+
+export async function saveGradeConfiguration(input: {
+  admin: MadrasaUser;
+  config: GradeConfiguration;
+  recalculateDraftMarksheets?: boolean;
+}): Promise<number> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can configure Academy grading rules.');
+  }
+  const cleanRules = (input.config.rules || [])
+    .filter((r) => r.gradeName.trim().length > 0)
+    .map((r) => ({
+      id: sanitizeId(r.id || `grade-${r.gradeName}`),
+      gradeName: clampStr(r.gradeName, 20),
+      minPercentage: Math.max(0, Math.min(100, Number(r.minPercentage) || 0)),
+      maxPercentage: Math.max(0, Math.min(100, Number(r.maxPercentage) || 0)),
+      description: clampStr(r.description, 120),
+      isPassing: Boolean(r.isPassing),
+    }));
+  if (cleanRules.length === 0) {
+    throw new Error('At least one grade rule is required.');
+  }
+  const cleanConfig: GradeConfiguration = {
+    rules: cleanRules,
+    overallPassingPercentage: Math.max(0, Math.min(100, Number(input.config.overallPassingPercentage) || 40)),
+    updatedByUid: input.admin.uid,
+  };
+
+  await setDoc(
+    doc(db, 'system_settings', 'grade_configuration'),
+    {
+      ...cleanConfig,
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+
+  let updatedDrafts = 0;
+  if (input.recalculateDraftMarksheets) {
+    const draftSnap = await getDocs(
+      query(collection(db, 'official_marksheets'), where('status', '==', 'draft'))
+    );
+    for (const d of draftSnap.docs) {
+      const ms = d.data() as OfficialMarksheet;
+      try {
+        const calc = recalculateMarksheetTotals(ms.subjects || [], cleanConfig);
+        await updateDoc(doc(db, 'official_marksheets', ms.id), {
+          subjects: calc.recalculatedSubjects,
+          overallTotalMarks: calc.overallTotalMarks,
+          overallObtainedMarks: calc.overallObtainedMarks,
+          overallPercentage: calc.overallPercentage,
+          overallGrade: calc.overallGrade,
+          overallPassed: calc.overallPassed,
+          updatedAt: serverTimestamp(),
+        });
+        updatedDrafts += 1;
+      } catch {
+        // Skip invalid draft rows
+      }
+    }
+  }
+
+  await logAuditEvent({
+    actorUid: input.admin.uid,
+    actorEmail: input.admin.email,
+    actorRole: input.admin.role,
+    action: 'GRADE_RULES_UPDATED',
+    targetType: 'system_settings',
+    targetId: 'grade_configuration',
+    summary: `Updated ${cleanRules.length} grade rules (min pass ${cleanConfig.overallPassingPercentage}%); recalculated ${updatedDrafts} draft marksheet(s)`,
+  });
+
+  return updatedDrafts;
+}
+
+export async function createOrUpdateAcademySubject(input: {
+  admin: MadrasaUser;
+  subject: {
+    id?: string;
+    name: string;
+    arabicName?: string;
+    bookName?: string;
+    courseId?: string;
+    defaultTotalMarks?: number;
+    defaultPassingMarks?: number;
+  };
+}): Promise<string> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can manage custom subjects and books.');
+  }
+  const cleanName = clampStr(input.subject.name, 160);
+  if (!cleanName) {
+    throw new Error('Subject name is required.');
+  }
+  const totalMarks = Math.max(1, Number(input.subject.defaultTotalMarks) || 100);
+  const passingMarks = Math.max(0, Math.min(totalMarks, Number(input.subject.defaultPassingMarks) || 40));
+  const id = input.subject.id
+    ? sanitizeId(input.subject.id)
+    : sanitizeId(`subj-${cleanName.slice(0, 24)}-${Date.now().toString().slice(-5)}`);
+
+  let courseTitle = 'All Courses';
+  const courseId = clampStr(input.subject.courseId || '', 128);
+  if (courseId) {
+    const cSnap = await getDoc(doc(db, 'courses', courseId)).catch(() => null);
+    if (cSnap?.exists()) {
+      courseTitle = String(cSnap.data()?.title || courseId);
+    } else {
+      courseTitle = courseId;
+    }
+  }
+
+  await setDoc(
+    doc(db, 'subjects', id),
+    {
+      id,
+      name: cleanName,
+      arabicName: clampStr(input.subject.arabicName || '', 160),
+      bookName: clampStr(input.subject.bookName || '', 160),
+      courseId,
+      courseTitle,
+      defaultTotalMarks: totalMarks,
+      defaultPassingMarks: passingMarks,
+      totalLessons: 30,
+      description: clampStr(input.subject.bookName ? `Book: ${input.subject.bookName}` : cleanName, 400),
+      ...(input.subject.id ? {} : { createdAt: serverTimestamp() }),
+      updatedAt: serverTimestamp(),
+    },
+    { merge: true }
+  );
+  return id;
+}
+
+export async function deleteAcademySubject(input: {
+  admin: MadrasaUser;
+  subject: MadrasaSubject;
+}): Promise<void> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can delete subjects.');
+  }
+  await deleteDoc(doc(db, 'subjects', input.subject.id));
+  await logAuditEvent({
+    actorUid: input.admin.uid,
+    actorEmail: input.admin.email,
+    actorRole: input.admin.role,
+    action: 'SUBJECT_DELETED',
+    targetType: 'subjects',
+    targetId: input.subject.id,
+    summary: `Deleted subject ${input.subject.name}`,
+  });
+}
+
+export function subscribeOfficialMarksheets(
+  filter: { isAdmin?: boolean; teacherUid?: string; parentUid?: string; studentUid?: string },
+  onData: (list: OfficialMarksheet[]) => void
+): Unsubscribe {
+  const sortDesc = (items: OfficialMarksheet[]) =>
+    [...items].sort((a, b) => getDocTimestampMs(b.updatedAt || b.createdAt, b.id) - getDocTimestampMs(a.updatedAt || a.createdAt, a.id));
+
+  if (filter.isAdmin) {
+    return onSnapshot(
+      collection(db, 'official_marksheets'),
+      (snap) => onData(sortDesc(snap.docs.map((d) => d.data() as OfficialMarksheet))),
+      (err) => logFirestoreError(err, OperationType.LIST, 'official_marksheets')
+    );
+  }
+
+  if (filter.teacherUid) {
+    let byTeacher: OfficialMarksheet[] = [];
+    let byCreator: OfficialMarksheet[] = [];
+    const emit = () => {
+      const merged = new Map<string, OfficialMarksheet>();
+      for (const m of byTeacher) merged.set(m.id, m);
+      for (const m of byCreator) merged.set(m.id, m);
+      onData(sortDesc(Array.from(merged.values())));
+    };
+    const u1 = onSnapshot(
+      query(collection(db, 'official_marksheets'), where('teacherUid', '==', filter.teacherUid)),
+      (snap) => {
+        byTeacher = snap.docs.map((d) => d.data() as OfficialMarksheet);
+        emit();
+      },
+      (err) => logFirestoreError(err, OperationType.LIST, 'official_marksheets')
+    );
+    const u2 = onSnapshot(
+      query(collection(db, 'official_marksheets'), where('createdByUid', '==', filter.teacherUid)),
+      (snap) => {
+        byCreator = snap.docs.map((d) => d.data() as OfficialMarksheet);
+        emit();
+      },
+      (err) => logFirestoreError(err, OperationType.LIST, 'official_marksheets')
+    );
+    return () => {
+      u1();
+      u2();
+    };
+  }
+
+  if (filter.studentUid) {
+    return onSnapshot(
+      query(
+        collection(db, 'official_marksheets'),
+        where('studentUid', '==', filter.studentUid),
+        where('status', '==', 'published')
+      ),
+      (snap) => onData(sortDesc(snap.docs.map((d) => d.data() as OfficialMarksheet))),
+      (err) => logFirestoreError(err, OperationType.LIST, 'official_marksheets')
+    );
+  }
+
+  if (filter.parentUid) {
+    let byParent: OfficialMarksheet[] = [];
+    let byLinked: OfficialMarksheet[] = [];
+    const emit = () => {
+      const merged = new Map<string, OfficialMarksheet>();
+      for (const m of byParent) merged.set(m.id, m);
+      for (const m of byLinked) merged.set(m.id, m);
+      onData(sortDesc(Array.from(merged.values())));
+    };
+    const u1 = onSnapshot(
+      query(
+        collection(db, 'official_marksheets'),
+        where('parentUid', '==', filter.parentUid),
+        where('status', '==', 'published')
+      ),
+      (snap) => {
+        byParent = snap.docs.map((d) => d.data() as OfficialMarksheet);
+        emit();
+      },
+      (err) => logFirestoreError(err, OperationType.LIST, 'official_marksheets')
+    );
+    const u2 = onSnapshot(
+      query(
+        collection(db, 'official_marksheets'),
+        where('linkedParentUids', 'array-contains', filter.parentUid),
+        where('status', '==', 'published')
+      ),
+      (snap) => {
+        byLinked = snap.docs.map((d) => d.data() as OfficialMarksheet);
+        emit();
+      },
+      (err) => logFirestoreError(err, OperationType.LIST, 'official_marksheets')
+    );
+    return () => {
+      u1();
+      u2();
+    };
+  }
+
+  onData([]);
+  return () => {};
+}
+
+export async function saveOfficialMarksheetDraft(input: {
+  actor: MadrasaUser;
+  marksheet: Omit<OfficialMarksheet, 'id'> & { id?: string };
+  gradeConfig: GradeConfiguration;
+}): Promise<OfficialMarksheet> {
+  const { actor, marksheet, gradeConfig } = input;
+  const calc = recalculateMarksheetTotals(marksheet.subjects || [], gradeConfig);
+  const existingId =
+    marksheet.id && !marksheet.id.startsWith('draft-') ? sanitizeId(marksheet.id) : '';
+  const id = existingId || sanitizeId(`ms-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  const existingSnap = existingId ? await getDoc(doc(db, 'official_marksheets', id)).catch(() => null) : null;
+  const existingData = existingSnap?.exists() ? (existingSnap.data() as OfficialMarksheet) : null;
+
+  const year = new Date().getFullYear();
+  const marksheetNumber =
+    marksheet.marksheetNumber && !marksheet.marksheetNumber.endsWith('-DRAFT')
+      ? clampStr(marksheet.marksheetNumber, 64)
+      : existingData?.marksheetNumber || `DQA-MS-${year}-${Date.now().toString().slice(-6)}-DRAFT`;
+
+  const payload: OfficialMarksheet = {
+    id,
+    marksheetNumber,
+    studentUid: marksheet.studentUid,
+    studentName: clampStr(marksheet.studentName, 120),
+    ...(marksheet.studentCode ? { studentCode: clampStr(marksheet.studentCode, 40) } : {}),
+    ...(marksheet.parentUid ? { parentUid: marksheet.parentUid } : {}),
+    linkedParentUids: Array.isArray(marksheet.linkedParentUids) ? marksheet.linkedParentUids.filter(Boolean) : [],
+    courseId: marksheet.courseId || 'general',
+    courseTitle: clampStr(marksheet.courseTitle || 'Islamic Madrasa', 160),
+    ...(marksheet.batchId ? { batchId: marksheet.batchId } : {}),
+    ...(marksheet.batchName ? { batchName: clampStr(marksheet.batchName, 160) } : {}),
+    examinationName: clampStr(marksheet.examinationName || 'Term Examination', 160),
+    academicSession: clampStr(marksheet.academicSession || `${year}–${year + 1}`, 60),
+    issueDate: clampStr(marksheet.issueDate || new Date().toISOString().slice(0, 10), 20),
+    subjects: calc.recalculatedSubjects,
+    overallTotalMarks: calc.overallTotalMarks,
+    overallObtainedMarks: calc.overallObtainedMarks,
+    overallPercentage: calc.overallPercentage,
+    overallGrade: calc.overallGrade,
+    overallPassed: calc.overallPassed,
+    ...(marksheet.teacherUid ? { teacherUid: marksheet.teacherUid } : {}),
+    ...(marksheet.teacherName ? { teacherName: clampStr(marksheet.teacherName, 120) } : {}),
+    ...(marksheet.teacherSignatureUrl ? { teacherSignatureUrl: marksheet.teacherSignatureUrl } : {}),
+    ...(marksheet.principalSignatureUrl ? { principalSignatureUrl: marksheet.principalSignatureUrl } : {}),
+    ...(marksheet.academySealUrl ? { academySealUrl: marksheet.academySealUrl } : {}),
+    ...(marksheet.overallRemarks ? { overallRemarks: clampStr(marksheet.overallRemarks, 500) } : {}),
+    status: 'draft',
+    createdByUid: existingData?.createdByUid || actor.uid,
+    createdByName: existingData?.createdByName || clampStr(actor.displayName, 120),
+    createdAt: existingData?.createdAt || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  await setDoc(doc(db, 'official_marksheets', id), payload);
+  return payload;
+}
+
+export async function publishOfficialMarksheet(input: {
+  admin: MadrasaUser;
+  marksheet: OfficialMarksheet;
+  gradeConfig: GradeConfiguration;
+  branding: AcademyBrandingSettings;
+}): Promise<OfficialMarksheet> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin-authorized users can publish final official marksheets.');
+  }
+  const { marksheet, gradeConfig, branding } = input;
+  if (!marksheet.subjects || marksheet.subjects.length === 0) {
+    throw new Error('Add at least one subject and obtained marks before publishing.');
+  }
+  const calc = recalculateMarksheetTotals(marksheet.subjects, gradeConfig);
+  const year = new Date().getFullYear();
+  const cleanNumber =
+    marksheet.marksheetNumber && !marksheet.marksheetNumber.endsWith('-DRAFT')
+      ? marksheet.marksheetNumber
+      : `DQA-MS-${year}-${Date.now().toString().slice(-6)}`;
+
+  const published: OfficialMarksheet = {
+    ...marksheet,
+    marksheetNumber: cleanNumber,
+    subjects: calc.recalculatedSubjects,
+    overallTotalMarks: calc.overallTotalMarks,
+    overallObtainedMarks: calc.overallObtainedMarks,
+    overallPercentage: calc.overallPercentage,
+    overallGrade: calc.overallGrade,
+    overallPassed: calc.overallPassed,
+    principalSignatureUrl: marksheet.principalSignatureUrl || branding.principalSignatureUrl || '',
+    academySealUrl: marksheet.academySealUrl || branding.academySealUrl || '',
+    status: 'published',
+    publishedByUid: input.admin.uid,
+    publishedAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  await setDoc(doc(db, 'official_marksheets', published.id), published, { merge: true });
+
+  await sendInAppNotification({
+    targetUid: published.studentUid,
+    title: 'Official Marksheet Published',
+    message: `Your marksheet (${cleanNumber}) for ${published.examinationName} is now available (${calc.overallPercentage}% · Grade ${calc.overallGrade}).`,
+    category: 'exam',
+    linkTab: 'exams',
+  }).catch(() => {});
+
+  for (const pUid of published.linkedParentUids || []) {
+    await sendInAppNotification({
+      targetUid: pUid,
+      title: `Official Marksheet Published: ${published.studentName}`,
+      message: `${published.examinationName} marksheet ${cleanNumber} is ready to view & download PDF (${calc.overallPercentage}% · Grade ${calc.overallGrade}).`,
+      category: 'exam',
+      linkTab: 'academics',
+    }).catch(() => {});
+  }
+
+  await logAuditEvent({
+    actorUid: input.admin.uid,
+    actorEmail: input.admin.email,
+    actorRole: input.admin.role,
+    action: 'MARKSHEET_PUBLISHED',
+    targetType: 'official_marksheets',
+    targetId: published.id,
+    summary: `Published marksheet ${cleanNumber} for ${published.studentName} (${calc.overallPercentage}%, Grade ${calc.overallGrade})`,
+  });
+
+  return published;
+}
+
+export async function deleteOfficialMarksheet(input: {
+  admin: MadrasaUser;
+  marksheet: OfficialMarksheet;
+}): Promise<void> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can delete official marksheets.');
+  }
+  await deleteDoc(doc(db, 'official_marksheets', input.marksheet.id));
+  await logAuditEvent({
+    actorUid: input.admin.uid,
+    actorEmail: input.admin.email,
+    actorRole: input.admin.role,
+    action: 'MARKSHEET_DELETED',
+    targetType: 'official_marksheets',
+    targetId: input.marksheet.id,
+    summary: `Deleted marksheet ${input.marksheet.marksheetNumber} for ${input.marksheet.studentName}`,
+  });
+}
+
+// ---------------- VERIFIED AWARDS ----------------
+
+export interface VerifiedStudentMetrics {
+  avgTajweedScore: number;
+  attendancePresent: number;
+  attendanceTotal: number;
+  attendanceRatePct: number;
+  audioApproved: number;
+  homeworkGraded: number;
+  examCount: number;
+  avgExamPct: number;
+  completedLessonsCount: number;
+  totalLessonsCount: number;
+  progressOverallPct: number;
+}
+
+export async function computeVerifiedStudentMetrics(
+  studentUid: string
+): Promise<VerifiedStudentMetrics> {
+  if (!studentUid) {
+    return {
+      avgTajweedScore: 0,
+      attendancePresent: 0,
+      attendanceTotal: 0,
+      attendanceRatePct: 0,
+      audioApproved: 0,
+      homeworkGraded: 0,
+      examCount: 0,
+      avgExamPct: 0,
+      completedLessonsCount: 0,
+      totalLessonsCount: 0,
+      progressOverallPct: 0,
+    };
+  }
+
+  const [audioSnap, attSnap, hwSnap, examSnap, msSnap, progSnap] = await Promise.all([
+    getDocs(query(collection(db, 'audio_submissions'), where('studentUid', '==', studentUid))).catch(() => null),
+    getDocs(query(collection(db, 'attendance'), where('studentUid', '==', studentUid))).catch(() => null),
+    getDocs(query(collection(db, 'homework_submissions'), where('studentUid', '==', studentUid))).catch(() => null),
+    getDocs(query(collection(db, 'exam_results'), where('studentUid', '==', studentUid))).catch(() => null),
+    getDocs(
+      query(
+        collection(db, 'official_marksheets'),
+        where('studentUid', '==', studentUid),
+        where('status', '==', 'published')
+      )
+    ).catch(() => null),
+    getDocs(query(collection(db, 'student_progress'), where('studentUid', '==', studentUid))).catch(() => null),
+  ]);
+
+  const audios = audioSnap ? audioSnap.docs.map((d) => d.data() as AudioSubmission) : [];
+  const tajweedScores = audios.map((a) => Number(a.tajweedScore || 0)).filter((n) => n > 0);
+  const avgTajweedScore =
+    tajweedScores.length > 0
+      ? Math.round(tajweedScores.reduce((s, n) => s + n, 0) / tajweedScores.length)
+      : 0;
+  const audioApproved = audios.filter((a) => a.status === 'approved').length;
+
+  const atts = attSnap ? attSnap.docs.map((d) => d.data() as AttendanceRecord) : [];
+  const attendanceTotal = atts.length;
+  const attendancePresent = atts.filter((a) => a.status === 'present' || a.status === 'late').length;
+  const attendanceRatePct =
+    attendanceTotal > 0 ? Math.round((attendancePresent / attendanceTotal) * 100) : 0;
+
+  const hws = hwSnap ? hwSnap.docs.map((d) => d.data() as HomeworkSubmission) : [];
+  const homeworkGraded = hws.filter((h) => h.status === 'reviewed').length;
+
+  const examResults = examSnap ? examSnap.docs.map((d) => d.data() as ExamResult) : [];
+  const marksheets = msSnap ? msSnap.docs.map((d) => d.data() as OfficialMarksheet) : [];
+  const evalPcts: number[] = [
+    ...examResults
+      .filter((r) => Number(r.maxMarks || 0) > 0)
+      .map((r) => (Number(r.marksObtained || 0) / Number(r.maxMarks)) * 100),
+    ...marksheets
+      .filter((m) => Number(m.overallTotalMarks || 0) > 0)
+      .map((m) => Number(m.overallPercentage || 0)),
+  ];
+  const examCount = evalPcts.length;
+  const avgExamPct =
+    examCount > 0 ? Math.round(evalPcts.reduce((s, n) => s + n, 0) / examCount) : 0;
+
+  const progs = progSnap ? progSnap.docs.map((d) => d.data() as StudentProgressRecord) : [];
+  const completedLessonsCount = progs.reduce((s, p) => s + Number(p.completedLessonsCount || 0), 0);
+  const totalLessonsCount = progs.reduce((s, p) => s + Number(p.totalLessonsCount || 0), 0);
+  const progressOverallPct =
+    progs.length > 0
+      ? Math.round(progs.reduce((s, p) => s + Number(p.overallPct || 0), 0) / progs.length)
+      : 0;
+
+  return {
+    avgTajweedScore,
+    attendancePresent,
+    attendanceTotal,
+    attendanceRatePct,
+    audioApproved,
+    homeworkGraded,
+    examCount,
+    avgExamPct,
+    completedLessonsCount,
+    totalLessonsCount,
+    progressOverallPct,
+  };
+}
+
+export function subscribeOfficialAwards(
+  filter: { isAdmin?: boolean; parentUid?: string; studentUid?: string },
+  onData: (list: OfficialAward[]) => void
+): Unsubscribe {
+  const sortDesc = (items: OfficialAward[]) =>
+    [...items].sort((a, b) => getDocTimestampMs(b.updatedAt || b.createdAt, b.id) - getDocTimestampMs(a.updatedAt || a.createdAt, a.id));
+
+  if (filter.isAdmin) {
+    return onSnapshot(
+      collection(db, 'official_awards'),
+      (snap) => onData(sortDesc(snap.docs.map((d) => d.data() as OfficialAward))),
+      (err) => logFirestoreError(err, OperationType.LIST, 'official_awards')
+    );
+  }
+
+  if (filter.studentUid) {
+    return onSnapshot(
+      query(
+        collection(db, 'official_awards'),
+        where('studentUid', '==', filter.studentUid),
+        where('status', '==', 'published')
+      ),
+      (snap) => onData(sortDesc(snap.docs.map((d) => d.data() as OfficialAward))),
+      (err) => logFirestoreError(err, OperationType.LIST, 'official_awards')
+    );
+  }
+
+  if (filter.parentUid) {
+    let byParent: OfficialAward[] = [];
+    let byLinked: OfficialAward[] = [];
+    const emit = () => {
+      const merged = new Map<string, OfficialAward>();
+      for (const a of byParent) merged.set(a.id, a);
+      for (const a of byLinked) merged.set(a.id, a);
+      onData(sortDesc(Array.from(merged.values())));
+    };
+    const u1 = onSnapshot(
+      query(
+        collection(db, 'official_awards'),
+        where('parentUid', '==', filter.parentUid),
+        where('status', '==', 'published')
+      ),
+      (snap) => {
+        byParent = snap.docs.map((d) => d.data() as OfficialAward);
+        emit();
+      },
+      (err) => logFirestoreError(err, OperationType.LIST, 'official_awards')
+    );
+    const u2 = onSnapshot(
+      query(
+        collection(db, 'official_awards'),
+        where('linkedParentUids', 'array-contains', filter.parentUid),
+        where('status', '==', 'published')
+      ),
+      (snap) => {
+        byLinked = snap.docs.map((d) => d.data() as OfficialAward);
+        emit();
+      },
+      (err) => logFirestoreError(err, OperationType.LIST, 'official_awards')
+    );
+    return () => {
+      u1();
+      u2();
+    };
+  }
+
+  onData([]);
+  return () => {};
+}
+
+export async function saveOfficialAward(input: {
+  admin: MadrasaUser;
+  award: Omit<OfficialAward, 'id' | 'awardNumber' | 'issuedByUid'> & { id?: string; awardNumber?: string };
+}): Promise<OfficialAward> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can issue or publish Official Academy Awards.');
+  }
+  if (!input.award.verifiedMetricValue || !input.award.verifiedMetricValue.trim()) {
+    throw new Error('Verified academy metrics are required before issuing an Official Award.');
+  }
+  const id = input.award.id
+    ? sanitizeId(input.award.id)
+    : sanitizeId(`awd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  const existingSnap = input.award.id
+    ? await getDoc(doc(db, 'official_awards', id)).catch(() => null)
+    : null;
+  const existingData = existingSnap?.exists() ? (existingSnap.data() as OfficialAward) : null;
+  const year = new Date().getFullYear();
+  const awardNumber =
+    input.award.awardNumber || existingData?.awardNumber || `DQA-AWD-${year}-${Date.now().toString().slice(-6)}`;
+
+  const payload: OfficialAward = {
+    id,
+    awardNumber,
+    studentUid: input.award.studentUid,
+    studentName: clampStr(input.award.studentName, 120),
+    ...(input.award.studentCode ? { studentCode: clampStr(input.award.studentCode, 40) } : {}),
+    ...(input.award.parentUid ? { parentUid: input.award.parentUid } : {}),
+    linkedParentUids: Array.isArray(input.award.linkedParentUids) ? input.award.linkedParentUids.filter(Boolean) : [],
+    ...(input.award.courseId ? { courseId: input.award.courseId } : {}),
+    ...(input.award.courseTitle ? { courseTitle: clampStr(input.award.courseTitle, 160) } : {}),
+    category: input.award.category,
+    awardTitle: clampStr(input.award.awardTitle, 160),
+    description: clampStr(input.award.description, 600),
+    achievementCriteria: clampStr(input.award.achievementCriteria, 400),
+    verifiedMetricValue: clampStr(input.award.verifiedMetricValue, 120),
+    verifiedMetricSource: clampStr(input.award.verifiedMetricSource, 160),
+    awardDate: clampStr(input.award.awardDate || new Date().toISOString().slice(0, 10), 20),
+    ...(input.award.teacherUid ? { teacherUid: input.award.teacherUid } : {}),
+    ...(input.award.teacherName ? { teacherName: clampStr(input.award.teacherName, 120) } : {}),
+    ...(input.award.teacherSignatureUrl ? { teacherSignatureUrl: input.award.teacherSignatureUrl } : {}),
+    ...(input.award.principalSignatureUrl ? { principalSignatureUrl: input.award.principalSignatureUrl } : {}),
+    ...(input.award.academySealUrl ? { academySealUrl: input.award.academySealUrl } : {}),
+    status: input.award.status === 'published' ? 'published' : 'draft',
+    issuedByUid: existingData?.issuedByUid || input.admin.uid,
+    createdAt: existingData?.createdAt || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  await setDoc(doc(db, 'official_awards', id), payload, { merge: true });
+
+  if (payload.status === 'published') {
+    await sendInAppNotification({
+      targetUid: payload.studentUid,
+      title: `Award Earned: ${payload.awardTitle}`,
+      message: `MashaAllah! Official award ${awardNumber} has been published (${payload.verifiedMetricValue}).`,
+      category: 'exam',
+      linkTab: 'rewards',
+    }).catch(() => {});
+
+    for (const pUid of payload.linkedParentUids || []) {
+      await sendInAppNotification({
+        targetUid: pUid,
+        title: `Academic Award for ${payload.studentName}`,
+        message: `${payload.awardTitle} (${awardNumber}) has been published based on verified records.`,
+        category: 'exam',
+        linkTab: 'academics',
+      }).catch(() => {});
+    }
+  }
+
+  await logAuditEvent({
+    actorUid: input.admin.uid,
+    actorEmail: input.admin.email,
+    actorRole: input.admin.role,
+    action: payload.status === 'published' ? 'OFFICIAL_AWARD_PUBLISHED' : 'OFFICIAL_AWARD_SAVED',
+    targetType: 'official_awards',
+    targetId: id,
+    summary: `${payload.status === 'published' ? 'Published' : 'Saved'} ${awardNumber} (${payload.awardTitle}) for ${payload.studentName}`,
+  });
+
+  return payload;
+}
+
+export async function deleteOfficialAward(input: {
+  admin: MadrasaUser;
+  award: OfficialAward;
+}): Promise<void> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can delete Official Awards.');
+  }
+  await deleteDoc(doc(db, 'official_awards', input.award.id));
+  await logAuditEvent({
+    actorUid: input.admin.uid,
+    actorEmail: input.admin.email,
+    actorRole: input.admin.role,
+    action: 'OFFICIAL_AWARD_DELETED',
+    targetType: 'official_awards',
+    targetId: input.award.id,
+    summary: `Deleted award ${input.award.awardNumber} for ${input.award.studentName}`,
+  });
+}
+
+// ---------------- PERMANENT MEDIA & MESSAGE DELETION ----------------
+
+function assertAdminOrOwner(actor: MadrasaUser, ownerUid?: string, label = 'record'): void {
+  const isAdminActor = actor.role === 'admin' || actor.role === 'super_admin';
+  if (!isAdminActor && (!ownerUid || actor.uid !== ownerUid)) {
+    throw new Error(`Only Admin or the owner can permanently delete this ${label}.`);
+  }
+}
+
+export async function deleteRecordedLessonPermanently(input: {
+  actor: MadrasaUser;
+  lesson: RecordedLesson;
+}): Promise<void> {
+  assertAdminOrOwner(input.actor, input.lesson.teacherUid, 'recorded lesson');
+  await deleteStoredMediaAsset(input.lesson.videoUrl, input.lesson.storagePath);
+  await deleteDoc(doc(db, 'recorded_lessons', input.lesson.id));
+  await logAuditEvent({
+    actorUid: input.actor.uid,
+    actorEmail: input.actor.email,
+    actorRole: input.actor.role,
+    action: 'RECORDED_LESSON_DELETED',
+    targetType: 'recorded_lessons',
+    targetId: input.lesson.id,
+    summary: `Permanently deleted video lesson "${input.lesson.title}" and storage file`,
+  });
+}
+
+export async function deleteAudioLessonPermanently(input: {
+  actor: MadrasaUser;
+  lesson: AudioLesson;
+}): Promise<void> {
+  assertAdminOrOwner(input.actor, input.lesson.teacherUid, 'audio lesson');
+  await deleteStoredMediaAsset(input.lesson.audioUrl, input.lesson.storagePath);
+  await deleteDoc(doc(db, 'audio_lessons', input.lesson.id));
+  await logAuditEvent({
+    actorUid: input.actor.uid,
+    actorEmail: input.actor.email,
+    actorRole: input.actor.role,
+    action: 'AUDIO_LESSON_DELETED',
+    targetType: 'audio_lessons',
+    targetId: input.lesson.id,
+    summary: `Permanently deleted audio lesson "${input.lesson.title}" and storage file`,
+  });
+}
+
+export async function deleteAudioSubmissionPermanently(input: {
+  actor: MadrasaUser;
+  submission: AudioSubmission;
+}): Promise<void> {
+  const isAdminActor = input.actor.role === 'admin' || input.actor.role === 'super_admin';
+  if (!isAdminActor && input.actor.uid !== input.submission.studentUid && input.actor.uid !== input.submission.teacherUid) {
+    throw new Error('Only Admin, the student, or the assigned teacher can permanently delete this audio sabak.');
+  }
+  await deleteStoredMediaAsset(input.submission.studentAudioUrl, input.submission.studentStoragePath);
+  if (input.submission.teacherFeedbackAudioUrl) {
+    await deleteStoredMediaAsset(input.submission.teacherFeedbackAudioUrl, null);
+  }
+  await deleteDoc(doc(db, 'audio_submissions', input.submission.id));
+  await logAuditEvent({
+    actorUid: input.actor.uid,
+    actorEmail: input.actor.email,
+    actorRole: input.actor.role,
+    action: 'AUDIO_SUBMISSION_DELETED',
+    targetType: 'audio_submissions',
+    targetId: input.submission.id,
+    summary: `Permanently deleted audio sabak "${input.submission.title}" by ${input.submission.studentName}`,
+  });
+}
+
+export async function deleteSessionRecordingPermanently(input: {
+  actor: MadrasaUser;
+  session: MadrasaLiveSession;
+}): Promise<void> {
+  assertAdminOrOwner(input.actor, input.session.teacherUid, 'live session recording');
+  if (input.session.recordingUrl || input.session.recordingStoragePath) {
+    await deleteStoredMediaAsset(input.session.recordingUrl, input.session.recordingStoragePath);
+  }
+  if (input.session.recordingAudioUrl) {
+    await deleteStoredMediaAsset(input.session.recordingAudioUrl, null);
+  }
+  await updateDoc(doc(db, 'live_sessions', input.session.id), {
+    recordingStatus: 'none',
+    recordingUrl: '',
+    recordingAudioUrl: '',
+    recordingStoragePath: '',
+    recordingFiles: [],
+    recordingSource: deleteField(),
+    recordingSizeBytes: 0,
+    recordingDurationSeconds: 0,
+    recordingPublished: false,
+    recordingStatusNote: 'Recording permanently removed from storage.',
+    updatedAt: serverTimestamp(),
+  });
+  await logAuditEvent({
+    actorUid: input.actor.uid,
+    actorEmail: input.actor.email,
+    actorRole: input.actor.role,
+    action: 'LIVE_RECORDING_DELETED',
+    targetType: 'live_sessions',
+    targetId: input.session.id,
+    summary: `Permanently deleted live recording for session "${input.session.title}"`,
+  });
+}
+
+export async function deleteLibraryResourcePermanently(input: {
+  actor: MadrasaUser;
+  resource: LibraryResource;
+}): Promise<void> {
+  assertAdminOrOwner(input.actor, input.resource.uploadedByUid, 'library resource');
+  await deleteStoredMediaAsset(input.resource.fileUrl, input.resource.storagePath);
+  await deleteDoc(doc(db, 'library_resources', input.resource.id));
+  await logAuditEvent({
+    actorUid: input.actor.uid,
+    actorEmail: input.actor.email,
+    actorRole: input.actor.role,
+    action: 'LIBRARY_RESOURCE_DELETED',
+    targetType: 'library_resources',
+    targetId: input.resource.id,
+    summary: `Permanently deleted library resource "${input.resource.title}"`,
+  });
+}
+
+export async function sendSupportMessageWithAttachment(input: {
+  sender: MadrasaUser;
+  recipientUid?: string;
+  recipientName?: string;
+  studentUid?: string;
+  studentName?: string;
+  batchId?: string;
+  subject: string;
+  category: 'support' | 'parent_teacher_message';
+  messageType: NonNullable<SupportMessage['messageType']>;
+  message: string;
+  attachmentFile?: File | null;
+}): Promise<string> {
+  if (
+    input.category === 'parent_teacher_message' &&
+    input.studentUid &&
+    input.sender.role !== 'admin' &&
+    input.sender.role !== 'super_admin'
+  ) {
+    const stuSnap = await getDoc(doc(db, 'users', input.studentUid)).catch(() => null);
+    if (stuSnap?.exists() && isStudentAccountDeactivated(stuSnap.data() as MadrasaUser)) {
+      throw new Error(
+        "Messaging is disabled because this child's account has been deactivated by the Admin."
+      );
+    }
+  }
+
+  let attachmentUrl = '';
+  let attachmentName = '';
+  let attachmentStoragePath = '';
+  if (input.attachmentFile) {
+    const up = await uploadAcademyFile(
+      `academy/support_attachments/${sanitizeId(input.sender.uid)}`,
+      input.attachmentFile
+    );
+    attachmentUrl = up.downloadUrl;
+    attachmentName = up.fileName;
+    attachmentStoragePath = up.storagePath;
+  }
+
+  const id = sanitizeId(`msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+  const docData: SupportMessage = {
+    id,
+    senderUid: input.sender.uid,
+    senderName: clampStr(input.sender.displayName, 120),
+    senderRole: input.sender.role,
+    ...(input.recipientUid ? { recipientUid: input.recipientUid } : {}),
+    ...(input.recipientName ? { recipientName: clampStr(input.recipientName, 120) } : {}),
+    ...(input.studentUid ? { studentUid: input.studentUid } : {}),
+    ...(input.studentName ? { studentName: clampStr(input.studentName, 120) } : {}),
+    ...(input.batchId ? { batchId: input.batchId } : {}),
+    subject: clampStr(input.subject, 160),
+    category: input.category,
+    messageType: input.messageType,
+    message: clampStr(input.message, 1200),
+    ...(attachmentUrl ? { attachmentUrl, attachmentName, attachmentStoragePath } : {}),
+    status: 'open',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  await setDoc(doc(db, 'support_tickets', id), docData);
+  if (input.recipientUid) {
+    await sendInAppNotification({
+      targetUid: input.recipientUid,
+      title: `Message from ${input.sender.displayName}`,
+      message: `${docData.subject}: ${clampStr(input.message, 140)}`,
+      category: 'remark',
+      linkTab: input.sender.role === 'parent' ? 'parent-messages' : 'messages',
+    }).catch(() => {});
+  }
+  return id;
+}
+
+export async function deleteSupportMessagePermanently(input: {
+  actor: MadrasaUser;
+  ticket: SupportMessage;
+}): Promise<void> {
+  assertAdminOrOwner(input.actor, input.ticket.senderUid, 'message');
+  if (input.ticket.attachmentUrl || input.ticket.attachmentStoragePath) {
+    await deleteStoredMediaAsset(input.ticket.attachmentUrl, input.ticket.attachmentStoragePath);
+  }
+  await deleteDoc(doc(db, 'support_tickets', input.ticket.id));
+  await logAuditEvent({
+    actorUid: input.actor.uid,
+    actorEmail: input.actor.email,
+    actorRole: input.actor.role,
+    action: 'SUPPORT_MESSAGE_DELETED',
+    targetType: 'support_tickets',
+    targetId: input.ticket.id,
+    summary: `Deleted message "${input.ticket.subject}" (all user accounts unaffected)`,
+  });
+}
+
+export async function deleteSupportAttachmentPermanently(input: {
+  actor: MadrasaUser;
+  ticket: SupportMessage;
+}): Promise<void> {
+  assertAdminOrOwner(input.actor, input.ticket.senderUid, 'message attachment');
+  if (input.ticket.attachmentUrl || input.ticket.attachmentStoragePath) {
+    await deleteStoredMediaAsset(input.ticket.attachmentUrl, input.ticket.attachmentStoragePath);
+  }
+  await updateDoc(doc(db, 'support_tickets', input.ticket.id), {
+    attachmentUrl: '',
+    attachmentName: '',
+    attachmentStoragePath: '',
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function bulkDeleteSupportMessages(input: {
+  actor: MadrasaUser;
+  tickets: SupportMessage[];
+}): Promise<number> {
+  let count = 0;
+  for (const ticket of input.tickets) {
+    await deleteSupportMessagePermanently({ actor: input.actor, ticket });
+    count += 1;
+  }
+  return count;
+}
+
+// ---------------- STUDENT ACCOUNT ARCHIVE & ISOLATED LOGIN DELETION ----------------
+
+export function subscribeStudentArchive(
+  onData: (list: StudentArchiveRecord[]) => void
+): Unsubscribe {
+  return onSnapshot(
+    collection(db, 'student_archive'),
+    (snap) => {
+      const items = snap.docs.map((d) => d.data() as StudentArchiveRecord);
+      items.sort(
+        (a, b) =>
+          getDocTimestampMs(b.updatedAt || b.createdAt, b.id) -
+          getDocTimestampMs(a.updatedAt || a.createdAt, a.id)
+      );
+      onData(items);
+    },
+    (err) => logFirestoreError(err, OperationType.LIST, 'student_archive')
+  );
+}
+
+export async function archiveAndSynchronizeStudentRecord(input: {
+  admin: MadrasaUser;
+  student: MadrasaUser;
+  accountStatus: StudentAccountArchiveStatus;
+  courses: MadrasaCourse[];
+  batches: MadrasaBatch[];
+  admissions: AdmissionApplication[];
+  feeRecords: FeeRecord[];
+  marksheets: OfficialMarksheet[];
+  awards: OfficialAward[];
+  certificates: CertificateRecord[];
+  allUsers: MadrasaUser[];
+  markLoginDeleted?: boolean;
+}): Promise<StudentArchiveRecord> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can archive student records.');
+  }
+  const { student } = input;
+  const attSnap = await getDocs(
+    query(collection(db, 'attendance'), where('studentUid', '==', student.uid))
+  ).catch(() => null);
+  const atts = attSnap ? attSnap.docs.map((d) => d.data() as AttendanceRecord) : [];
+  const present = atts.filter((a) => a.status === 'present').length;
+  const late = atts.filter((a) => a.status === 'late').length;
+  const absent = atts.filter((a) => a.status === 'absent').length;
+  const totalAtt = atts.length;
+  const attPct = totalAtt > 0 ? Math.round(((present + late) / totalAtt) * 100) : 0;
+
+  const linkedParents = input.allUsers.filter((u) =>
+    (student.linkedParentUids || []).includes(u.uid)
+  );
+  const course = input.courses.find((c) => c.id === student.currentCourseId);
+  const batch = input.batches.find((b) => (student.assignedBatchIds || []).includes(b.id));
+  const adm = input.admissions.find(
+    (a) =>
+      a.id === student.admissionId ||
+      (student.studentCode && a.assignedStudentCode === student.studentCode)
+  );
+
+  const feeReceipts = input.feeRecords
+    .filter((f) => f.studentUid === student.uid)
+    .map((f) => ({
+      id: f.id,
+      ...(f.receiptNumber ? { receiptNumber: f.receiptNumber } : {}),
+      billingMonth: f.billingMonth,
+      totalAmountInr: f.totalAmountInr,
+      paidAmountInr: f.paidAmountInr,
+      status: f.status,
+    }));
+
+  const marksheetsSummary = input.marksheets
+    .filter((m) => m.studentUid === student.uid)
+    .map((m) => ({
+      id: m.id,
+      marksheetNumber: m.marksheetNumber,
+      examinationName: m.examinationName,
+      overallPercentage: m.overallPercentage,
+      overallGrade: m.overallGrade,
+      status: m.status,
+    }));
+
+  const awardsSummary = input.awards
+    .filter((a) => a.studentUid === student.uid)
+    .map((a) => ({
+      id: a.id,
+      awardNumber: a.awardNumber,
+      awardTitle: a.awardTitle,
+      verifiedMetricValue: a.verifiedMetricValue,
+    }));
+
+  const certificatesSummary = input.certificates
+    .filter((c) => c.studentUid === student.uid)
+    .map((c) => ({
+      id: c.id,
+      certificateNumber: c.certificateNumber,
+      courseTitle: c.courseTitle,
+      grade: c.grade,
+    }));
+
+  const archiveId = sanitizeId(student.uid);
+  const existingSnap = await getDoc(doc(db, 'student_archive', archiveId)).catch(() => null);
+  const existingData = existingSnap?.exists() ? (existingSnap.data() as StudentArchiveRecord) : null;
+
+  const parentUid = linkedParents[0]?.uid || student.linkedParentUids?.[0] || adm?.submittedByUid;
+  const parentName =
+    linkedParents.map((p) => p.displayName).join(', ') ||
+    student.linkedParentNames?.join(', ') ||
+    adm?.parentName;
+
+  const archiveRecord: StudentArchiveRecord = {
+    id: archiveId,
+    studentUid: student.uid,
+    studentName: clampStr(student.displayName, 120),
+    ...(student.studentCode ? { studentCode: student.studentCode } : {}),
+    studentEmail: clampStr(student.email, 254),
+    ...(parentUid ? { parentUid } : {}),
+    ...(parentName ? { parentName: clampStr(parentName, 120) } : {}),
+    ...(course?.id || student.currentCourseId ? { courseId: course?.id || student.currentCourseId } : {}),
+    ...(course?.title || adm?.courseTitle ? { courseTitle: clampStr(course?.title || adm?.courseTitle || '', 160) } : {}),
+    ...(batch?.name ? { batchName: clampStr(batch.name, 160) } : {}),
+    accountStatus: input.accountStatus,
+    attendanceSummary: {
+      present,
+      absent,
+      late,
+      total: totalAtt,
+      percentage: attPct,
+    },
+    feeReceipts,
+    marksheetsSummary,
+    awardsSummary,
+    certificatesSummary,
+    archivedByUid: input.admin.uid,
+    ...(input.markLoginDeleted || input.accountStatus === 'Login Account Deleted'
+      ? { loginDeletedAt: existingData?.loginDeletedAt || serverTimestamp() }
+      : existingData?.loginDeletedAt
+        ? { loginDeletedAt: existingData.loginDeletedAt }
+        : {}),
+    createdAt: existingData?.createdAt || serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  await setDoc(doc(db, 'student_archive', archiveId), archiveRecord);
+  return archiveRecord;
+}
+
+export async function updateStudentArchiveRecordStatus(input: {
+  admin: MadrasaUser;
+  archive: StudentArchiveRecord;
+  accountStatus: StudentAccountArchiveStatus;
+}): Promise<void> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can update Student Archive status.');
+  }
+  await updateDoc(doc(db, 'student_archive', input.archive.id), {
+    accountStatus: input.accountStatus,
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function permanentlyDeleteStudentLoginAccount(input: {
+  admin: MadrasaUser;
+  student: MadrasaUser;
+  courses: MadrasaCourse[];
+  batches: MadrasaBatch[];
+  admissions: AdmissionApplication[];
+  feeRecords: FeeRecord[];
+  marksheets: OfficialMarksheet[];
+  awards: OfficialAward[];
+  certificates: CertificateRecord[];
+  allUsers: MadrasaUser[];
+}): Promise<void> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can permanently delete a student login.');
+  }
+  const { student } = input;
+  if (student.role !== 'male_student' && student.role !== 'female_student') {
+    throw new Error(
+      'Isolated student login deletion blocked: only student accounts can be deleted here. Parent and Teacher accounts remain untouched.'
+    );
+  }
+
+  // 1. Preserve complete historical record BEFORE deleting student login
+  await archiveAndSynchronizeStudentRecord({
+    ...input,
+    accountStatus: 'Login Account Deleted',
+    markLoginDeleted: true,
+  });
+
+  // 2. Revoke/delete student Firebase Auth login via Admin-verified server endpoint
+  const token = await auth.currentUser?.getIdToken().catch(() => undefined);
+  if (token) {
+    const resp = await fetch(`/api/admin/students/${encodeURIComponent(student.uid)}/delete-login`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!resp.ok) {
+      const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
+      if (resp.status === 403 || resp.status === 400) {
+        throw new Error(errJson.error || 'Server rejected student login deletion.');
+      }
+    }
+  }
+
+  // 3. Remove ONLY this student's UID from batch enrollment arrays (never touch parents or siblings)
+  for (const b of input.batches) {
+    if (b.studentUids.includes(student.uid)) {
+      await updateDoc(doc(db, 'batches', b.id), {
+        studentUids: arrayRemove(student.uid),
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  }
+
+  // 4. Unlink ONLY this deleted student UID from parent linkedStudentIds (never delete or lock parent/siblings)
+  for (const pUid of student.linkedParentUids || []) {
+    if (!pUid || pUid === student.uid) continue;
+    await updateDoc(doc(db, 'users', pUid), {
+      linkedStudentIds: arrayRemove(student.uid),
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }
+
+  // 5. Mark linked admission records as deactivated without deleting historical admission
+  for (const adm of input.admissions) {
+    const emailLower = (student.email || '').trim().toLowerCase();
+    const admEmail = (adm.email || '').trim().toLowerCase();
+    if (
+      adm.id === student.admissionId ||
+      (student.studentCode && adm.assignedStudentCode === student.studentCode) ||
+      (emailLower && admEmail === emailLower)
+    ) {
+      await updateDoc(doc(db, 'admissions', adm.id), {
+        studentIsActive: false,
+        studentDisabled: true,
+        studentAccountStatus: 'deactivated',
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  }
+
+  // 6. Delete student login profile & pre-provisioned login doc
+  const studentEmailLower = (student.email || '').trim().toLowerCase();
+  if (studentEmailLower) {
+    await deleteDoc(doc(db, 'provisioned_accounts', studentEmailLower)).catch(() => {});
+  }
+  await deleteDoc(doc(db, 'users', student.uid));
+
+  await logAuditEvent({
+    actorUid: input.admin.uid,
+    actorEmail: input.admin.email,
+    actorRole: input.admin.role,
+    action: 'STUDENT_LOGIN_PERMANENTLY_DELETED',
+    targetType: 'student_archive',
+    targetId: student.uid,
+    summary: `Permanently deleted student login for ${student.displayName} (${student.email}); preserved full archive and kept parent/sibling accounts intact`,
+  });
+}
+
 

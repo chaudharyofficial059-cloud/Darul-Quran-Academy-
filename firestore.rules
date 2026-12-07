@@ -105,6 +105,24 @@ service cloud.firestore {
       return get(/databases/$(database)/documents/provisioned_accounts/$(request.auth.token.email.lower())).data;
     }
 
+    function isCallerActiveUser() {
+      return !exists(/databases/$(database)/documents/users/$(request.auth.uid)) || (
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.approvalStatus != 'deactivated' &&
+        (!('disabled' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.disabled == false) &&
+        (!('status' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.status != 'deactivated')
+      );
+    }
+
+    function isStudentAccountActive(stuUid) {
+      return !exists(/databases/$(database)/documents/users/$(stuUid)) || (
+        get(/databases/$(database)/documents/users/$(stuUid)).data.isActive == true &&
+        get(/databases/$(database)/documents/users/$(stuUid)).data.approvalStatus != 'deactivated' &&
+        (!('disabled' in get(/databases/$(database)/documents/users/$(stuUid)).data) || get(/databases/$(database)/documents/users/$(stuUid)).data.disabled == false) &&
+        (!('status' in get(/databases/$(database)/documents/users/$(stuUid)).data) || get(/databases/$(database)/documents/users/$(stuUid)).data.status != 'deactivated')
+      );
+    }
+
     // --- Validation Blueprints ---
     function isValidMadrasaUser(data, userId) {
       return data.keys().hasAll([
@@ -112,7 +130,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'uid', 'studentCode', 'displayName', 'arabicName', 'email', 'phone', 'whatsapp',
-          'address', 'dateOfBirth', 'gender', 'role', 'approvalStatus', 'isActive', 'photoURL',
+          'address', 'dateOfBirth', 'gender', 'role', 'approvalStatus', 'isActive', 'disabled', 'status', 'photoURL',
+          'signatureUrl', 'signatureStoragePath',
           'linkedStudentIds', 'linkedParentUids', 'linkedParentNames', 'assignedBatchIds',
           'assignedTeacherUid', 'assignedTeacherName', 'currentCourseId', 'preferredLanguage',
           'studentActivated', 'activatedAt', 'admissionId', 'admissionFeeId',
@@ -126,6 +145,8 @@ service cloud.firestore {
         data.role in ['super_admin', 'admin', 'male_teacher', 'female_teacher', 'male_student', 'female_student', 'parent'] &&
         data.approvalStatus in ['approved', 'pending', 'deactivated'] &&
         data.isActive is bool &&
+        (!('disabled' in data) || data.disabled is bool) &&
+        (!('status' in data) || data.status in ['active', 'deactivated']) &&
         (!('isDemo' in data) || data.isDemo is bool) &&
         (!('studentActivated' in data) || data.studentActivated is bool) &&
         (!('activatedAt' in data) || data.activatedAt is timestamp) &&
@@ -138,6 +159,8 @@ service cloud.firestore {
         (!('address' in data) || isBoundedStr(data.address, 0, 320)) &&
         (!('dateOfBirth' in data) || isBoundedStr(data.dateOfBirth, 0, 20)) &&
         (!('photoURL' in data) || isBoundedStr(data.photoURL, 0, 1200)) &&
+        (!('signatureUrl' in data) || isBoundedStr(data.signatureUrl, 0, 1200)) &&
+        (!('signatureStoragePath' in data) || isBoundedStr(data.signatureStoragePath, 0, 500)) &&
         (!('assignedTeacherUid' in data) || isBoundedStr(data.assignedTeacherUid, 0, 128)) &&
         (!('assignedTeacherName' in data) || isBoundedStr(data.assignedTeacherName, 0, 120)) &&
         (!('currentCourseId' in data) || isBoundedStr(data.currentCourseId, 0, 128)) &&
@@ -175,7 +198,8 @@ service cloud.firestore {
           'photoUrl', 'documentUrl', 'parentConsent', 'status', 'adminNotes', 'cancelledReason',
           'assignedStudentCode', 'assignedBatchId', 'assignedTeacherUid',
           'admissionFeeInr', 'admissionFeeStatus', 'admissionFeeId',
-          'studentActivated', 'activatedAt', 'submittedByUid', 'isDemo', 'createdAt', 'updatedAt'
+          'studentActivated', 'studentIsActive', 'studentDisabled', 'studentAccountStatus',
+          'activatedAt', 'submittedByUid', 'isDemo', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         data.id == admissionId &&
@@ -207,6 +231,9 @@ service cloud.firestore {
         (!('admissionFeeStatus' in data) || data.admissionFeeStatus in ['pending', 'paid', 'verified', 'waived']) &&
         (!('admissionFeeId' in data) || isBoundedStr(data.admissionFeeId, 0, 128)) &&
         (!('studentActivated' in data) || data.studentActivated is bool) &&
+        (!('studentIsActive' in data) || data.studentIsActive is bool) &&
+        (!('studentDisabled' in data) || data.studentDisabled is bool) &&
+        (!('studentAccountStatus' in data) || data.studentAccountStatus in ['active', 'deactivated']) &&
         (!('activatedAt' in data) || data.activatedAt is timestamp) &&
         (!('submittedByUid' in data) || isValidId(data.submittedByUid)) &&
         (!('assignedStudentCode' in data) || isBoundedStr(data.assignedStudentCode, 0, 40)) &&
@@ -297,7 +324,7 @@ service cloud.firestore {
           'durationMinutes', 'zoomMeetingNumber', 'zoomUuid', 'zoomPasscode',
           'meetingUrl', 'joinUrl', 'startUrl', 'meetingProvider', 'status',
           'cancelledReason', 'targetStudentUids', 'allowedStudentUids', 'linkedParentUids',
-          'attendeeUids', 'recordingStatus', 'recordingUrl', 'recordingAudioUrl', 'recordingFiles',
+          'attendeeUids', 'recordingStatus', 'recordingUrl', 'recordingAudioUrl', 'recordingStoragePath', 'recordingFiles',
           'recordingSource', 'recordingSizeBytes', 'recordingDurationSeconds', 'recordingPublished', 'recordingStatusNote',
           'completedDurationMinutes', 'reminderSent30Min', 'reminderSentAt',
           'reminderRecipientUids', 'reminderLastError', 'startedAt', 'endedAt', 'createdAt', 'updatedAt'
@@ -333,6 +360,7 @@ service cloud.firestore {
         (!('recordingStatus' in data) || data.recordingStatus in ['none', 'processing', 'completed', 'no_cloud_recording']) &&
         (!('recordingUrl' in data) || isBoundedStr(data.recordingUrl, 0, 1200)) &&
         (!('recordingAudioUrl' in data) || isBoundedStr(data.recordingAudioUrl, 0, 1200)) &&
+        (!('recordingStoragePath' in data) || isBoundedStr(data.recordingStoragePath, 0, 500)) &&
         (!('recordingFiles' in data) || (data.recordingFiles is list && data.recordingFiles.size() <= 15)) &&
         (!('recordingSource' in data) || data.recordingSource in ['browser_recorder', 'zoom_cloud', 'manual_upload']) &&
         (!('recordingSizeBytes' in data) || (data.recordingSizeBytes is number && data.recordingSizeBytes >= 0 && data.recordingSizeBytes <= 200000000)) &&
@@ -348,6 +376,20 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidLiveRecordingPatch(data) {
+      return (!('recordingStatus' in data) || data.recordingStatus in ['none', 'processing', 'completed', 'no_cloud_recording']) &&
+        (!('recordingUrl' in data) || isBoundedStr(data.recordingUrl, 0, 1200)) &&
+        (!('recordingAudioUrl' in data) || isBoundedStr(data.recordingAudioUrl, 0, 1200)) &&
+        (!('recordingStoragePath' in data) || isBoundedStr(data.recordingStoragePath, 0, 500)) &&
+        (!('recordingFiles' in data) || (data.recordingFiles is list && data.recordingFiles.size() <= 15)) &&
+        (!('recordingSource' in data) || data.recordingSource in ['browser_recorder', 'zoom_cloud', 'manual_upload']) &&
+        (!('recordingSizeBytes' in data) || (data.recordingSizeBytes is number && data.recordingSizeBytes >= 0 && data.recordingSizeBytes <= 200000000)) &&
+        (!('recordingDurationSeconds' in data) || (data.recordingDurationSeconds is number && data.recordingDurationSeconds >= 0 && data.recordingDurationSeconds <= 36000)) &&
+        (!('recordingPublished' in data) || data.recordingPublished is bool) &&
+        (!('recordingStatusNote' in data) || isBoundedStr(data.recordingStatusNote, 0, 400)) &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidSupportMessage(data, ticketId) {
       return data.keys().hasAll([
           'id', 'senderUid', 'senderName', 'senderRole', 'subject', 'category',
@@ -356,7 +398,8 @@ service cloud.firestore {
         data.keys().hasOnly([
           'id', 'senderUid', 'senderName', 'senderRole', 'recipientUid', 'recipientName',
           'studentUid', 'studentName', 'batchId', 'subject', 'category', 'messageType',
-          'message', 'replyText', 'status', 'createdAt', 'updatedAt'
+          'message', 'replyText', 'attachmentUrl', 'attachmentName', 'attachmentStoragePath',
+          'status', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.id) &&
         data.id == ticketId &&
@@ -373,6 +416,9 @@ service cloud.firestore {
         (!('studentName' in data) || isBoundedStr(data.studentName, 0, 120)) &&
         (!('batchId' in data) || isBoundedStr(data.batchId, 0, 128)) &&
         (!('replyText' in data) || isBoundedStr(data.replyText, 0, 1200)) &&
+        (!('attachmentUrl' in data) || isBoundedStr(data.attachmentUrl, 0, 1200)) &&
+        (!('attachmentName' in data) || isBoundedStr(data.attachmentName, 0, 200)) &&
+        (!('attachmentStoragePath' in data) || isBoundedStr(data.attachmentStoragePath, 0, 500)) &&
         data.status in ['open', 'replied', 'closed'] &&
         data.createdAt is timestamp &&
         data.updatedAt is timestamp;
@@ -457,6 +503,154 @@ service cloud.firestore {
         data.createdAt is timestamp;
     }
 
+    function isValidOfficialMarksheet(data, marksheetId) {
+      return data.keys().hasAll([
+          'id', 'marksheetNumber', 'studentUid', 'studentName', 'courseId', 'courseTitle',
+          'examinationName', 'academicSession', 'issueDate', 'subjects', 'overallTotalMarks',
+          'overallObtainedMarks', 'overallPercentage', 'overallGrade', 'overallPassed',
+          'status', 'createdByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'marksheetNumber', 'studentUid', 'studentName', 'studentCode', 'parentUid',
+          'linkedParentUids', 'courseId', 'courseTitle', 'batchId', 'batchName',
+          'examinationName', 'academicSession', 'issueDate', 'subjects', 'overallTotalMarks',
+          'overallObtainedMarks', 'overallPercentage', 'overallGrade', 'overallPassed',
+          'teacherUid', 'teacherName', 'teacherSignatureUrl', 'principalSignatureUrl',
+          'academySealUrl', 'overallRemarks', 'status', 'createdByUid', 'createdByName',
+          'publishedByUid', 'publishedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == marksheetId &&
+        isBoundedStr(data.marksheetNumber, 3, 64) &&
+        isValidId(data.studentUid) &&
+        isBoundedStr(data.studentName, 1, 120) &&
+        (!('studentCode' in data) || isBoundedStr(data.studentCode, 0, 40)) &&
+        (!('parentUid' in data) || isBoundedStr(data.parentUid, 0, 128)) &&
+        (!('linkedParentUids' in data) || isBoundedStrList(data.linkedParentUids, 10)) &&
+        isValidId(data.courseId) &&
+        isBoundedStr(data.courseTitle, 1, 160) &&
+        (!('batchId' in data) || isBoundedStr(data.batchId, 0, 128)) &&
+        (!('batchName' in data) || isBoundedStr(data.batchName, 0, 160)) &&
+        isBoundedStr(data.examinationName, 1, 160) &&
+        isBoundedStr(data.academicSession, 1, 60) &&
+        isBoundedStr(data.issueDate, 4, 20) &&
+        data.subjects is list &&
+        data.subjects.size() <= 40 &&
+        (data.subjects.size() == 0 || (
+          data.subjects[0] is map &&
+          data.subjects[0].totalMarks is number &&
+          data.subjects[0].totalMarks > 0 &&
+          data.subjects[0].obtainedMarks is number &&
+          data.subjects[0].obtainedMarks >= 0 &&
+          data.subjects[0].obtainedMarks <= data.subjects[0].totalMarks
+        )) &&
+        data.overallTotalMarks is number &&
+        data.overallTotalMarks >= 0 &&
+        data.overallTotalMarks <= 100000 &&
+        data.overallObtainedMarks is number &&
+        data.overallObtainedMarks >= 0 &&
+        data.overallObtainedMarks <= data.overallTotalMarks &&
+        data.overallPercentage is number &&
+        data.overallPercentage >= 0 &&
+        data.overallPercentage <= 100 &&
+        isBoundedStr(data.overallGrade, 1, 20) &&
+        data.overallPassed is bool &&
+        (!('teacherUid' in data) || isBoundedStr(data.teacherUid, 0, 128)) &&
+        (!('teacherName' in data) || isBoundedStr(data.teacherName, 0, 120)) &&
+        (!('teacherSignatureUrl' in data) || isBoundedStr(data.teacherSignatureUrl, 0, 1200)) &&
+        (!('principalSignatureUrl' in data) || isBoundedStr(data.principalSignatureUrl, 0, 1200)) &&
+        (!('academySealUrl' in data) || isBoundedStr(data.academySealUrl, 0, 1200)) &&
+        (!('overallRemarks' in data) || isBoundedStr(data.overallRemarks, 0, 500)) &&
+        data.status in ['draft', 'published'] &&
+        isValidId(data.createdByUid) &&
+        (!('createdByName' in data) || isBoundedStr(data.createdByName, 0, 120)) &&
+        (!('publishedByUid' in data) || isBoundedStr(data.publishedByUid, 0, 128)) &&
+        (!('publishedAt' in data) || data.publishedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidOfficialAward(data, awardId) {
+      return data.keys().hasAll([
+          'id', 'awardNumber', 'studentUid', 'studentName', 'category', 'awardTitle',
+          'description', 'achievementCriteria', 'verifiedMetricValue', 'verifiedMetricSource',
+          'awardDate', 'status', 'issuedByUid', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'awardNumber', 'studentUid', 'studentName', 'studentCode', 'parentUid',
+          'linkedParentUids', 'courseId', 'courseTitle', 'category', 'awardTitle',
+          'description', 'achievementCriteria', 'verifiedMetricValue', 'verifiedMetricSource',
+          'awardDate', 'teacherUid', 'teacherName', 'teacherSignatureUrl',
+          'principalSignatureUrl', 'academySealUrl', 'status', 'issuedByUid',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == awardId &&
+        isBoundedStr(data.awardNumber, 3, 64) &&
+        isValidId(data.studentUid) &&
+        isBoundedStr(data.studentName, 1, 120) &&
+        (!('studentCode' in data) || isBoundedStr(data.studentCode, 0, 40)) &&
+        (!('parentUid' in data) || isBoundedStr(data.parentUid, 0, 128)) &&
+        (!('linkedParentUids' in data) || isBoundedStrList(data.linkedParentUids, 10)) &&
+        (!('courseId' in data) || isBoundedStr(data.courseId, 0, 128)) &&
+        (!('courseTitle' in data) || isBoundedStr(data.courseTitle, 0, 160)) &&
+        data.category in [
+          'tajweed_excellence', 'regular_attendance', 'approved_audio_sabaks',
+          'homework_completion', 'outstanding_performance', 'course_achievement'
+        ] &&
+        isBoundedStr(data.awardTitle, 2, 160) &&
+        isBoundedStr(data.description, 1, 600) &&
+        isBoundedStr(data.achievementCriteria, 1, 400) &&
+        isBoundedStr(data.verifiedMetricValue, 1, 120) &&
+        isBoundedStr(data.verifiedMetricSource, 1, 160) &&
+        isBoundedStr(data.awardDate, 4, 20) &&
+        (!('teacherUid' in data) || isBoundedStr(data.teacherUid, 0, 128)) &&
+        (!('teacherName' in data) || isBoundedStr(data.teacherName, 0, 120)) &&
+        (!('teacherSignatureUrl' in data) || isBoundedStr(data.teacherSignatureUrl, 0, 1200)) &&
+        (!('principalSignatureUrl' in data) || isBoundedStr(data.principalSignatureUrl, 0, 1200)) &&
+        (!('academySealUrl' in data) || isBoundedStr(data.academySealUrl, 0, 1200)) &&
+        data.status in ['draft', 'published'] &&
+        isValidId(data.issuedByUid) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudentArchive(data, archiveId) {
+      return data.keys().hasAll([
+          'id', 'studentUid', 'studentName', 'studentEmail', 'accountStatus',
+          'attendanceSummary', 'feeReceipts', 'marksheetsSummary',
+          'awardsSummary', 'certificatesSummary', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'id', 'studentUid', 'studentName', 'studentCode', 'studentEmail',
+          'parentUid', 'parentName', 'courseId', 'courseTitle', 'batchName',
+          'accountStatus', 'attendanceSummary', 'feeReceipts', 'marksheetsSummary',
+          'awardsSummary', 'certificatesSummary', 'archivedByUid', 'loginDeletedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.id) &&
+        data.id == archiveId &&
+        isValidId(data.studentUid) &&
+        isBoundedStr(data.studentName, 1, 120) &&
+        (!('studentCode' in data) || isBoundedStr(data.studentCode, 0, 40)) &&
+        isBoundedStr(data.studentEmail, 0, 254) &&
+        (!('parentUid' in data) || isBoundedStr(data.parentUid, 0, 128)) &&
+        (!('parentName' in data) || isBoundedStr(data.parentName, 0, 120)) &&
+        (!('courseId' in data) || isBoundedStr(data.courseId, 0, 128)) &&
+        (!('courseTitle' in data) || isBoundedStr(data.courseTitle, 0, 160)) &&
+        (!('batchName' in data) || isBoundedStr(data.batchName, 0, 160)) &&
+        data.accountStatus in ['Active', 'Locked', 'Completed', 'Withdrawn', 'Archived', 'Login Account Deleted'] &&
+        data.attendanceSummary is map &&
+        data.feeReceipts is list && data.feeReceipts.size() <= 200 && (data.feeReceipts.size() == 0 || data.feeReceipts[0] is map) &&
+        data.marksheetsSummary is list && data.marksheetsSummary.size() <= 100 && (data.marksheetsSummary.size() == 0 || data.marksheetsSummary[0] is map) &&
+        data.awardsSummary is list && data.awardsSummary.size() <= 100 && (data.awardsSummary.size() == 0 || data.awardsSummary[0] is map) &&
+        data.certificatesSummary is list && data.certificatesSummary.size() <= 50 && (data.certificatesSummary.size() == 0 || data.certificatesSummary[0] is map) &&
+        (!('archivedByUid' in data) || isBoundedStr(data.archivedByUid, 0, 128)) &&
+        (!('loginDeletedAt' in data) || data.loginDeletedAt is timestamp) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // 1. Users (Strict PII & RBAC Isolation)
@@ -532,6 +726,15 @@ service cloud.firestore {
               'dateOfBirth', 'preferredLanguage', 'photoURL', 'updatedAt'
             ])
           ) || (
+            isApprovedTeacher() &&
+            isOwner(userId) &&
+            incoming().role == existing().role &&
+            incoming().approvalStatus == existing().approvalStatus &&
+            incoming().isActive == existing().isActive &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'signatureUrl', 'signatureStoragePath', 'updatedAt'
+            ])
+          ) || (
             isOwner(userId) &&
             hasProvisionedAccount() &&
             incoming().role == existing().role &&
@@ -560,6 +763,9 @@ service cloud.firestore {
             isSignedIn() &&
             'linkedParentUids' in existing() &&
             request.auth.uid in existing().linkedParentUids &&
+            existing().isActive == true &&
+            (!('disabled' in existing()) || existing().disabled == false) &&
+            (!('status' in existing()) || existing().status != 'deactivated') &&
             incoming().role == existing().role &&
             incoming().approvalStatus == existing().approvalStatus &&
             incoming().isActive == existing().isActive &&
@@ -664,6 +870,9 @@ service cloud.firestore {
           !('admissionFeeStatus' in incoming()) &&
           !('admissionFeeId' in incoming()) &&
           !('studentActivated' in incoming()) &&
+          !('studentIsActive' in incoming()) &&
+          !('studentDisabled' in incoming()) &&
+          !('studentAccountStatus' in incoming()) &&
           !('activatedAt' in incoming())
         ));
       allow update: if isValidId(admissionId) &&
@@ -738,7 +947,14 @@ service cloud.firestore {
     match /subjects/{subjectId} {
       allow get: if isValidId(subjectId);
       allow list: if isSignedIn();
-      allow create, update: if isValidId(subjectId) && isAdmin() && isBoundedStr(incoming().name, 1, 160);
+      allow create, update: if isValidId(subjectId) &&
+        isAdmin() &&
+        incoming().id == subjectId &&
+        isBoundedStr(incoming().name, 1, 160) &&
+        incoming().updatedAt == request.time &&
+        (!('bookName' in incoming()) || isBoundedStr(incoming().bookName, 0, 160)) &&
+        (!('defaultTotalMarks' in incoming()) || (incoming().defaultTotalMarks is number && incoming().defaultTotalMarks >= 1 && incoming().defaultTotalMarks <= 10000)) &&
+        (!('defaultPassingMarks' in incoming()) || (incoming().defaultPassingMarks is number && incoming().defaultPassingMarks >= 0 && incoming().defaultPassingMarks <= incoming().defaultTotalMarks));
       allow delete: if isValidId(subjectId) && isAdmin();
     }
 
@@ -816,22 +1032,33 @@ service cloud.firestore {
         incoming().updatedAt == request.time &&
         (isAdmin() || (isApprovedTeacher() && incoming().teacherUid == request.auth.uid));
       allow update: if isValidId(sessionId) &&
-        isValidLiveSession(incoming(), sessionId) &&
-        incoming().id == existing().id &&
-        incoming().batchId == existing().batchId &&
-        incoming().teacherUid == existing().teacherUid &&
-        incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          isAdmin() || (
-            isApprovedTeacher() &&
-            existing().teacherUid == request.auth.uid
+          (
+            (isAdmin() || (isApprovedTeacher() && existing().teacherUid == request.auth.uid)) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'recordingStatus', 'recordingUrl', 'recordingAudioUrl', 'recordingStoragePath',
+              'recordingFiles', 'recordingSource', 'recordingSizeBytes', 'recordingDurationSeconds',
+              'recordingPublished', 'recordingStatusNote', 'updatedAt'
+            ]) &&
+            isValidLiveRecordingPatch(incoming())
           ) || (
-            isSignedIn() &&
-            existing().status in ['scheduled', 'live'] &&
-            isAuthorizedSessionViewer(existing()) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['attendeeUids', 'updatedAt']) &&
-            request.auth.uid in incoming().attendeeUids &&
-            (!('attendeeUids' in existing()) || incoming().attendeeUids.hasAll(existing().attendeeUids))
+            isValidLiveSession(incoming(), sessionId) &&
+            incoming().id == existing().id &&
+            incoming().batchId == existing().batchId &&
+            incoming().teacherUid == existing().teacherUid &&
+            incoming().createdAt == existing().createdAt && (
+              isAdmin() || (
+                isApprovedTeacher() &&
+                existing().teacherUid == request.auth.uid
+              ) || (
+                isSignedIn() &&
+                existing().status in ['scheduled', 'live'] &&
+                isAuthorizedSessionViewer(existing()) &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['attendeeUids', 'updatedAt']) &&
+                request.auth.uid in incoming().attendeeUids &&
+                (!('attendeeUids' in existing()) || incoming().attendeeUids.hasAll(existing().attendeeUids))
+              )
+            )
           )
         );
       allow delete: if isValidId(sessionId) && (isAdmin() || (isApprovedTeacher() && existing().teacherUid == request.auth.uid));
@@ -1144,7 +1371,16 @@ service cloud.firestore {
         incoming().senderUid == request.auth.uid &&
         incoming().status == 'open' &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time;
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isCallerActiveUser() && (
+              incoming().category != 'parent_teacher_message' ||
+              !('studentUid' in incoming()) ||
+              incoming().studentUid.size() == 0 ||
+              isStudentAccountActive(incoming().studentUid)
+            )
+          )
+        );
       allow update: if isValidId(ticketId) &&
         isValidSupportMessage(incoming(), ticketId) &&
         incoming().id == existing().id &&
@@ -1152,14 +1388,33 @@ service cloud.firestore {
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           isAdmin() || (
-            isSignedIn() && (
+            isSignedIn() &&
+            isCallerActiveUser() && (
               existing().senderUid == request.auth.uid ||
               ('recipientUid' in existing() && existing().recipientUid == request.auth.uid)
+            ) && (
+              existing().category != 'parent_teacher_message' ||
+              !('studentUid' in existing()) ||
+              existing().studentUid.size() == 0 ||
+              isStudentAccountActive(existing().studentUid)
             ) &&
             incoming().diff(existing()).affectedKeys().hasOnly(['replyText', 'status', 'updatedAt'])
+          ) || (
+            isSignedIn() &&
+            isCallerActiveUser() &&
+            existing().senderUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'attachmentUrl', 'attachmentName', 'attachmentStoragePath', 'updatedAt'
+            ])
           )
         );
-      allow delete: if isValidId(ticketId) && isAdmin();
+      allow delete: if isValidId(ticketId) && (
+        isAdmin() || (
+          isSignedIn() &&
+          isCallerActiveUser() &&
+          existing().senderUid == request.auth.uid
+        )
+      );
     }
 
     // 10. Immutable Audit Logs, Login Activity & Quran Progress
@@ -1215,7 +1470,14 @@ service cloud.firestore {
             !('uploaderUid' in incoming())
           )
         );
-      allow update, delete: if isValidId(fileId) && isAdmin();
+      allow update: if isValidId(fileId) && isAdmin();
+      allow delete: if isValidId(fileId) && (
+        isAdmin() || (
+          isSignedIn() &&
+          'uploaderUid' in existing() &&
+          existing().uploaderUid == request.auth.uid
+        )
+      );
 
       match /chunks/{chunkId} {
         allow get: if isValidId(fileId) && isValidId(chunkId) &&
@@ -1232,8 +1494,123 @@ service cloud.firestore {
               get(/databases/$(database)/documents/uploaded_files/$(fileId)).data.uploaderUid == request.auth.uid
             )
           );
-        allow update, delete: if isValidId(fileId) && isValidId(chunkId) && isAdmin();
+        allow update: if isValidId(fileId) && isValidId(chunkId) && isAdmin();
+        allow delete: if isValidId(fileId) && isValidId(chunkId) && (
+          isAdmin() || (
+            isSignedIn() &&
+            exists(/databases/$(database)/documents/uploaded_files/$(fileId)) &&
+            'uploaderUid' in get(/databases/$(database)/documents/uploaded_files/$(fileId)).data &&
+            get(/databases/$(database)/documents/uploaded_files/$(fileId)).data.uploaderUid == request.auth.uid
+          )
+        );
       }
+    }
+
+    // 13. Official Editable & Published Student Marksheets
+    match /official_marksheets/{marksheetId} {
+      allow get: if isValidId(marksheetId) && (
+        isAdmin() ||
+        (isApprovedTeacher() && (
+          ('teacherUid' in existing() && existing().teacherUid == request.auth.uid) ||
+          existing().createdByUid == request.auth.uid
+        )) ||
+        (isSignedIn() && existing().status == 'published' && (
+          existing().studentUid == request.auth.uid ||
+          isParentLinkedToRecord(existing())
+        ))
+      );
+      allow list: if isAdmin() || (
+        isApprovedTeacher() && (
+          existing().teacherUid == request.auth.uid ||
+          existing().createdByUid == request.auth.uid
+        )
+      ) || (
+        isSignedIn() && existing().status == 'published' && (
+          existing().studentUid == request.auth.uid ||
+          isParentLinkedList(existing())
+        )
+      );
+      allow create: if isValidId(marksheetId) &&
+        isValidOfficialMarksheet(incoming(), marksheetId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isApprovedTeacher() &&
+            incoming().status == 'draft' &&
+            incoming().createdByUid == request.auth.uid &&
+            (!('teacherUid' in incoming()) || incoming().teacherUid == request.auth.uid)
+          )
+        );
+      allow update: if isValidId(marksheetId) &&
+        isValidOfficialMarksheet(incoming(), marksheetId) &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().updatedAt == request.time && (
+          isAdmin() || (
+            isApprovedTeacher() &&
+            existing().status == 'draft' &&
+            incoming().status == 'draft' &&
+            (('teacherUid' in existing() && existing().teacherUid == request.auth.uid) || existing().createdByUid == request.auth.uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'marksheetNumber', 'studentUid', 'studentName', 'studentCode', 'parentUid',
+              'linkedParentUids', 'courseId', 'courseTitle', 'batchId', 'batchName',
+              'examinationName', 'academicSession', 'issueDate', 'subjects',
+              'overallTotalMarks', 'overallObtainedMarks', 'overallPercentage',
+              'overallGrade', 'overallPassed', 'teacherUid', 'teacherName',
+              'teacherSignatureUrl', 'overallRemarks', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(marksheetId) && isAdmin();
+    }
+
+    // 14. Official Verified Student Achievement Awards
+    match /official_awards/{awardId} {
+      allow get: if isValidId(awardId) && (
+        isAdmin() ||
+        (isSignedIn() && existing().status == 'published' && (
+          existing().studentUid == request.auth.uid ||
+          isParentLinkedToRecord(existing())
+        ))
+      );
+      allow list: if isAdmin() || (
+        isSignedIn() && existing().status == 'published' && (
+          existing().studentUid == request.auth.uid ||
+          isParentLinkedList(existing())
+        )
+      );
+      allow create: if isValidId(awardId) &&
+        isValidOfficialAward(incoming(), awardId) &&
+        isAdmin() &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(awardId) &&
+        isValidOfficialAward(incoming(), awardId) &&
+        isAdmin() &&
+        incoming().id == existing().id &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(awardId) && isAdmin();
+    }
+
+    // 15. Admin-Only Student Historical Account & Record Archive
+    match /student_archive/{archiveId} {
+      allow get: if isValidId(archiveId) && isAdmin();
+      allow list: if isAdmin();
+      allow create: if isValidId(archiveId) &&
+        isValidStudentArchive(incoming(), archiveId) &&
+        isAdmin() &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(archiveId) &&
+        isValidStudentArchive(incoming(), archiveId) &&
+        isAdmin() &&
+        incoming().id == existing().id &&
+        incoming().studentUid == existing().studentUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(archiveId) && isAdmin();
     }
   }
 }

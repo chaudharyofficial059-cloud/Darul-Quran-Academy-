@@ -34,5 +34,9 @@ gradle_cmd="${GRADLE_BIN:-gradle}"
   -PDQA_KEYSTORE_PASS="$DQA_KEYSTORE_PASS" \
   -PDQA_KEY_ALIAS="$DQA_KEY_ALIAS"
 
-echo "Signed AAB: $ROOT_DIR/app/build/outputs/bundle/release/app-release.aab"
-echo "Signed APK: $ROOT_DIR/app/build/outputs/apk/release/app-release.apk"
+mkdir -p "$ROOT_DIR/../public/downloads"
+cp "$ROOT_DIR/app/build/outputs/bundle/release/app-release.aab" "$ROOT_DIR/../public/downloads/darul-quran-parent-release.aab"
+cp "$ROOT_DIR/app/build/outputs/apk/release/app-release.apk" "$ROOT_DIR/../public/downloads/darul-quran-parent-release.apk"
+
+echo "Signed AAB: $ROOT_DIR/../public/downloads/darul-quran-parent-release.aab"
+echo "Signed APK: $ROOT_DIR/../public/downloads/darul-quran-parent-release.apk"

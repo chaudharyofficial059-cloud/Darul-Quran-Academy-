@@ -8,9 +8,12 @@
 }
 
 @layer base {
-  html {
+  html,
+  body {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
+    overflow-x: hidden;
+    max-width: 100%;
   }
 
   h1, h2, h3, .font-display {
@@ -24,16 +27,82 @@
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+
+  html[lang="ar"],
+  html[lang="ar"] body {
+    font-family: "Noto Sans Arabic", "Amiri", "Plus Jakarta Sans", sans-serif;
+  }
+
+  html[lang="ur"],
+  html[lang="ur"] body {
+    font-family: "Noto Sans Arabic", "Noto Nastaliq Urdu", "Plus Jakarta Sans", sans-serif;
+    line-height: 1.75;
+  }
+
+  html[lang="hi"],
+  html[lang="hi"] body {
+    font-family: "Noto Sans Devanagari", "Plus Jakarta Sans", sans-serif;
+  }
+
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  button:focus-visible,
+  a:focus-visible {
+    outline: 2px solid rgba(11, 74, 162, 0.4);
+    outline-offset: 2px;
+  }
+}
+
+.dqa-doc-geometric-bg {
+  background-color: #ffffff;
+  background-image:
+    radial-gradient(circle at 1px 1px, rgba(11, 74, 162, 0.05) 1px, transparent 0),
+    radial-gradient(circle at 14px 14px, rgba(197, 155, 39, 0.06) 1px, transparent 0);
+  background-size: 26px 26px;
 }
 
 .islamic-lattice-bg {
-  background-image: radial-gradient(rgba(201, 151, 44, 0.14) 1px, transparent 1px),
-    radial-gradient(rgba(201, 151, 44, 0.08) 1px, transparent 1px);
-  background-size: 28px 28px;
-  background-position: 0 0, 14px 14px;
+  background-color: #082b6b;
+  background-image:
+    radial-gradient(rgba(201, 151, 44, 0.16) 1px, transparent 1px),
+    radial-gradient(rgba(201, 151, 44, 0.09) 1px, transparent 1px),
+    linear-gradient(135deg, #072255 0%, #0b4aa2 55%, #064e3b 100%);
+  background-size: 26px 26px, 26px 26px, 100% 100%;
+  background-position: 0 0, 13px 13px, 0 0;
+}
+
+.academy-gold-divider {
+  height: 1px;
+  background: linear-gradient(90deg, transparent 0%, rgba(197, 155, 39, 0.55) 50%, transparent 100%);
+}
+
+.academy-card {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 6px 18px -6px rgba(15, 23, 42, 0.05);
+}
+
+.portal-sidebar-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.portal-sidebar-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.portal-sidebar-scroll::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 9999px;
+}
+
+.portal-sidebar-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.3);
 }
 
 @media print {
+  * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
   .no-print {
     display: none !important;
   }
@@ -50,7 +119,7 @@
     box-shadow: none !important;
     border: none !important;
     margin: 0 !important;
-    padding: 24px !important;
+    padding: 16px !important;
     width: 100% !important;
     max-width: 100% !important;
     background: #ffffff !important;

@@ -3,6 +3,7 @@ import { User } from 'firebase/auth';
 import QRCode from 'qrcode';
 import {
   AlertCircle,
+  ArrowRight,
   Award,
   BarChart3,
   Bell,
@@ -26,13 +27,17 @@ import {
   Lock,
   MessageSquare,
   MessageSquareHeart,
+  Paperclip,
   Printer,
   QrCode,
+  Radio,
   Receipt,
   RefreshCw,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   Smartphone,
+  Star,
   TrendingUp,
   UserCheck,
   UserPlus,
@@ -54,19 +59,24 @@ import {
   resubmitCorrectionAdmission,
   sanitizeId,
   sendInAppNotification,
-  sendTeacherParentMessage,
+  sendSupportMessageWithAttachment,
   submitAdmissionApplication,
+  subscribeAcademyBranding,
   subscribeFeeSettings,
+  subscribeOfficialAwards,
+  subscribeOfficialMarksheets,
   subscribeWhere,
   syncZoomSessionRecordings,
   uploadAcademyFile,
 } from '../../services/madrasaService';
 import {
+  AcademyBrandingSettings,
   AcademyFeeSettings,
   AdmissionApplication,
   AttendanceRecord,
   AudioSubmission,
   CertificateRecord,
+  DEFAULT_ACADEMY_BRANDING,
   DEFAULT_FEE_SETTINGS,
   ExamResult,
   FeeRecord,
@@ -83,6 +93,8 @@ import {
   MadrasaLiveSession,
   MadrasaNotification,
   MadrasaUser,
+  OfficialAward,
+  OfficialMarksheet,
   ParentTeacherMessageType,
   RecordedLesson,
   SafeguardingPolicy,
@@ -92,15 +104,18 @@ import {
   TimetableEntry,
   getFeeStatusLabel,
   isFeeSettledStatus,
+  isStudentAccountDeactivated,
 } from '../../types/madrasa';
 import { AudioPlayer } from '../AudioPlayer';
 import { BookReaderModal } from '../BookReaderModal';
 import { PWAInstallBanner } from '../PWAInstallBanner';
+import { HeroCurvedGoldWave, ParentHeroArtwork } from '../PortalArtwork';
 import { NavGroup, PortalShell } from '../PortalShell';
 import { PrintableDocumentModal, PrintableDocPayload } from '../PrintableDocumentModal';
 import { RazorpayFeeModal } from '../RazorpayFeeModal';
 import { NotificationsPanel, ProfileSettingsPanel, SupportDeskPanel } from '../SharedAccountPanels';
 import { ZoomLiveClassroom } from '../ZoomLiveClassroom';
+import { useLanguage } from '../../i18n/LanguageContext';
 
 interface ParentPortalProps {
   parent: MadrasaUser;
@@ -117,6 +132,7 @@ export function ParentPortal({
   policy,
   onSignOut,
 }: ParentPortalProps) {
+  const { t } = useLanguage();
   const [activeTab, setActiveTab] = useState('dashboard');
 
   const [childrenList, setChildrenList] = useState<MadrasaUser[]>([]);
@@ -141,6 +157,9 @@ export function ParentPortal({
   const [feesByParentUid, setFeesByParentUid] = useState<FeeRecord[]>([]);
   const [feesByLinkedParents, setFeesByLinkedParents] = useState<FeeRecord[]>([]);
   const [certificates, setCertificates] = useState<CertificateRecord[]>([]);
+  const [officialMarksheets, setOfficialMarksheets] = useState<OfficialMarksheet[]>([]);
+  const [officialAwards, setOfficialAwards] = useState<OfficialAward[]>([]);
+  const [academyBranding, setAcademyBranding] = useState<AcademyBrandingSettings>(DEFAULT_ACADEMY_BRANDING);
   const [notifications, setNotifications] = useState<MadrasaNotification[]>([]);
   const [announcements, setAnnouncements] = useState<MadrasaAnnouncement[]>([]);
   const [ticketsSent, setTicketsSent] = useState<SupportMessage[]>([]);
@@ -214,6 +233,7 @@ export function ParentPortal({
   const [msgType, setMsgType] = useState<ParentTeacherMessageType>('general');
   const [msgSubject, setMsgSubject] = useState('');
   const [msgBody, setMsgBody] = useState('');
+  const [msgAttachmentFile, setMsgAttachmentFile] = useState<File | null>(null);
   const [sendingTeacherMsg, setSendingTeacherMsg] = useState(false);
   const [msgFeedback, setMsgFeedback] = useState('');
   const [msgError, setMsgError] = useState('');
@@ -255,6 +275,9 @@ export function ParentPortal({
       subscribeWhere<FeeRecord>('fee_records', 'parentUid', '==', parent.uid, setFeesByParentUid),
       subscribeWhere<FeeRecord>('fee_records', 'linkedParentUids', 'array-contains', parent.uid, setFeesByLinkedParents),
       subscribeWhere<CertificateRecord>('certificates', 'linkedParentUids', 'array-contains', parent.uid, setCertificates),
+      subscribeOfficialMarksheets({ parentUid: parent.uid }, setOfficialMarksheets),
+      subscribeOfficialAwards({ parentUid: parent.uid }, setOfficialAwards),
+      subscribeAcademyBranding(setAcademyBranding),
       subscribeWhere<MadrasaNotification>('notifications', 'targetUid', '==', parent.uid, setNotifications),
       subscribeWhere<SupportMessage>('support_tickets', 'senderUid', '==', parent.uid, setTicketsSent),
       subscribeWhere<SupportMessage>('support_tickets', 'recipientUid', '==', parent.uid, setTicketsReceived),
@@ -330,6 +353,38 @@ export function ParentPortal({
     [childrenList, selectedChildUid]
   );
 
+  const findMatchedAdmForChild = (child?: MadrasaUser | null) =>
+    child
+      ? myAdmissions.find(
+          (a) =>
+            (child.admissionId && a.id === child.admissionId) ||
+            (child.studentCode && a.assignedStudentCode === child.studentCode) ||
+            a.email.toLowerCase() === child.email.toLowerCase()
+        ) || null
+      : null;
+
+  const isChildDeactivatedByAdmin = (
+    child?: MadrasaUser | null,
+    adm?: AdmissionApplication | null
+  ): boolean => {
+    const matchedAdm = adm || findMatchedAdmForChild(child);
+    const matchedChild =
+      child ||
+      (matchedAdm
+        ? childrenList.find(
+            (c) =>
+              (matchedAdm.id && c.admissionId === matchedAdm.id) ||
+              (matchedAdm.assignedStudentCode && c.studentCode === matchedAdm.assignedStudentCode) ||
+              c.email.toLowerCase() === matchedAdm.email.toLowerCase()
+          ) || null
+        : null);
+    return isStudentAccountDeactivated(matchedChild) || isStudentAccountDeactivated(matchedAdm);
+  };
+
+  const selectedChildDeactivated = Boolean(
+    selectedChild && isChildDeactivatedByAdmin(selectedChild, null)
+  );
+
   const childCourse = useMemo(() => {
     if (!selectedChild) return null;
     return courses.find((c) => c.id === selectedChild.currentCourseId) || null;
@@ -382,6 +437,22 @@ export function ParentPortal({
   const childCertificates = useMemo(
     () => (selectedChild ? certificates.filter((c) => c.studentUid === selectedChild.uid) : certificates),
     [certificates, selectedChild]
+  );
+
+  const childOfficialMarksheets = useMemo(
+    () =>
+      officialMarksheets.filter(
+        (m) => m.status === 'published' && (!selectedChild || m.studentUid === selectedChild.uid)
+      ),
+    [officialMarksheets, selectedChild]
+  );
+
+  const childOfficialAwards = useMemo(
+    () =>
+      officialAwards.filter(
+        (a) => a.status === 'published' && (!selectedChild || a.studentUid === selectedChild.uid)
+      ),
+    [officialAwards, selectedChild]
   );
 
   const childBatches = useMemo(() => {
@@ -484,53 +555,53 @@ export function ParentPortal({
 
   const navGroups: NavGroup[] = [
     {
-      groupLabel: 'Overview',
+      groupLabel: t('navGroupOverview'),
       items: [
-        { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
+        { id: 'dashboard', label: t('dashboard'), icon: <LayoutDashboard className="w-4 h-4" /> },
         {
           id: 'admissions',
-          label: 'Child Admission',
+          label: t('navChildAdmission'),
           icon: <UserPlus className="w-4 h-4" />,
           badgeCount: pendingAdmCount,
         },
-        { id: 'children', label: 'My Children', icon: <Users className="w-4 h-4" />, badgeCount: childrenList.length },
-        { id: 'child-profile', label: 'Child Profile', icon: <UserCheck className="w-4 h-4" /> },
+        { id: 'children', label: t('navMyChildren'), icon: <Users className="w-4 h-4" />, badgeCount: childrenList.length },
+        { id: 'child-profile', label: t('navChildProfile'), icon: <UserCheck className="w-4 h-4" /> },
       ],
     },
     {
-      groupLabel: 'Academic Tracking',
+      groupLabel: t('navGroupAcademicTracking'),
       items: [
-        { id: 'attendance', label: 'Attendance', icon: <ClipboardCheck className="w-4 h-4" /> },
-        { id: 'progress', label: 'Learning Progress', icon: <TrendingUp className="w-4 h-4" /> },
-        { id: 'lesson-history', label: 'Lesson History', icon: <Headphones className="w-4 h-4" /> },
-        { id: 'homework', label: 'Homework', icon: <ClipboardList className="w-4 h-4" />, badgeCount: pendingChildHomeworkCount },
-        { id: 'exams', label: 'Exams & Results', icon: <GraduationCap className="w-4 h-4" /> },
-        { id: 'teacher-reports', label: 'Teacher Reports', icon: <BarChart3 className="w-4 h-4" /> },
-        { id: 'remarks', label: 'Teacher Remarks', icon: <MessageSquareHeart className="w-4 h-4" /> },
+        { id: 'attendance', label: t('navAttendance'), icon: <ClipboardCheck className="w-4 h-4" /> },
+        { id: 'progress', label: t('navLearningProgress'), icon: <TrendingUp className="w-4 h-4" /> },
+        { id: 'lesson-history', label: t('navLessonHistory'), icon: <Headphones className="w-4 h-4" /> },
+        { id: 'homework', label: t('navHomeworkShort'), icon: <ClipboardList className="w-4 h-4" />, badgeCount: pendingChildHomeworkCount },
+        { id: 'exams', label: t('navExamsResults'), icon: <GraduationCap className="w-4 h-4" /> },
+        { id: 'teacher-reports', label: t('navTeacherReports'), icon: <BarChart3 className="w-4 h-4" /> },
+        { id: 'remarks', label: t('navTeacherRemarks'), icon: <MessageSquareHeart className="w-4 h-4" /> },
       ],
     },
     {
-      groupLabel: 'Classes & Lessons',
+      groupLabel: t('navGroupClassesLessons'),
       items: [
-        { id: 'live-schedule', label: 'Live Class Schedule', icon: <Video className="w-4 h-4" /> },
-        { id: 'recorded-lessons', label: 'Recorded Lessons', icon: <Film className="w-4 h-4" /> },
-        { id: 'library', label: 'Books Library', icon: <BookMarked className="w-4 h-4" /> },
+        { id: 'live-schedule', label: t('navLiveClassSchedule'), icon: <Video className="w-4 h-4" /> },
+        { id: 'recorded-lessons', label: t('navRecordedLessons'), icon: <Film className="w-4 h-4" /> },
+        { id: 'library', label: t('navBooksLibraryShort'), icon: <BookMarked className="w-4 h-4" /> },
       ],
     },
     {
-      groupLabel: 'Fees & Communication',
+      groupLabel: t('navGroupFeesComm'),
       items: [
         {
           id: 'fees',
-          label: 'Fee & Receipts',
+          label: t('navFeeReceipts'),
           icon: <CreditCard className="w-4 h-4" />,
           badgeCount: feeRecords.filter((f) => !isFeeSettledStatus(f.status) && f.status !== 'refunded').length,
         },
-        { id: 'payment-history', label: 'Payment History', icon: <Receipt className="w-4 h-4" /> },
-        { id: 'notifications', label: 'Notifications', icon: <Bell className="w-4 h-4" />, badgeCount: unreadNotifCount },
-        { id: 'contact-teacher', label: 'Contact Teacher', icon: <MessageSquare className="w-4 h-4" /> },
-        { id: 'support', label: 'Support', icon: <HelpCircle className="w-4 h-4" /> },
-        { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
+        { id: 'payment-history', label: t('navPaymentHistory'), icon: <Receipt className="w-4 h-4" /> },
+        { id: 'notifications', label: t('notifications'), icon: <Bell className="w-4 h-4" />, badgeCount: unreadNotifCount },
+        { id: 'contact-teacher', label: t('navContactTeacherShort'), icon: <MessageSquare className="w-4 h-4" /> },
+        { id: 'support', label: t('navSupport'), icon: <HelpCircle className="w-4 h-4" /> },
+        { id: 'settings', label: t('settings'), icon: <Settings className="w-4 h-4" /> },
       ],
     },
   ];
@@ -794,11 +865,9 @@ export function ParentPortal({
           <div className="flex items-start gap-3 max-w-2xl">
             <ShieldCheck className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
             <div>
-              <div className="font-bold text-sm text-amber-950 mb-1">No Children Linked Yet</div>
+              <div className="font-bold text-sm text-amber-950 mb-1">{t('noChildrenLinkedTitle')}</div>
               <p className="leading-relaxed">
-                Your Parent account ({parent.email}) is active. Submit your child&apos;s admission
-                form with documents here — once the Admin confirms &amp; approves it, your child&apos;s
-                Student ID, classes, and admission fee invoice appear automatically.
+                {t('noChildrenLinkedBody')} ({parent.email})
               </p>
             </div>
           </div>
@@ -808,7 +877,7 @@ export function ParentPortal({
             className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#1E40AF] text-white rounded-lg hover:bg-[#1D4ED8] cursor-pointer shrink-0"
           >
             <UserPlus className="w-3.5 h-3.5" />
-            <span>Apply Child Admission</span>
+            <span>{t('applyChildAdmissionBtn')}</span>
           </button>
         </div>
       );
@@ -823,7 +892,7 @@ export function ParentPortal({
             className="w-11 h-10 rounded-lg bg-white border border-blue-200 p-0.5 object-contain shrink-0"
           />
           <div>
-            <div className="text-[11px] text-slate-500">Monitoring Student</div>
+            <div className="text-[11px] text-slate-500">{t('monitoringStudent')}</div>
             <div className="text-sm font-bold text-slate-900">
               {selectedChild?.displayName}{' '}
               {selectedChild?.studentCode ? (
@@ -835,7 +904,7 @@ export function ParentPortal({
           </div>
         </div>
         <div className="flex items-center gap-2">
-          <label className="text-xs text-slate-500">Switch Child:</label>
+          <label className="text-xs text-slate-500">{t('switchChild')}:</label>
           <select
             value={selectedChild?.uid || ''}
             onChange={(e) => setSelectedChildUid(e.target.value)}
@@ -887,6 +956,7 @@ export function ParentPortal({
     child?: MadrasaUser | null
   ): {
     stage: 'not_approved' | 'payment_required' | 'ready_to_activate' | 'activated';
+    deactivated: boolean;
     adm: AdmissionApplication | null;
     child: MadrasaUser | null;
     admissionFee: FeeRecord | null;
@@ -915,6 +985,10 @@ export function ParentPortal({
           ) || null
         : null);
 
+    const deactivated = Boolean(
+      isStudentAccountDeactivated(matchedChild) || isStudentAccountDeactivated(matchedAdm)
+    );
+
     const admissionFee =
       (matchedAdm?.admissionFeeId
         ? feeRecords.find((f) => f.id === matchedAdm.admissionFeeId)
@@ -931,6 +1005,7 @@ export function ParentPortal({
       if (matchedAdm.status !== 'approved') {
         return {
           stage: 'not_approved',
+          deactivated,
           adm: matchedAdm,
           child: matchedChild,
           admissionFee,
@@ -951,6 +1026,7 @@ export function ParentPortal({
       if (!feePaid) {
         return {
           stage: 'payment_required',
+          deactivated,
           adm: matchedAdm,
           child: matchedChild,
           admissionFee,
@@ -965,6 +1041,7 @@ export function ParentPortal({
         (matchedAdm.studentActivated === undefined && matchedChild !== null);
       return {
         stage: isActivated ? 'activated' : 'ready_to_activate',
+        deactivated,
         adm: matchedAdm,
         child: matchedChild,
         admissionFee,
@@ -982,6 +1059,7 @@ export function ParentPortal({
         const paid = !admissionFee || isFeeSettledStatus(admissionFee.status) || due === 0;
         return {
           stage: paid ? 'ready_to_activate' : 'payment_required',
+          deactivated,
           adm: null,
           child: matchedChild,
           admissionFee,
@@ -992,6 +1070,7 @@ export function ParentPortal({
       if (admissionFee && !isFeeSettledStatus(admissionFee.status) && admissionFee.totalAmountInr > 0) {
         return {
           stage: 'payment_required',
+          deactivated,
           adm: null,
           child: matchedChild,
           admissionFee,
@@ -1001,6 +1080,7 @@ export function ParentPortal({
       }
       return {
         stage: 'activated',
+        deactivated,
         adm: null,
         child: matchedChild,
         admissionFee,
@@ -1011,6 +1091,7 @@ export function ParentPortal({
 
     return {
       stage: 'not_approved',
+      deactivated,
       adm: null,
       child: null,
       admissionFee: null,
@@ -1054,6 +1135,36 @@ export function ParentPortal({
     const studentPortalUrl =
       typeof window !== 'undefined' ? `${window.location.origin}/student` : '/student';
 
+    if (access.deactivated) {
+      return (
+        <div className="bg-red-50 border-2 border-red-300 rounded-xl p-4 sm:p-5 space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-red-600 text-white text-[11px] font-bold uppercase tracking-wider">
+                <ShieldAlert className="w-3.5 h-3.5" />
+                <span>{t('accountDeactivated')}</span>
+              </div>
+              <h3 className="text-base font-bold text-red-950">
+                {childName ? `${childName} — ${t('portalLinkLocked')}` : t('studentPortalLinkLocked')}
+              </h3>
+              <p className="text-xs text-red-800 leading-relaxed">
+                {t('accountDeactivatedDesc')}
+              </p>
+              {(childCode || childEmail) && (
+                <div className="text-[11px] font-mono text-red-900/80 break-all">
+                  {childCode ? `${childCode} · ` : ''}{childEmail}
+                </div>
+              )}
+            </div>
+            <div className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-red-100 border border-red-300 text-red-800 text-xs font-bold shrink-0">
+              <Lock className="w-3.5 h-3.5" />
+              <span>{t('portalLinkLocked')}</span>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     if (access.stage !== 'activated') {
       const admFee = access.admissionFee;
       const inlineQr = admFee ? inlineQrByFeeId[admFee.id] : undefined;
@@ -1063,17 +1174,17 @@ export function ParentPortal({
             <div>
               <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">
                 <Lock className="w-3.5 h-3.5 text-amber-700" />
-                <span>STUDENT PORTAL ACCESS LOCKED</span>
+                <span>{t('studentPortalAccessLockedBadge')}</span>
               </div>
               <h3 className="text-base font-bold text-slate-900 mt-0.5">
-                {childName ? `${childName} — Activation Status` : 'Child Student Portal Activation'}
+                {childName ? `${childName} — ${t('activationStatusLabel')}` : t('childPortalActivationTitle')}
               </h3>
               <p className="text-xs text-slate-600 mt-0.5">
                 {access.stage === 'not_approved'
-                  ? 'Student Portal link is generated only after Admin approves the admission and the Admission Fee is verified.'
+                  ? t('notApprovedHint')
                   : access.stage === 'payment_required'
-                    ? `Admin approved this application! Pay the ₹${access.feeAmountInr.toLocaleString('en-IN')} Admission Fee using the dynamic UPI QR below to unlock Student Portal activation.`
-                    : 'Admission Fee payment is verified! Click below to activate your child’s Student Portal account and generate their login link.'}
+                    ? `${t('paymentRequiredHint')} (₹${access.feeAmountInr.toLocaleString('en-IN')})`
+                    : t('readyToActivateHint')}
               </p>
             </div>
 
@@ -1087,8 +1198,8 @@ export function ParentPortal({
                 <UserCheck className="w-4 h-4" />
                 <span>
                   {activatingAdmId === access.adm.id
-                    ? 'Activating Account...'
-                    : 'Activate Child Account & Generate Student Link'}
+                    ? t('activatingAccount')
+                    : t('activateAccountBtn')}
                 </span>
               </button>
             )}
@@ -1100,7 +1211,7 @@ export function ParentPortal({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#1E40AF] text-white rounded-lg hover:bg-[#1D4ED8] cursor-pointer whitespace-nowrap"
               >
                 <UserPlus className="w-3.5 h-3.5" />
-                <span>{access.adm ? 'View Application Status' : 'Submit Child Admission'}</span>
+                <span>{access.adm ? t('viewApplicationStatus') : t('submitChildAdmission')}</span>
               </button>
             )}
           </div>
@@ -1124,10 +1235,10 @@ export function ParentPortal({
               )}
               <div className="flex-1 space-y-2">
                 <div className="font-bold text-sm text-slate-900">
-                  Admission Fee Due: <span className="font-mono tabular-nums">₹{access.feeAmountInr.toLocaleString('en-IN')}</span>
+                  {t('admissionFeeDueLabel')} <span className="font-mono tabular-nums">₹{access.feeAmountInr.toLocaleString('en-IN')}</span>
                 </div>
                 <p className="text-slate-600 leading-relaxed">
-                  Scan this dynamic QR (amount ₹{access.feeAmountInr} pre-filled) via any UPI app, or click below to pay via Razorpay / submit your UPI UTR reference for verification.
+                  {t('scanDynamicQrDesc')} (₹{access.feeAmountInr})
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -1136,7 +1247,7 @@ export function ParentPortal({
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1E40AF] hover:bg-[#1D4ED8] text-white font-semibold rounded-lg cursor-pointer whitespace-nowrap"
                   >
                     <QrCode className="w-3.5 h-3.5" />
-                    <span>Pay Fee / Submit UPI UTR</span>
+                    <span>{t('payFeeSubmitUtr')}</span>
                   </button>
                   {inlineQr?.uri && (
                     <a
@@ -1144,7 +1255,7 @@ export function ParentPortal({
                       className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-700 hover:bg-emerald-800 text-white font-semibold rounded-lg whitespace-nowrap"
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Open UPI App</span>
+                      <span>{t('openUpiApp')}</span>
                     </a>
                   )}
                 </div>
@@ -1156,18 +1267,19 @@ export function ParentPortal({
     }
 
     return (
-      <div className="bg-gradient-to-br from-[#0B193D] via-[#102657] to-[#1E3A8A] text-white rounded-xl p-5 border border-[#C69749]/40 shadow-sm space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
+      <div className="relative overflow-hidden bg-[#072B75] bg-gradient-to-br from-[#072B75] via-[#0F4EC2] to-[#0B6678] text-white rounded-2xl p-5 border border-[#E3B857]/50 shadow-sm space-y-4">
+        <HeroCurvedGoldWave />
+        <div className="relative z-10 flex flex-wrap items-start justify-between gap-3">
           <div>
-            <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-amber-300">
+            <div className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#F6D58E]">
               <Smartphone className="w-3.5 h-3.5" />
-              <span>ACTIVATED STUDENT PORTAL</span>
+              <span>{t('activatedStudentPortalLabel')}</span>
             </div>
             <h3 className="text-base sm:text-lg font-bold text-white mt-0.5">
-              {childName ? `${childName} — Dedicated Student Login` : 'Dedicated Child Student Portal'}
+              {childName ? `${childName} — ${t('dedicatedStudentLogin')}` : t('dedicatedStudentLogin')}
             </h3>
             <p className="text-xs text-blue-100 mt-0.5">
-              Admission approved and verified! Share this Student Portal URL and your child&apos;s Student Email so they can attend live Zoom classes and submit Sabak.
+              {t('activatedPortalInstructions')}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1178,7 +1290,7 @@ export function ParentPortal({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-amber-400 text-slate-950 rounded-lg hover:bg-amber-300 whitespace-nowrap"
             >
               <ExternalLink className="w-3.5 h-3.5" />
-              <span>Open Student Portal</span>
+              <span>{t('openStudentPortal')}</span>
             </a>
             <button
               type="button"
@@ -1192,35 +1304,35 @@ export function ParentPortal({
               <Copy className="w-3.5 h-3.5" />
               <span>
                 {copiedChildUid === (selectedChild?.uid || 'student-portal-link')
-                  ? 'Portal Link Copied!'
-                  : 'Copy Student Portal Link'}
+                  ? t('portalLinkCopied')
+                  : t('copyStudentPortalLink')}
               </span>
             </button>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+        <div className="relative z-10 grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
           <div className="bg-white/10 border border-white/15 rounded-lg p-3">
-            <div className="text-blue-200 text-[11px]">Student Name &amp; ID</div>
+            <div className="text-blue-200 text-[11px]">{t('studentNameAndId')}</div>
             <div className="font-bold text-white mt-0.5">{childName}</div>
             <div className="font-mono text-[11px] text-amber-300 mt-0.5">
-              {childCode || 'ID Assigned'}
+              {childCode || 'ID'}
             </div>
           </div>
           <div className="bg-white/10 border border-white/15 rounded-lg p-3">
-            <div className="text-blue-200 text-[11px]">Student Login Email</div>
+            <div className="text-blue-200 text-[11px]">{t('studentLoginEmail')}</div>
             <div className="font-mono font-semibold text-white mt-0.5 break-all">{childEmail}</div>
             <div className="text-[11px] text-blue-200 mt-0.5">
-              Separate student login · Use child email at /student
+              {t('separateStudentLoginHint')}
             </div>
           </div>
           <div className="bg-white/10 border border-white/15 rounded-lg p-3">
-            <div className="text-blue-200 text-[11px]">Student Portal URL</div>
+            <div className="text-blue-200 text-[11px]">{t('studentPortalUrl')}</div>
             <div className="font-mono text-[11px] text-amber-200 mt-0.5 break-all">
               {studentPortalUrl}
             </div>
             <div className="text-[11px] text-blue-200 mt-0.5">
-              Install Academy App on child&apos;s phone from the Student Portal banner
+              {t('installStudentBannerHint')}
             </div>
           </div>
         </div>
@@ -1256,49 +1368,48 @@ export function ParentPortal({
             onClick={() => setPaymentToast('')}
             className="text-emerald-700 font-semibold cursor-pointer"
           >
-            Dismiss
+            {t('dismiss')}
           </button>
         </div>
       )}
 
       {activeTab === 'dashboard' && (
         <div className="space-y-6">
-          <PWAInstallBanner compact portalLabel="Parent Portal" />
+          <PWAInstallBanner compact portalLabel={t('portalParentTitle')} />
 
-          <div className="bg-gradient-to-r from-[#172554] via-[#1E3A8A] to-[#1D4ED8] text-white rounded-xl p-6 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="font-arabic text-xl text-amber-300">
-                السَّلَامُ عَلَيْكُمْ، {parent.displayName}
+          {/* Royal Blue Hero Banner */}
+          <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-[#072B75] via-[#0F4EC2] to-[#1868DF] text-white p-5 sm:p-7 border border-[#E3B857]/40 shadow-sm flex items-center justify-between gap-4">
+            <HeroCurvedGoldWave />
+            <div className="relative z-10 max-w-xl space-y-2.5">
+              <div className="font-arabic text-base sm:text-lg text-[#F6D58E] leading-snug">
+                {t('assalamuAlaikum')} {parent.displayName}
               </div>
-              <h2 className="text-xl font-bold mt-0.5">Parent &amp; Guardian Portal</h2>
-              <p className="text-xs text-blue-100 mt-1">
-                Linked Children: {childrenList.length} · Pending Fees: ₹
-                {unpaidFeesTotal.toLocaleString('en-IN')}
+              <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight leading-tight">
+                {t('parentDashboardTitle')}
+              </h2>
+              <p className="text-xs sm:text-sm text-blue-100/95 font-medium">
+                {t('parentDashboardSubtitle')} · {t('linkedChildrenCount')}: {childrenList.length}
               </p>
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('admissions')}
+                  className="inline-flex items-center gap-1.5 px-5 py-2.5 rounded-full text-xs sm:text-sm font-bold bg-[#F6D58E] hover:bg-[#FBE2A8] text-slate-950 shadow-sm whitespace-nowrap cursor-pointer transition-colors"
+                >
+                  <UserPlus className="w-3.5 h-3.5" />
+                  <span>{t('applyChildAdmissionBtn')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('fees')}
+                  className="px-4 py-2.5 rounded-full text-xs font-semibold bg-white/15 border border-white/25 text-white hover:bg-white/25 whitespace-nowrap cursor-pointer transition-colors"
+                >
+                  {t('feesDueBtn')}: ₹{unpaidFeesTotal.toLocaleString('en-IN')}
+                </button>
+              </div>
             </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={() => setActiveTab('admissions')}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-amber-400 text-slate-950 rounded-lg hover:bg-amber-300 cursor-pointer"
-              >
-                <UserPlus className="w-3.5 h-3.5" />
-                <span>Apply Child Admission</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('fees')}
-                className="px-4 py-2 text-xs font-medium bg-white/15 text-white rounded-lg hover:bg-white/25 cursor-pointer"
-              >
-                Fee &amp; Receipts
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('live-schedule')}
-                className="px-4 py-2 text-xs font-medium bg-white/15 text-white rounded-lg hover:bg-white/25 cursor-pointer"
-              >
-                Class Schedule
-              </button>
+            <div className="hidden sm:flex items-center justify-end h-40 md:h-44 shrink-0 relative z-10">
+              <ParentHeroArtwork />
             </div>
           </div>
 
@@ -1306,11 +1417,11 @@ export function ParentPortal({
           {renderMyChildPortalCard()}
 
           {childSessions.some((s) => s.status === 'live') && (
-            <div className="bg-emerald-50 border-2 border-emerald-500 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="bg-emerald-50/90 border border-emerald-400 academy-card rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div className="flex items-start gap-2.5">
-                <span className="mt-1 w-2.5 h-2.5 rounded-full bg-red-600 animate-pulse shrink-0" />
+                <Radio className="mt-0.5 w-4 h-4 text-red-600 shrink-0" />
                 <div>
-                  <div className="font-bold uppercase text-red-700">Live Zoom Class In Progress</div>
+                  <div className="font-bold uppercase text-red-700">{t('liveZoomInProgress')}</div>
                   <div className="font-semibold text-slate-900">
                     {childSessions.find((s) => s.status === 'live')?.title} ·{' '}
                     {childSessions.find((s) => s.status === 'live')?.teacherName}
@@ -1320,38 +1431,142 @@ export function ParentPortal({
               <button
                 type="button"
                 onClick={() => setActiveTab('live-schedule')}
-                className="px-3.5 py-2 bg-[#1E40AF] text-white font-semibold rounded-lg cursor-pointer"
+                className="px-4 py-2 bg-[#0B4AA2] hover:bg-[#08367A] text-white font-semibold rounded-xl cursor-pointer"
               >
-                View Live Schedule
+                {t('viewLiveSchedule')}
               </button>
             </div>
           )}
 
-          {/* Key Child Metrics */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Child Attendance</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-[#1E40AF]">
-                {attendancePct}%
+          {/* My Child's Overview */}
+          <div className="space-y-3">
+            <div className="flex items-center gap-2 text-[#0B2D6B]">
+              <BookOpen className="w-4 h-4 text-[#0E4AB8]" />
+              <h3 className="text-sm sm:text-base font-bold tracking-tight">{t('myChildOverview')}</h3>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+              {/* Child Profile Card */}
+              <div className="bg-white border border-slate-200/90 academy-card rounded-2xl p-4 flex items-center gap-3.5">
+                <div className="w-14 h-14 rounded-full bg-[#EEF4FF] border-2 border-[#0E4AB8]/30 overflow-hidden flex items-center justify-center shrink-0">
+                  {selectedChild?.photoURL ? (
+                    <img
+                      src={selectedChild.photoURL}
+                      alt={selectedChild.displayName}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <img
+                      src="/darul-quran-logo.png"
+                      alt="Child Crest"
+                      className="w-10 h-10 object-contain"
+                    />
+                  )}
+                </div>
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="text-sm font-bold text-[#0B2D6B] truncate">
+                    {selectedChild?.displayName || t('noChildLinked')}
+                  </div>
+                  <div className="text-[11px] text-slate-500 truncate">
+                    {childCourse?.title || selectedChild?.studentCode || t('applyAdmissionShort')}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab(selectedChild ? 'children' : 'admissions')}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#1565F5] hover:bg-[#0E4AB8] text-white text-[11px] font-bold cursor-pointer transition-colors"
+                  >
+                    <span>{selectedChild ? t('viewDetails') : t('applyNowBtn')}</span>
+                    <ArrowRight className="w-3 h-3 rtl:rotate-180" />
+                  </button>
+                </div>
+              </div>
+
+              {/* Pastel Blue Attendance */}
+              <div className="bg-[#EEF4FF] border border-blue-200/80 rounded-2xl p-4 flex flex-col items-center justify-center text-center gap-1">
+                <span className="w-10 h-10 rounded-xl bg-[#DCE8FF] text-[#1565F5] flex items-center justify-center mb-1">
+                  <Calendar className="w-5 h-5" />
+                </span>
+                <div className="text-xs font-semibold text-slate-700">{t('attendanceLabel')}</div>
+                <div className="text-2xl font-extrabold font-mono tabular-nums text-[#0B2D6B]">
+                  {attendancePct}%
+                </div>
+              </div>
+
+              {/* Pastel Green Lessons Completed */}
+              <div className="bg-[#EAFBF0] border border-emerald-200/80 rounded-2xl p-4 flex flex-col items-center justify-center text-center gap-1">
+                <span className="w-10 h-10 rounded-xl bg-[#D1F5DF] text-[#15803D] flex items-center justify-center mb-1">
+                  <BookOpen className="w-5 h-5" />
+                </span>
+                <div className="text-xs font-semibold text-slate-700">{t('lessonsCompleted')}</div>
+                <div className="text-2xl font-extrabold font-mono tabular-nums text-[#0B2D6B]">
+                  {childProgress[0]?.completedLessonsCount ?? 0}
+                </div>
+              </div>
+
+              {/* Pastel Cream Teacher Remarks */}
+              <div className="bg-[#FFF9E6] border border-amber-200/80 rounded-2xl p-4 flex flex-col items-center justify-center text-center gap-1">
+                <span className="w-10 h-10 rounded-xl bg-[#FDEEC2] text-[#D97706] flex items-center justify-center mb-1">
+                  <Star className="w-5 h-5 fill-current" />
+                </span>
+                <div className="text-xs font-semibold text-slate-700">{t('teacherRemarksTitle')}</div>
+                <div className="text-lg font-extrabold text-[#0B2D6B] capitalize truncate max-w-full">
+                  {childRemarks[0]?.type
+                    ? childRemarks[0].type === 'appreciation'
+                      ? t('excellentRemark')
+                      : childRemarks[0].type
+                    : `${childRemarks.length} ${t('notesCountSuffix')}`}
+                </div>
               </div>
             </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Completed Lessons</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-slate-900">
-                {childProgress[0]?.completedLessonsCount ?? 0}
-              </div>
-            </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Pending Homework</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-amber-700">
-                {pendingChildHomeworkCount}
-              </div>
-            </div>
-            <div className="bg-white border border-slate-200 rounded-xl p-4">
-              <div className="text-xs text-slate-500">Total Pending Fees</div>
-              <div className="text-2xl font-bold font-mono tabular-nums text-slate-900">
-                ₹{unpaidFeesTotal.toLocaleString('en-IN')}
-              </div>
+          </div>
+
+          {/* Quick Access (4 Pastel Tiles) */}
+          <div className="space-y-3">
+            <h3 className="text-sm sm:text-base font-bold text-[#0B2D6B] tracking-tight">{t('quickAccess')}</h3>
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <button
+                type="button"
+                onClick={() => setActiveTab('progress')}
+                className="rounded-2xl p-5 bg-[#EAFBF0] hover:bg-[#DDF7E7] border border-emerald-200/70 transition-colors flex flex-col items-center text-center gap-2.5 cursor-pointer"
+              >
+                <span className="w-12 h-12 rounded-xl bg-[#16A34A] text-white flex items-center justify-center shadow-xs">
+                  <BookOpen className="w-6 h-6" />
+                </span>
+                <div className="text-xs sm:text-sm font-bold text-[#0B2D6B]">{t('myChildProgressCard')}</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('fees')}
+                className="rounded-2xl p-5 bg-[#EEF4FF] hover:bg-[#E1ECFF] border border-blue-200/70 transition-colors flex flex-col items-center text-center gap-2.5 cursor-pointer"
+              >
+                <span className="w-12 h-12 rounded-xl bg-[#1565F5] text-white flex items-center justify-center shadow-xs">
+                  <CreditCard className="w-6 h-6" />
+                </span>
+                <div className="text-xs sm:text-sm font-bold text-[#0B2D6B]">{t('feeReceiptsCard')}</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('teacher-reports')}
+                className="rounded-2xl p-5 bg-[#F4EEFF] hover:bg-[#EBE1FF] border border-purple-200/70 transition-colors flex flex-col items-center text-center gap-2.5 cursor-pointer"
+              >
+                <span className="w-12 h-12 rounded-xl bg-[#7C3AED] text-white flex items-center justify-center shadow-xs">
+                  <FileText className="w-6 h-6" />
+                </span>
+                <div className="text-xs sm:text-sm font-bold text-[#0B2D6B]">{t('teacherReportsCard')}</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setActiveTab('recorded-lessons')}
+                className="rounded-2xl p-5 bg-[#FFF7E6] hover:bg-[#FFEFD1] border border-amber-200/70 transition-colors flex flex-col items-center text-center gap-2.5 cursor-pointer"
+              >
+                <span className="w-12 h-12 rounded-xl bg-[#F59E0B] text-white flex items-center justify-center shadow-xs">
+                  <Film className="w-6 h-6" />
+                </span>
+                <div className="text-xs sm:text-sm font-bold text-[#0B2D6B]">{t('recordedLessonsCard')}</div>
+              </button>
             </div>
           </div>
 
@@ -1359,30 +1574,42 @@ export function ParentPortal({
             <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-4 text-xs">
               <div className="space-y-1">
                 <div className="text-slate-500 font-medium">
-                  Assigned Ustadh / Ustadha &amp; Batch for {selectedChild.displayName}
+                  {t('assignedTeacherBatchFor')} {selectedChild.displayName}
                 </div>
                 <div className="text-sm font-bold text-slate-900">
-                  {selectedChild.assignedTeacherName || childTeachers[0]?.name || 'Teacher placement pending'}{' '}
+                  {selectedChild.assignedTeacherName || childTeachers[0]?.name || t('teacherPlacementPending')}{' '}
                   {childBatches[0] ? `· ${childBatches[0].name}` : ''}
                 </div>
                 <div className="text-slate-600">
                   {childBatches[0]
                     ? `${childBatches[0].courseTitle} · ${childBatches[0].timingLabel} · Zoom #${childBatches[0].zoomMeetingNumber}`
-                    : childCourse?.title || 'Enrolled course'}
+                    : childCourse?.title || t('enrolledCourseLabel')}
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (childTeachers[0]) setMsgRecipientUid(childTeachers[0].uid);
-                    setActiveTab('contact-teacher');
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1E40AF] text-white font-semibold rounded-lg hover:bg-[#1D4ED8] cursor-pointer"
-                >
-                  <MessageSquare className="w-3.5 h-3.5" />
-                  <span>Message Teacher</span>
-                </button>
+                {selectedChildDeactivated ? (
+                  <button
+                    type="button"
+                    disabled
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-red-100 border border-red-300 text-red-800 font-semibold rounded-lg opacity-80 cursor-not-allowed"
+                    title={t('messagingDisabledDeactivated')}
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>{t('messagingDisabledDeactivated')}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (childTeachers[0]) setMsgRecipientUid(childTeachers[0].uid);
+                      setActiveTab('contact-teacher');
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1E40AF] text-white font-semibold rounded-lg hover:bg-[#1D4ED8] cursor-pointer"
+                  >
+                    <MessageSquare className="w-3.5 h-3.5" />
+                    <span>{t('messageTeacherBtn')}</span>
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -1391,18 +1618,18 @@ export function ParentPortal({
             {/* Current Course & Progress */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-bold text-slate-900">Current Learning Summary</h3>
+                <h3 className="text-sm font-bold text-slate-900">{t('currentLearningSummary')}</h3>
                 <button
                   type="button"
                   onClick={() => setActiveTab('progress')}
                   className="text-xs text-[#1E40AF] font-medium hover:underline cursor-pointer"
                 >
-                  Full Progress
+                  {t('fullProgressBtn')}
                 </button>
               </div>
               {childProgress.length === 0 ? (
                 <p className="text-xs text-slate-500">
-                  Progress metrics appear once the teacher records the initial Sabak evaluation.
+                  {t('progressMetricsHint')}
                 </p>
               ) : (
                 childProgress.map((p) => (
@@ -1415,8 +1642,8 @@ export function ParentPortal({
                       <div className="h-full bg-[#1E40AF]" style={{ width: `${p.overallPct}%` }} />
                     </div>
                     <div className="text-slate-600">
-                      Current Lesson: <strong>{p.currentLesson}</strong> · Memorization:{' '}
-                      <strong>{p.memorizationSurah}</strong> · Tajweed: {p.tajweedScorePct}%
+                      {t('currentLessonLabel')} <strong>{p.currentLesson}</strong> · {t('memorizationLabel')}{' '}
+                      <strong>{p.memorizationSurah}</strong> · {t('tajweedLabel')} {p.tajweedScorePct}%
                     </div>
                   </div>
                 ))
@@ -1426,17 +1653,17 @@ export function ParentPortal({
             {/* Recent Teacher Remarks & Announcements */}
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
               <div className="flex items-center justify-between">
-                <h3 className="text-sm font-bold text-slate-900">Recent Remarks &amp; Notices</h3>
+                <h3 className="text-sm font-bold text-slate-900">{t('recentRemarksNotices')}</h3>
                 <button
                   type="button"
                   onClick={() => setActiveTab('remarks')}
                   className="text-xs text-[#1E40AF] font-medium hover:underline cursor-pointer"
                 >
-                  All Remarks
+                  {t('allRemarksBtn')}
                 </button>
               </div>
               {childRemarks.length === 0 && announcements.length === 0 ? (
-                <p className="text-xs text-slate-500">No teacher remarks or announcements yet.</p>
+                <p className="text-xs text-slate-500">{t('noRemarksNoticesYet')}</p>
               ) : (
                 <div className="space-y-2.5">
                   {childRemarks.slice(0, 3).map((r) => (
@@ -1474,15 +1701,14 @@ export function ParentPortal({
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-slate-900">
-                  Child Online Admission Application
+                  {t('childOnlineAdmissionTitle')}
                 </h2>
                 <p className="text-xs text-slate-600 mt-1">
-                  Complete your child&apos;s profile, upload photo &amp; documents, and click{' '}
-                  <strong>Confirm &amp; Submit Admission</strong>. Student Portal link unlocks after Admin approval &amp; Admission Fee payment.
+                  {t('childOnlineAdmissionDesc')}
                 </p>
               </div>
               <div className="px-3.5 py-2 bg-slate-50 border border-slate-200 rounded-lg text-xs">
-                <div className="text-slate-500">Current Admission Fee</div>
+                <div className="text-slate-500">{t('currentAdmissionFee')}</div>
                 <div className="font-mono font-bold tabular-nums text-slate-900">
                   ₹{feeSettings.admissionFeeInr.toLocaleString('en-IN')}
                 </div>
@@ -1492,18 +1718,18 @@ export function ParentPortal({
             {editingCorrectionAdm && (
               <div className="p-3.5 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
                 <div>
-                  Editing Application{' '}
+                  {t('editingAppNotice')}{' '}
                   <span className="font-mono font-bold">
                     {editingCorrectionAdm.applicationNumber}
                   </span>{' '}
-                  for correction resubmission.
+                  {t('forCorrectionNotice')}
                 </div>
                 <button
                   type="button"
                   onClick={() => setEditingCorrectionAdm(null)}
                   className="px-2.5 py-1 bg-white border border-amber-300 rounded font-medium cursor-pointer"
                 >
-                  Cancel Edit
+                  {t('cancelEditBtn')}
                 </button>
               </div>
             )}
@@ -1512,7 +1738,7 @@ export function ParentPortal({
               <div className="p-3.5 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-800">
                 <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 <div>
-                  <div className="font-bold">Admission Submission Failed</div>
+                  <div className="font-bold">{t('admissionSubFailed')}</div>
                   <div className="mt-0.5 break-all">{admError}</div>
                 </div>
               </div>
@@ -1524,14 +1750,14 @@ export function ParentPortal({
                   <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
                   <div>
                     <div className="font-bold text-sm">
-                      Admission Application Saved &amp; Sent to Administration!
+                      {t('admissionSavedBanner')}
                     </div>
                     <div>
-                      Application Number:{' '}
-                      <span className="font-mono font-bold">{admSuccess.applicationNumber}</span> ·
-                      Student: <strong>{admSuccess.studentName}</strong> · Course:{' '}
-                      <strong>{admSuccess.courseTitle}</strong> · Status:{' '}
-                      <strong>Pending Admin Confirmation</strong>
+                      {t('applicationNumber')}{' '}
+                      <span className="font-mono font-bold">{admSuccess.applicationNumber}</span> ·{' '}
+                      <strong>{admSuccess.studentName}</strong> ·{' '}
+                      <strong>{admSuccess.courseTitle}</strong> · {t('status')}:{' '}
+                      <strong>{t('pendingAdminConfirm')}</strong>
                     </div>
                   </div>
                 </div>
@@ -1541,7 +1767,7 @@ export function ParentPortal({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-emerald-300 rounded-lg font-medium hover:bg-emerald-100 cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  <span>Print Form</span>
+                  <span>{t('downloadFormPdf')}</span>
                 </button>
               </div>
             )}
@@ -1551,7 +1777,7 @@ export function ParentPortal({
               className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 text-xs"
             >
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Child Full Name *</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('childFullNameLabel')}</label>
                 <input
                   type="text"
                   required
@@ -1563,7 +1789,7 @@ export function ParentPortal({
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Arabic Name (Optional)</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('arabicNameOptionalLabel')}</label>
                 <input
                   type="text"
                   value={admArabicName}
@@ -1574,7 +1800,7 @@ export function ParentPortal({
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Date of Birth *</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('dobLabel')}</label>
                 <input
                   type="date"
                   required
@@ -1585,7 +1811,7 @@ export function ParentPortal({
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Student Gender *</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('studentGenderLabel')}</label>
                 <select
                   value={admGender}
                   onChange={(e) => {
@@ -1595,13 +1821,13 @@ export function ParentPortal({
                   }}
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 >
-                  <option value="male">Male (Boy)</option>
-                  <option value="female">Female (Girl)</option>
+                  <option value="male">{t('boyOption')}</option>
+                  <option value="female">{t('girlOption')}</option>
                 </select>
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Parent / Guardian Name *</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('parentNameLabel')}</label>
                 <input
                   type="text"
                   required
@@ -1612,7 +1838,7 @@ export function ParentPortal({
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Mobile Number *</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('mobileNumberLabel')}</label>
                 <input
                   type="tel"
                   required
@@ -1624,19 +1850,19 @@ export function ParentPortal({
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">WhatsApp Number</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('whatsappNumberLabel')}</label>
                 <input
                   type="tel"
                   value={admWhatsapp}
                   onChange={(e) => setAdmWhatsapp(e.target.value)}
-                  placeholder="Same as mobile if blank"
+                  placeholder="+91 98XXXXXXXX"
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg"
                 />
               </div>
 
               <div>
                 <label className="block font-medium text-slate-700 mb-1">
-                  Child / Student Login Email *
+                  {t('childStudentEmailLabel')}
                 </label>
                 <input
                   type="email"
@@ -1649,7 +1875,7 @@ export function ParentPortal({
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Course Selection *</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('courseSelectionLabel')}</label>
                 <select
                   value={admCourseId}
                   onChange={(e) => setAdmCourseId(e.target.value)}
@@ -1657,28 +1883,28 @@ export function ParentPortal({
                 >
                   {displayCourses.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.title} (Adm Fee ₹{c.admissionFeeInr} · ₹{c.monthlyFeeInr}/mo)
+                      {c.title} (₹{c.admissionFeeInr} · ₹{c.monthlyFeeInr}/mo)
                     </option>
                   ))}
                 </select>
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Preferred Language</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('preferredLanguageLabel')}</label>
                 <select
                   value={admLanguage}
                   onChange={(e) => setAdmLanguage(e.target.value)}
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                 >
                   <option value="English">English</option>
-                  <option value="Urdu">Urdu</option>
-                  <option value="Arabic">Arabic</option>
-                  <option value="Hindi">Hindi</option>
+                  <option value="Urdu">اردو (Urdu)</option>
+                  <option value="Arabic">العربية (Arabic)</option>
+                  <option value="Hindi">हिन्दी (Hindi)</option>
                 </select>
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Preferred Class Timing</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('preferredTimingLabel')}</label>
                 <select
                   value={admTiming}
                   onChange={(e) => setAdmTiming(e.target.value)}
@@ -1693,7 +1919,7 @@ export function ParentPortal({
 
               <div>
                 <label className="block font-medium text-slate-700 mb-1">
-                  Teacher Preference {policy.enforceGenderSeparation ? '(Safeguarding Locked)' : ''}
+                  {t('teacherPreferenceLabel')} {policy.enforceGenderSeparation ? t('safeguardingLocked') : ''}
                 </label>
                 <select
                   disabled={policy.enforceGenderSeparation}
@@ -1701,13 +1927,13 @@ export function ParentPortal({
                   onChange={(e) => setAdmTeacherPref(e.target.value as GenderType)}
                   className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100"
                 >
-                  <option value="male">Male Teacher (Ustadh)</option>
-                  <option value="female">Female Teacher (Ustadha)</option>
+                  <option value="male">{t('maleTeacherOption')}</option>
+                  <option value="female">{t('femaleTeacherOption')}</option>
                 </select>
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Quran Learning Experience</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('quranExperienceLabel')}</label>
                 <select
                   value={admQuranExp}
                   onChange={(e) => setAdmQuranExp(e.target.value)}
@@ -1721,7 +1947,7 @@ export function ParentPortal({
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Previous Education</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('previousEducationLabel')}</label>
                 <input
                   type="text"
                   value={admPrevEd}
@@ -1732,7 +1958,7 @@ export function ParentPortal({
               </div>
 
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Full Residential Address *</label>
+                <label className="block font-medium text-slate-700 mb-1">{t('fullAddressLabel')}</label>
                 <input
                   type="text"
                   required
@@ -1745,7 +1971,7 @@ export function ParentPortal({
 
               <div>
                 <label className="block font-medium text-slate-700 mb-1">
-                  Student Photograph (Max 10 MB)
+                  {t('studentPhotoLabel')}
                 </label>
                 <input
                   key={`photo-${admFileKey}`}
@@ -1756,14 +1982,14 @@ export function ParentPortal({
                 />
                 {admPhotoFile && (
                   <p className="text-[11px] text-emerald-700 mt-1 font-medium truncate">
-                    Selected: {admPhotoFile.name} ({Math.max(1, Math.round(admPhotoFile.size / 1024))} KB)
+                    {admPhotoFile.name} ({Math.max(1, Math.round(admPhotoFile.size / 1024))} KB)
                   </p>
                 )}
               </div>
 
               <div className="md:col-span-2">
                 <label className="block font-medium text-slate-700 mb-1">
-                  Required Document (Birth Certificate / ID / Previous Record, Max 10 MB)
+                  {t('idCertificateLabel')}
                 </label>
                 <input
                   key={`doc-${admFileKey}`}
@@ -1774,7 +2000,7 @@ export function ParentPortal({
                 />
                 {admDocFile && (
                   <p className="text-[11px] text-emerald-700 mt-1 font-medium truncate">
-                    Selected: {admDocFile.name} ({Math.max(1, Math.round(admDocFile.size / 1024))} KB)
+                    {admDocFile.name} ({Math.max(1, Math.round(admDocFile.size / 1024))} KB)
                   </p>
                 )}
               </div>
@@ -1788,9 +2014,7 @@ export function ParentPortal({
                     className="mt-0.5"
                   />
                   <span className="text-slate-700 leading-relaxed">
-                    <strong>Parent / Guardian Consent:</strong> I confirm that all information and
-                    uploaded documents are accurate and consent to my child&apos;s enrollment at
-                    DARUL QURAN ACADEMY under Islamic safeguarding and attendance guidelines.
+                    {t('parentConsentText')}
                   </span>
                 </label>
               </div>
@@ -1799,7 +2023,7 @@ export function ParentPortal({
                 <div className="md:col-span-2 lg:col-span-3 p-3.5 bg-red-50 border border-red-200 rounded-lg flex items-start gap-2 text-xs text-red-800">
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                   <div>
-                    <div className="font-bold">Admission Submission Failed</div>
+                    <div className="font-bold">{t('admissionSubFailed')}</div>
                     <div className="mt-0.5 break-all">{admError}</div>
                   </div>
                 </div>
@@ -1814,10 +2038,10 @@ export function ParentPortal({
                   <CheckCircle2 className="w-4 h-4" />
                   <span>
                     {submittingAdm
-                      ? 'Uploading Photo & Document...'
+                      ? t('uploadingDocsBtn')
                       : editingCorrectionAdm
-                        ? 'Resubmit Corrected Application'
-                        : 'Confirm & Submit Admission'}
+                        ? t('resubmitCorrectedBtn')
+                        : t('confirmSubmitAdmBtn')}
                   </span>
                 </button>
               </div>
@@ -1829,16 +2053,16 @@ export function ParentPortal({
             <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
               <div>
                 <h3 className="text-base font-bold text-slate-900">
-                  My Submitted Child Admissions ({myAdmissions.length})
+                  {t('mySubmittedAdmissions')} ({myAdmissions.length})
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Live status updates from Administration (Pending, Confirmed &amp; Approved, or Rejected)
+                  {t('mySubmittedAdmSub')}
                 </p>
               </div>
             </div>
             {myAdmissions.length === 0 ? (
               <div className="p-8 text-xs text-slate-500">
-                No admission applications submitted from this parent account yet.
+                {t('noSubmittedAdmYet')}
               </div>
             ) : (
               <div className="divide-y divide-slate-200">
@@ -1867,14 +2091,14 @@ export function ParentPortal({
                               }`}
                             >
                               {adm.status === 'pending'
-                                ? 'Pending Admin Confirmation'
+                                ? t('pendingAdminConfirm')
                                 : adm.status === 'approved'
-                                  ? 'Confirmed & Approved'
+                                  ? t('confirmedApproved')
                                   : adm.status.replace('_', ' ')}
                             </span>
                             {adm.assignedStudentCode && (
                               <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 font-bold">
-                                Student ID: {adm.assignedStudentCode}
+                                {adm.assignedStudentCode}
                               </span>
                             )}
                           </div>
@@ -1885,12 +2109,12 @@ export function ParentPortal({
                             )}
                           </div>
                           <div className="text-slate-600">
-                            Course: <strong>{adm.courseTitle}</strong> · Gender:{' '}
-                            <span className="capitalize">{adm.gender}</span> · Student Email: {adm.email}
+                            {t('courseLabel')} <strong>{adm.courseTitle}</strong> ·{' '}
+                            <span className="capitalize">{adm.gender}</span> · {adm.email}
                           </div>
                           {(adm.adminNotes || adm.cancelledReason) && (
                             <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-700">
-                              <strong>Admin Note:</strong> {adm.cancelledReason || adm.adminNotes}
+                              <strong>{t('adminNoteLabel')}</strong> {adm.cancelledReason || adm.adminNotes}
                             </div>
                           )}
                           <div className="flex flex-wrap gap-3 pt-1">
@@ -1902,7 +2126,7 @@ export function ParentPortal({
                                 className="inline-flex items-center gap-1 text-[#1E40AF] hover:underline font-medium"
                               >
                                 <ExternalLink className="w-3 h-3" />
-                                <span>Uploaded Photo</span>
+                                <span>{t('uploadedPhoto')}</span>
                               </a>
                             )}
                             {isSafeAcademyUrl(adm.documentUrl) && (
@@ -1913,7 +2137,7 @@ export function ParentPortal({
                                 className="inline-flex items-center gap-1 text-[#1E40AF] hover:underline font-medium"
                               >
                                 <ExternalLink className="w-3 h-3" />
-                                <span>Uploaded Document</span>
+                                <span>{t('uploadedDocument')}</span>
                               </a>
                             )}
                           </div>
@@ -1926,7 +2150,7 @@ export function ParentPortal({
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
                           >
                             <Printer className="w-3.5 h-3.5" />
-                            <span>Print Form</span>
+                            <span>{t('downloadFormPdf')}</span>
                           </button>
                           {adm.status === 'correction_requested' && (
                             <button
@@ -1951,11 +2175,12 @@ export function ParentPortal({
                                 setAdmConsent(true);
                                 setAdmError('');
                                 setAdmSuccess(null);
+                                window.scrollTo({ top: 0, behavior: 'smooth' });
                               }}
                               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-amber-600 text-white font-semibold rounded-lg hover:bg-amber-700 cursor-pointer"
                             >
                               <RefreshCw className="w-3.5 h-3.5" />
-                              <span>Edit &amp; Resubmit</span>
+                              <span>{t('resubmitCorrection')}</span>
                             </button>
                           )}
                         </div>
@@ -1976,14 +2201,14 @@ export function ParentPortal({
                           <div className="flex-1 space-y-2">
                             <div className="flex flex-wrap items-center gap-2">
                               <span className="font-bold text-slate-900">
-                                Step 2: Pay Admission Fee (₹{access.feeAmountInr.toLocaleString('en-IN')})
+                                {t('step2PayAdmFee')} (₹{access.feeAmountInr.toLocaleString('en-IN')})
                               </span>
                               <span className="px-2 py-0.5 text-[10px] font-semibold uppercase bg-amber-100 text-amber-900 rounded">
                                 {getFeeStatusLabel(admFee.status)}
                               </span>
                             </div>
                             <p className="text-slate-600 leading-relaxed">
-                              Student activation is locked until this ₹{access.feeAmountInr.toLocaleString('en-IN')} fee is verified. Scan the dynamic UPI QR (amount auto-filled) or click below to pay via Razorpay / submit UTR.
+                              {t('scanDynamicQrDesc')} (₹{access.feeAmountInr.toLocaleString('en-IN')})
                             </p>
                             <div className="flex flex-wrap items-center gap-2">
                               <button
@@ -1992,7 +2217,7 @@ export function ParentPortal({
                                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-[#1E40AF] text-white font-semibold rounded-lg hover:bg-[#1D4ED8] cursor-pointer whitespace-nowrap"
                               >
                                 <QrCode className="w-3.5 h-3.5" />
-                                <span>Pay ₹{access.feeAmountInr.toLocaleString('en-IN')} / Enter UTR</span>
+                                <span>{t('payFeeSubmitUtr')} (₹{access.feeAmountInr.toLocaleString('en-IN')})</span>
                               </button>
                               {inlineQr?.uri && (
                                 <a
@@ -2000,7 +2225,7 @@ export function ParentPortal({
                                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700 text-white font-semibold rounded-lg hover:bg-emerald-800 whitespace-nowrap"
                                 >
                                   <ExternalLink className="w-3.5 h-3.5" />
-                                  <span>Open UPI App</span>
+                                  <span>{t('openUpiApp')}</span>
                                 </a>
                               )}
                             </div>
@@ -2008,14 +2233,32 @@ export function ParentPortal({
                         </div>
                       )}
 
-                      {access.stage === 'ready_to_activate' && (
+                      {access.deactivated && (
+                        <div className="p-3.5 bg-red-50 border border-red-300 rounded-xl flex flex-wrap items-center justify-between gap-3">
+                          <div className="space-y-0.5 min-w-0 flex-1">
+                            <div className="inline-flex items-center gap-1.5 font-bold text-red-900">
+                              <ShieldAlert className="w-4 h-4 shrink-0" />
+                              <span>{t('accountDeactivated')} · {t('portalLinkLocked')}</span>
+                            </div>
+                            <p className="text-red-800">
+                              {t('accountDeactivatedDesc')}
+                            </p>
+                          </div>
+                          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-100 border border-red-300 text-red-800 font-bold rounded-lg shrink-0">
+                            <Lock className="w-3.5 h-3.5" />
+                            <span>{t('portalLinkLocked')}</span>
+                          </span>
+                        </div>
+                      )}
+
+                      {!access.deactivated && access.stage === 'ready_to_activate' && (
                         <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
                           <div className="space-y-0.5">
                             <div className="font-bold text-emerald-950">
-                              Payment Verified — Ready to Activate Student Portal
+                              {t('paymentVerifiedReady')}
                             </div>
                             <p className="text-emerald-900">
-                              Activate your child&apos;s Student Account to generate their dedicated Student Portal access link.
+                              {t('readyToActivateHint')}
                             </p>
                           </div>
                           <button
@@ -2027,20 +2270,20 @@ export function ParentPortal({
                             <UserCheck className="w-4 h-4" />
                             <span>
                               {activatingAdmId === adm.id
-                                ? 'Activating...'
-                                : 'Activate Child Account & Generate Link'}
+                                ? t('activatingAccount')
+                                : t('activateAccountBtn')}
                             </span>
                           </button>
                         </div>
                       )}
 
-                      {access.stage === 'activated' && (
+                      {!access.deactivated && access.stage === 'activated' && (
                         <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl flex flex-wrap items-center justify-between gap-3">
                           <div className="space-y-0.5">
                             <div className="font-bold text-emerald-950">
-                              Student Account Activated · Sign in at /student ({adm.email})
+                              {t('studentActivatedSignInAt')} ({adm.email})
                             </div>
-                            <div className="font-mono text-[11px] text-emerald-800">
+                            <div className="font-mono text-[11px] text-emerald-800 break-all">
                               {typeof window !== 'undefined' ? `${window.location.origin}/student` : '/student'}
                             </div>
                           </div>
@@ -2052,7 +2295,7 @@ export function ParentPortal({
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#1E40AF] text-white font-semibold rounded-lg hover:bg-[#1D4ED8] whitespace-nowrap"
                             >
                               <ExternalLink className="w-3.5 h-3.5" />
-                              <span>Open Student Portal</span>
+                              <span>{t('openStudentPortal')}</span>
                             </a>
                             <button
                               type="button"
@@ -2065,7 +2308,7 @@ export function ParentPortal({
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-emerald-300 text-emerald-900 font-semibold rounded-lg cursor-pointer whitespace-nowrap"
                             >
                               <Copy className="w-3.5 h-3.5" />
-                              <span>{copiedChildUid === adm.id ? 'Link Copied!' : 'Copy Student Link'}</span>
+                              <span>{copiedChildUid === adm.id ? t('linkCopied') : t('copyStudentLink')}</span>
                             </button>
                           </div>
                         </div>
@@ -2094,7 +2337,7 @@ export function ParentPortal({
           ).length > 0 && (
             <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-5 space-y-2 text-xs text-emerald-950">
               <div className="font-bold text-sm">
-                Approved Admissions (Awaiting Student First Sign-In)
+                {t('approvedAwaitingSignIn')}
               </div>
               {myAdmissions
                 .filter(
@@ -2106,22 +2349,32 @@ export function ParentPortal({
                         c.email.toLowerCase() === a.email.toLowerCase()
                     )
                 )
-                .map((a) => (
-                  <div key={a.id} className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-emerald-200/70">
-                    <div>
-                      <strong>{a.studentName}</strong> · Student ID:{' '}
-                      <span className="font-mono font-bold">{a.assignedStudentCode}</span> · Course:{' '}
-                      {a.courseTitle} · Login Email: <span className="font-mono">{a.email}</span>
+                .map((a) => {
+                  const admDeactivated = isChildDeactivatedByAdmin(null, a);
+                  return (
+                    <div key={a.id} className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-emerald-200/70">
+                      <div>
+                        <strong>{a.studentName}</strong> ·{' '}
+                        <span className="font-mono font-bold">{a.assignedStudentCode}</span> ·{' '}
+                        {a.courseTitle} · <span className="font-mono">{a.email}</span>
+                      </div>
+                      {admDeactivated ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-red-100 border border-red-300 text-red-800 rounded-md font-bold">
+                          <Lock className="w-3 h-3" />
+                          <span>{t('accountDeactivated')} · {t('portalLinkLocked')}</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('fees')}
+                          className="px-3 py-1 bg-emerald-700 text-white rounded-md font-medium cursor-pointer"
+                        >
+                          {t('viewAdmissionFee')}
+                        </button>
+                      )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('fees')}
-                      className="px-3 py-1 bg-emerald-700 text-white rounded-md font-medium cursor-pointer"
-                    >
-                      View Admission Fee
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
             </div>
           )}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
@@ -2129,15 +2382,20 @@ export function ParentPortal({
               const cCourse = courses.find((c) => c.id === child.currentCourseId);
               const isSelected = selectedChild?.uid === child.uid;
               const access = resolveAdmissionAccess(null, child);
+              const childDeactivated = access.deactivated;
               return (
                 <div
                   key={child.uid}
-                  className={`bg-white border rounded-xl p-5 space-y-3 ${
-                    isSelected ? 'border-[#1E40AF] ring-1 ring-[#1E40AF]/20' : 'border-slate-200'
+                  className={`bg-white border rounded-xl p-4 sm:p-5 space-y-3 ${
+                    childDeactivated
+                      ? 'border-red-300 bg-red-50/20'
+                      : isSelected
+                        ? 'border-[#1E40AF] ring-1 ring-[#1E40AF]/20'
+                        : 'border-slate-200'
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0">
                       <h3 className="text-base font-bold text-slate-900">{child.displayName}</h3>
                       {child.arabicName && (
                         <div className="font-arabic text-sm text-slate-600">{child.arabicName}</div>
@@ -2147,32 +2405,74 @@ export function ParentPortal({
                         <span className="capitalize">{child.gender}</span>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSelectedChildUid(child.uid);
-                        setActiveTab('child-profile');
-                      }}
-                      className="px-3 py-1.5 text-xs font-medium bg-[#1E40AF] text-white rounded-lg cursor-pointer"
-                    >
-                      {isSelected ? 'Active Child' : 'Select Child'}
-                    </button>
+                    {childDeactivated ? (
+                      <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                        <span className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-red-600 text-white rounded-lg">
+                          <ShieldAlert className="w-3 h-3" />
+                          <span>{t('accountDeactivated')}</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedChildUid(child.uid);
+                            setActiveTab('child-profile');
+                          }}
+                          className="px-2.5 py-1 text-xs font-medium border border-slate-300 text-slate-700 bg-white rounded-lg cursor-pointer"
+                        >
+                          {t('viewProfile')}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedChildUid(child.uid);
+                          setActiveTab('child-profile');
+                        }}
+                        className="px-3 py-1.5 text-xs font-medium bg-[#1E40AF] text-white rounded-lg cursor-pointer shrink-0"
+                      >
+                        {isSelected ? t('activeChild') : t('selectChild')}
+                      </button>
+                    )}
                   </div>
                   <div className="pt-3 border-t border-slate-200 text-xs text-slate-600 space-y-2">
                     <div>
-                      Course: <strong className="text-slate-900">{cCourse?.title || 'Pending Placement'}</strong>
+                      {t('courseLabel')} <strong className="text-slate-900">{cCourse?.title || t('pendingPlacement')}</strong>
                     </div>
                     <div>
-                      Language: <strong>{child.preferredLanguage || 'English'}</strong> · Batches:{' '}
+                      {t('languageLabel')} <strong>{child.preferredLanguage || 'English'}</strong> · {t('batchesLabel')}{' '}
                       <strong className="font-mono">{child.assignedBatchIds?.length || 0}</strong>
                     </div>
-                    {access.stage === 'activated' ? (
-                      <div className="bg-blue-50/70 border border-blue-200 rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <div className="font-semibold text-[#1E40AF]">Child Student Portal Access</div>
-                          <div className="text-[11px] text-slate-600 font-mono">{child.email}</div>
+                    {childDeactivated ? (
+                      <div className="bg-red-50 border border-red-300 rounded-lg p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <div className="inline-flex items-center gap-1.5 font-bold text-red-900">
+                            <Lock className="w-3.5 h-3.5 shrink-0" />
+                            <span>{t('portalLinkLocked')}</span>
+                          </div>
+                          <span className="px-2 py-0.5 text-[10px] font-bold uppercase bg-red-100 border border-red-300 text-red-800 rounded">
+                            {t('accountDeactivated')}
+                          </span>
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <p className="text-[11px] text-red-800 leading-relaxed">
+                          {t('accountDeactivatedDesc')}
+                        </p>
+                        <button
+                          type="button"
+                          disabled
+                          className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-1.5 bg-red-100 border border-red-300 text-red-800 rounded-lg font-semibold cursor-not-allowed opacity-85"
+                        >
+                          <Lock className="w-3 h-3" />
+                          <span>{t('portalLinkLocked')}</span>
+                        </button>
+                      </div>
+                    ) : access.stage === 'activated' ? (
+                      <div className="bg-blue-50/70 border border-blue-200 rounded-lg p-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[#1E40AF]">{t('childStudentPortalAccess')}</div>
+                          <div className="text-[11px] text-slate-600 font-mono break-all">{child.email}</div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <a
                             href="/student"
                             target="_blank"
@@ -2180,7 +2480,7 @@ export function ParentPortal({
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-[#1E40AF] text-white rounded-lg font-medium hover:bg-[#1D4ED8] whitespace-nowrap"
                           >
                             <ExternalLink className="w-3 h-3" />
-                            <span>Open Student Portal</span>
+                            <span>{t('openStudentPortal')}</span>
                           </a>
                           <button
                             type="button"
@@ -2193,7 +2493,7 @@ export function ParentPortal({
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border border-blue-200 text-[#1E40AF] rounded-lg font-medium hover:bg-blue-50 cursor-pointer whitespace-nowrap"
                           >
                             <Copy className="w-3 h-3" />
-                            <span>{copiedChildUid === child.uid ? 'Link Copied!' : 'Copy Student Link'}</span>
+                            <span>{copiedChildUid === child.uid ? t('linkCopied') : t('copyStudentLink')}</span>
                           </button>
                         </div>
                       </div>
@@ -2202,13 +2502,13 @@ export function ParentPortal({
                         <div>
                           <div className="font-semibold text-amber-900">
                             {access.stage === 'payment_required'
-                              ? `Admission Fee Due (₹${access.feeAmountInr.toLocaleString('en-IN')})`
+                              ? `${t('admissionFeeDueLabel')} (₹${access.feeAmountInr.toLocaleString('en-IN')})`
                               : access.stage === 'ready_to_activate'
-                                ? 'Payment Verified — Ready to Activate'
-                                : 'Portal Access Locked'}
+                                ? t('paymentVerifiedReady')
+                                : t('studentPortalAccessLockedBadge')}
                           </div>
                           <div className="text-[11px] text-amber-800">
-                            Student link unlocks after verified Admission Fee &amp; activation.
+                            {t('notApprovedHint')}
                           </div>
                         </div>
                         {access.stage === 'payment_required' && access.admissionFee && (
@@ -2217,7 +2517,7 @@ export function ParentPortal({
                             onClick={() => setPayingFee(access.admissionFee)}
                             className="px-2.5 py-1.5 bg-[#1E40AF] text-white rounded-lg font-medium cursor-pointer whitespace-nowrap"
                           >
-                            Pay via UPI QR
+                            {t('payViaUpiQr')}
                           </button>
                         )}
                         {access.stage === 'ready_to_activate' && access.adm && (
@@ -2227,7 +2527,7 @@ export function ParentPortal({
                             onClick={() => void handleActivateStudentPortal(access.adm!, child)}
                             className="px-2.5 py-1.5 bg-emerald-700 text-white rounded-lg font-medium cursor-pointer disabled:opacity-60 whitespace-nowrap"
                           >
-                            {activatingAdmId === access.adm.id ? 'Activating...' : 'Activate Account'}
+                            {activatingAdmId === access.adm.id ? t('activatingAccount') : t('activateAccountShort')}
                           </button>
                         )}
                       </div>
@@ -2272,61 +2572,80 @@ export function ParentPortal({
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
                 <div>
-                  <div className="text-slate-500">Arabic Name</div>
+                  <div className="text-slate-500">{t('arabicNameOptionalLabel')}</div>
                   <div className="font-semibold font-arabic text-sm">{selectedChild.arabicName || '—'}</div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Enrolled Program</div>
-                  <div className="font-semibold">{childCourse?.title || 'Pending Assignment'}</div>
+                  <div className="text-slate-500">{t('enrolledProgram')}</div>
+                  <div className="font-semibold">{childCourse?.title || t('pendingPlacement')}</div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Date of Birth</div>
+                  <div className="text-slate-500">{t('dobLabel')}</div>
                   <div className="font-semibold">{selectedChild.dateOfBirth || '—'}</div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Preferred Language</div>
+                  <div className="text-slate-500">{t('preferredLanguageLabel')}</div>
                   <div className="font-semibold">{selectedChild.preferredLanguage || 'English'}</div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Email</div>
+                  <div className="text-slate-500">{t('emailAddressLabel')}</div>
                   <div className="font-semibold">{selectedChild.email}</div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Account Status</div>
-                  <div className="font-semibold uppercase">
-                    {selectedChild.isActive ? 'Active' : 'Inactive'}
+                  <div className="text-slate-500">{t('accountStatusLabel')}</div>
+                  <div className={`font-semibold uppercase ${selectedChildDeactivated ? 'text-red-700' : 'text-emerald-700'}`}>
+                    {selectedChildDeactivated ? t('accountDeactivated') : t('activeStatus')}
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Assigned Teacher</div>
+                  <div className="text-slate-500">{t('assignedTeacherLabel')}</div>
                   <div className="font-semibold">
-                    {selectedChild.assignedTeacherName || childTeachers[0]?.name || 'Pending Batch Placement'}
+                    {selectedChild.assignedTeacherName || childTeachers[0]?.name || t('pendingBatchPlacement')}
                   </div>
                 </div>
                 <div>
-                  <div className="text-slate-500">Assigned Batch &amp; Timing</div>
+                  <div className="text-slate-500">{t('assignedBatchTimingLabel')}</div>
                   <div className="font-semibold">
                     {childBatches.length > 0
                       ? childBatches.map((b) => `${b.name} (${b.timingLabel})`).join(', ')
-                      : 'Pending Batch Placement'}
+                      : t('pendingBatchPlacement')}
                   </div>
                 </div>
               </div>
 
               {(() => {
                 const profileAccess = resolveAdmissionAccess(null, selectedChild);
+                if (profileAccess.deactivated) {
+                  return (
+                    <div className="bg-red-50 border border-red-300 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 font-bold text-red-900">
+                          <Lock className="w-4 h-4 shrink-0" />
+                          <span>{t('portalLinkLocked')} · {t('accountDeactivated')}</span>
+                        </div>
+                        <p className="text-red-800">
+                          {t('accountDeactivatedDesc')}
+                        </p>
+                      </div>
+                      <span className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-red-100 border border-red-300 text-red-800 font-bold rounded-lg shrink-0">
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>{t('portalLinkLocked')}</span>
+                      </span>
+                    </div>
+                  );
+                }
                 if (profileAccess.stage === 'activated') {
                   return (
                     <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-4 text-xs">
                       <div className="space-y-1">
                         <div className="flex items-center gap-1.5 font-bold text-[#1E40AF]">
                           <Link2 className="w-4 h-4" />
-                          <span>Student Mobile Login &amp; Portal Link</span>
+                          <span>{t('studentMobileLoginLink')}</span>
                         </div>
                         <p className="text-slate-600">
-                          Share this link with {selectedChild.displayName} to open their Student Portal on their phone/tablet using{' '}
+                          {t('activatedPortalInstructions')}{' '}
                           <span className="font-mono font-semibold text-slate-900">{selectedChild.email}</span>{' '}
-                          (Student ID: <span className="font-mono">{selectedChild.studentCode || 'Pending'}</span>).
+                          (<span className="font-mono">{selectedChild.studentCode || t('feeStatusPending')}</span>)
                         </p>
                         <div className="font-mono text-[11px] text-slate-500 break-all">
                           {typeof window !== 'undefined' ? `${window.location.origin}/student` : '/student'}
@@ -2340,7 +2659,7 @@ export function ParentPortal({
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-400 text-slate-950 font-semibold rounded-lg hover:bg-amber-300"
                         >
                           <ExternalLink className="w-3.5 h-3.5" />
-                          <span>Open Student Portal</span>
+                          <span>{t('openStudentPortal')}</span>
                         </a>
                         <button
                           type="button"
@@ -2353,7 +2672,7 @@ export function ParentPortal({
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1E40AF] text-white font-semibold rounded-lg cursor-pointer"
                         >
                           <Copy className="w-3.5 h-3.5" />
-                          <span>{copiedChildUid === selectedChild.uid ? 'Student Link Copied' : 'Copy Student Portal Link'}</span>
+                          <span>{copiedChildUid === selectedChild.uid ? t('linkCopied') : t('copyStudentPortalLink')}</span>
                         </button>
                       </div>
                     </div>
@@ -2364,12 +2683,12 @@ export function ParentPortal({
                     <div className="space-y-1">
                       <div className="flex items-center gap-1.5 font-bold text-amber-900">
                         <Lock className="w-4 h-4" />
-                        <span>Student Portal Activation Locked</span>
+                        <span>{t('studentPortalActivationLocked')}</span>
                       </div>
                       <p className="text-amber-800">
                         {profileAccess.stage === 'payment_required'
-                          ? `Complete the ₹${profileAccess.feeAmountInr.toLocaleString('en-IN')} Admission Fee payment via UPI QR to unlock Student Portal activation.`
-                          : 'Payment is verified! Click Activate Account in the Admissions or Overview tab to generate the Student Portal link.'}
+                          ? `${t('paymentRequiredHint')} (₹${profileAccess.feeAmountInr.toLocaleString('en-IN')})`
+                          : t('paymentVerifiedReady')}
                       </p>
                     </div>
                     {profileAccess.stage === 'payment_required' && profileAccess.admissionFee && (
@@ -2379,7 +2698,7 @@ export function ParentPortal({
                         className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1E40AF] text-white font-semibold rounded-lg cursor-pointer whitespace-nowrap"
                       >
                         <QrCode className="w-3.5 h-3.5" />
-                        <span>Pay Admission Fee</span>
+                        <span>{t('payAdmissionFee')}</span>
                       </button>
                     )}
                     {profileAccess.stage === 'ready_to_activate' && profileAccess.adm && (
@@ -2391,7 +2710,7 @@ export function ParentPortal({
                       >
                         <UserCheck className="w-3.5 h-3.5" />
                         <span>
-                          {activatingAdmId === profileAccess.adm.id ? 'Activating...' : 'Activate Child Account'}
+                          {activatingAdmId === profileAccess.adm.id ? t('activatingAccount') : t('activateAccountShort')}
                         </span>
                       </button>
                     )}
@@ -2425,9 +2744,9 @@ export function ParentPortal({
             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-base font-bold text-slate-900">Child Attendance Record</h2>
+                  <h2 className="text-base font-bold text-slate-900">{t('childAttendanceRecordTitle')}</h2>
                   <p className="text-xs text-slate-500">
-                    Period rate: <span className="font-mono font-bold text-[#1E40AF]">{periodPct}%</span> ({periodPresent} present · {periodAbsent} absent out of {filteredAttendance.length}) · Overall: {attendancePct}%
+                    {t('periodRateLabel')} <span className="font-mono font-bold text-[#1E40AF]">{periodPct}%</span> ({periodPresent} {t('present')} · {periodAbsent} {t('absent')} / {filteredAttendance.length}) · {t('overallLabel')} {attendancePct}%
                   </p>
                 </div>
                 <div className="inline-flex border border-slate-200 rounded-lg overflow-hidden text-xs">
@@ -2437,73 +2756,134 @@ export function ParentPortal({
                       type="button"
                       onClick={() => setAttReportPeriod(periodOpt)}
                       className={`px-3 py-1.5 font-medium capitalize cursor-pointer ${
-                        idx > 0 ? 'border-l border-slate-200 ' : ''
+                        idx > 0 ? 'border-s border-slate-200 ' : ''
                       }${
                         attReportPeriod === periodOpt
                           ? 'bg-[#1E40AF] text-white'
                           : 'bg-white text-slate-700 hover:bg-slate-50'
                       }`}
                     >
-                      {periodOpt}
+                      {t(periodOpt)}
                     </button>
                   ))}
                 </div>
               </div>
               {filteredAttendance.length === 0 ? (
                 <div className="p-8 text-xs text-slate-500">
-                  No attendance marked in this {attReportPeriod} window yet.
+                  {t('noAttendanceInWindow')}
                 </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs border-collapse">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                      <tr>
-                        <th className="py-3 px-6">Date</th>
-                        <th className="py-3 px-6">Batch</th>
-                        <th className="py-3 px-6">Status</th>
-                        <th className="py-3 px-6">Notes</th>
-                        <th className="py-3 px-6 text-right">Follow-up</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200">
-                      {filteredAttendance.map((a) => (
-                        <tr key={a.id}>
-                          <td className="py-3 px-6 font-mono">{a.date}</td>
-                          <td className="py-3 px-6 font-medium">{a.batchName}</td>
-                          <td className="py-3 px-6 uppercase font-semibold">{a.status}</td>
-                          <td className="py-3 px-6 text-slate-500">{a.notes || '—'}</td>
-                          <td className="py-3 px-6 text-right">
-                            {a.status === 'absent' ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const targetTeacher =
-                                    childTeachers.find((t) => t.uid === a.teacherUid)?.uid ||
-                                    childTeachers[0]?.uid ||
-                                    '';
-                                  setMsgRecipientUid(targetTeacher);
-                                  setMsgType('absence_notice');
-                                  setMsgSubject(
-                                    `Absence Notice — ${selectedChild?.displayName || a.studentName} (${a.date})`
-                                  );
-                                  setMsgBody(
-                                    `Assalamu Alaikum, regarding ${selectedChild?.displayName || a.studentName}'s absence in ${a.batchName} on ${a.date}: `
-                                  );
-                                  setActiveTab('contact-teacher');
-                                }}
-                                className="px-3 py-1 bg-amber-50 border border-amber-300 text-amber-900 rounded-lg font-medium hover:bg-amber-100 cursor-pointer"
-                              >
-                                Message Teacher About Absence
-                              </button>
-                            ) : (
-                              <span className="text-slate-400">—</span>
-                            )}
-                          </td>
+                <>
+                  <div className="lg:hidden divide-y divide-slate-200">
+                    {filteredAttendance.map((a) => (
+                      <div key={a.id} className="p-4 space-y-2 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono font-semibold text-slate-900">{a.date}</span>
+                          <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-800 uppercase font-bold text-[11px]">
+                            {a.status}
+                          </span>
+                        </div>
+                        <div className="font-medium text-slate-700">{a.batchName}</div>
+                        {a.notes && <div className="text-slate-500">{a.notes}</div>}
+                        {a.status === 'absent' && (
+                          selectedChildDeactivated ? (
+                            <button
+                              type="button"
+                              disabled
+                              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 bg-red-50 border border-red-200 text-red-800 rounded-lg font-medium opacity-80 cursor-not-allowed"
+                            >
+                              <Lock className="w-3 h-3" />
+                              <span>{t('messagingDisabledDeactivated')}</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const targetTeacher =
+                                  childTeachers.find((tch) => tch.uid === a.teacherUid)?.uid ||
+                                  childTeachers[0]?.uid ||
+                                  '';
+                                setMsgRecipientUid(targetTeacher);
+                                setMsgType('absence_notice');
+                                setMsgSubject(
+                                  `Absence Notice — ${selectedChild?.displayName || a.studentName} (${a.date})`
+                                );
+                                setMsgBody(
+                                  `Assalamu Alaikum, regarding ${selectedChild?.displayName || a.studentName}'s absence in ${a.batchName} on ${a.date}: `
+                                );
+                                setActiveTab('contact-teacher');
+                              }}
+                              className="w-full px-3 py-1.5 bg-amber-50 border border-amber-300 text-amber-900 rounded-lg font-medium hover:bg-amber-100 cursor-pointer"
+                            >
+                              {t('msgTeacherAbsence')}
+                            </button>
+                          )
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                  <div className="hidden lg:block overflow-x-auto">
+                    <table className="w-full text-start text-xs border-collapse">
+                      <thead className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        <tr>
+                          <th className="py-3 px-6">{t('date')}</th>
+                          <th className="py-3 px-6">{t('batchCol')}</th>
+                          <th className="py-3 px-6">{t('status')}</th>
+                          <th className="py-3 px-6">{t('notesCol')}</th>
+                          <th className="py-3 px-6 text-end">{t('followUpCol')}</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {filteredAttendance.map((a) => (
+                          <tr key={a.id}>
+                            <td className="py-3 px-6 font-mono">{a.date}</td>
+                            <td className="py-3 px-6 font-medium">{a.batchName}</td>
+                            <td className="py-3 px-6 uppercase font-semibold">{a.status}</td>
+                            <td className="py-3 px-6 text-slate-500">{a.notes || '—'}</td>
+                            <td className="py-3 px-6 text-end">
+                              {a.status === 'absent' ? (
+                                selectedChildDeactivated ? (
+                                  <button
+                                    type="button"
+                                    disabled
+                                    className="inline-flex items-center gap-1 px-3 py-1 bg-red-50 border border-red-200 text-red-800 rounded-lg font-medium opacity-80 cursor-not-allowed"
+                                  >
+                                    <Lock className="w-3 h-3" />
+                                    <span>{t('messagingDisabledDeactivated')}</span>
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const targetTeacher =
+                                        childTeachers.find((tch) => tch.uid === a.teacherUid)?.uid ||
+                                        childTeachers[0]?.uid ||
+                                        '';
+                                      setMsgRecipientUid(targetTeacher);
+                                      setMsgType('absence_notice');
+                                      setMsgSubject(
+                                        `Absence Notice — ${selectedChild?.displayName || a.studentName} (${a.date})`
+                                      );
+                                      setMsgBody(
+                                        `Assalamu Alaikum, regarding ${selectedChild?.displayName || a.studentName}'s absence in ${a.batchName} on ${a.date}: `
+                                      );
+                                      setActiveTab('contact-teacher');
+                                    }}
+                                    className="px-3 py-1 bg-amber-50 border border-amber-300 text-amber-900 rounded-lg font-medium hover:bg-amber-100 cursor-pointer"
+                                  >
+                                    {t('msgTeacherAbsence')}
+                                  </button>
+                                )
+                              ) : (
+                                <span className="text-slate-400">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
             </div>
           </div>
@@ -2515,7 +2895,7 @@ export function ParentPortal({
           {renderChildSwitcherBanner()}
           {childProgress.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-xl p-8 text-xs text-slate-500">
-              No learning progress records available yet.
+              {t('noLearningProgressYet')}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
@@ -2524,7 +2904,7 @@ export function ParentPortal({
                   <div className="flex justify-between items-start">
                     <div>
                       <h3 className="text-sm font-bold text-slate-900">{p.courseTitle}</h3>
-                      <div className="text-xs text-slate-500">Current Lesson: {p.currentLesson}</div>
+                      <div className="text-xs text-slate-500">{t('currentLessonLabel')} {p.currentLesson}</div>
                     </div>
                     <span className="text-lg font-bold font-mono text-[#1E40AF]">{p.overallPct}%</span>
                   </div>
@@ -2533,21 +2913,21 @@ export function ParentPortal({
                   </div>
                   <div className="grid grid-cols-2 gap-3 text-xs pt-2 border-t border-slate-200">
                     <div>
-                      <div className="text-slate-500">Completed Lessons</div>
+                      <div className="text-slate-500">{t('lessonsCompleted')}</div>
                       <div className="font-mono font-bold">
                         {p.completedLessonsCount} / {p.totalLessonsCount}
                       </div>
                     </div>
                     <div>
-                      <div className="text-slate-500">Memorization Surah</div>
+                      <div className="text-slate-500">{t('memorizationSurah')}</div>
                       <div className="font-semibold">{p.memorizationSurah}</div>
                     </div>
                     <div>
-                      <div className="text-slate-500">Reading Accuracy</div>
+                      <div className="text-slate-500">{t('readingAccuracy')}</div>
                       <div className="font-mono font-bold">{p.readingAccuracyPct}%</div>
                     </div>
                     <div>
-                      <div className="text-slate-500">Tajweed Score</div>
+                      <div className="text-slate-500">{t('tajweedScore')}</div>
                       <div className="font-mono font-bold">{p.tajweedScorePct}%</div>
                     </div>
                   </div>
@@ -2568,11 +2948,11 @@ export function ParentPortal({
           {renderChildSwitcherBanner()}
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200">
-              <h2 className="text-base font-bold text-slate-900">Audio Sabak &amp; Lesson History</h2>
-              <p className="text-xs text-slate-500">Listen to your child&apos;s submitted Quran recitations and teacher voice corrections</p>
+              <h2 className="text-base font-bold text-slate-900">{t('audioSabakHistoryTitle')}</h2>
+              <p className="text-xs text-slate-500">{t('audioSabakHistoryDesc')}</p>
             </div>
             {childAudioSubmissions.length === 0 ? (
-              <div className="p-8 text-xs text-slate-500">No Audio Sabak submissions recorded yet.</div>
+              <div className="p-8 text-xs text-slate-500">{t('noAudioSubsYet')}</div>
             ) : (
               <div className="divide-y divide-slate-200">
                 {childAudioSubmissions.map((sub) => (
@@ -2589,14 +2969,14 @@ export function ParentPortal({
                         {typeof sub.tajweedScore === 'number' ? ` · ${sub.tajweedScore}/100` : ''}
                       </div>
                     </div>
-                    <AudioPlayer src={sub.studentAudioUrl} title="Student Recitation" knownDuration={sub.durationSeconds} />
+                    <AudioPlayer src={sub.studentAudioUrl} title={t('studentRecitationTitle')} knownDuration={sub.durationSeconds} />
                     {sub.teacherFeedback && (
                       <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-900">
-                        <strong>Teacher Feedback:</strong> {sub.teacherFeedback}
+                        <strong>{t('teacherFeedbackLabel')}</strong> {sub.teacherFeedback}
                       </div>
                     )}
                     {sub.teacherFeedbackAudioUrl && (
-                      <AudioPlayer src={sub.teacherFeedbackAudioUrl} title="Teacher Voice Correction" />
+                      <AudioPlayer src={sub.teacherFeedbackAudioUrl} title={t('teacherVoiceCorrection')} />
                     )}
                   </div>
                 ))}
@@ -2611,10 +2991,10 @@ export function ParentPortal({
           {renderChildSwitcherBanner()}
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200">
-              <h2 className="text-base font-bold text-slate-900">Child Homework &amp; Evaluations</h2>
+              <h2 className="text-base font-bold text-slate-900">{t('homeworkEvaluationsTitle')}</h2>
             </div>
             {childHomework.length === 0 ? (
-              <div className="p-8 text-xs text-slate-500">No homework assigned to your child&apos;s batch yet.</div>
+              <div className="p-8 text-xs text-slate-500">{t('noHomeworkAssigned')}</div>
             ) : (
               <div className="divide-y divide-slate-200">
                 {childHomework.map((hw) => {
@@ -2625,22 +3005,22 @@ export function ParentPortal({
                         <div>
                           <div className="text-sm font-bold text-slate-900">{hw.title}</div>
                           <div className="text-slate-500">
-                            {hw.batchName} · Due: <span className="font-mono">{hw.dueDate}</span> · Max Marks: {hw.maxMarks}
+                            {hw.batchName} · {t('dueLabel')} <span className="font-mono">{hw.dueDate}</span> · {t('maxMarksLabel')} {hw.maxMarks}
                           </div>
                         </div>
                         <span className="font-mono uppercase font-semibold text-[#1E40AF]">
-                          {sub ? sub.status : 'Pending Submission'}
+                          {sub ? sub.status : t('pendingSubmission')}
                         </span>
                       </div>
                       <p className="text-slate-700">{hw.instructions}</p>
                       {sub && (
                         <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1">
                           <div>
-                            <strong>Submitted Notes:</strong> {sub.notes}
+                            <strong>{t('submittedNotes')}:</strong> {sub.notes}
                           </div>
                           {sub.status === 'reviewed' && (
                             <div className="text-emerald-800 font-medium">
-                              Marks: {sub.marksObtained}/{hw.maxMarks} · Grade: {sub.grade} · {sub.teacherComment}
+                              {t('marksLabel')}: {sub.marksObtained}/{hw.maxMarks} · {t('gradeLabel')}: {sub.grade} · {sub.teacherComment}
                             </div>
                           )}
                         </div>
@@ -2657,9 +3037,43 @@ export function ParentPortal({
       {activeTab === 'exams' && (
         <div className="space-y-6">
           {renderChildSwitcherBanner()}
+          {childOfficialMarksheets.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="px-6 py-4 border-b border-slate-200 bg-[#082B6B]/5">
+                <h2 className="text-base font-bold text-[#082B6B]">{t('officialMarksheetsHeading')}</h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {t('officialMarksheetsSubheading')}
+                </p>
+              </div>
+              <div className="divide-y divide-slate-200">
+                {childOfficialMarksheets.map((ms) => (
+                  <div key={ms.id} className="p-4 sm:px-6 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <div className="font-mono font-bold text-[#082B6B]">{ms.marksheetNumber}</div>
+                      <div className="font-bold text-slate-900 text-sm">
+                        {ms.studentName} · {ms.examinationName}
+                      </div>
+                      <div className="text-slate-600">
+                        {ms.courseTitle} · {ms.subjects.length} {t('subjectCol')} · {t('marksLabel')}: {ms.overallObtainedMarks}/{ms.overallTotalMarks} ({ms.overallPercentage}%) · {t('gradeLabel')} <strong>{ms.overallGrade}</strong>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPrintableDoc({ type: 'official_marksheet', marksheet: ms })}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0B4AA2] hover:bg-[#08367A] text-white rounded-lg cursor-pointer"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>{t('viewDownloadMarksheet')}</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
-              <h2 className="text-base font-bold text-slate-900">Exam Results &amp; Certificates</h2>
+              <h2 className="text-base font-bold text-slate-900">{t('examResultsCertificatesTitle')}</h2>
               {selectedChild && childExamResults.length > 0 && (
                 <button
                   type="button"
@@ -2670,46 +3084,99 @@ export function ParentPortal({
                       results: childExamResults,
                     })
                   }
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-[#1E40AF] text-white rounded-lg cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium bg-[#0B4AA2] hover:bg-[#08367A] text-white rounded-lg cursor-pointer"
                 >
                   <FileText className="w-3.5 h-3.5" />
-                  <span>Print Report Card</span>
+                  <span>{t('downloadMarksheetPdf')}</span>
                 </button>
               )}
             </div>
             {childExamResults.length === 0 ? (
-              <div className="p-8 text-xs text-slate-500">No published exam results yet.</div>
+              <div className="p-8 text-xs text-slate-500">{t('noExamResultsYet')}</div>
             ) : (
-              <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                  <tr>
-                    <th className="py-3 px-6">Exam</th>
-                    <th className="py-3 px-6">Subject</th>
-                    <th className="py-3 px-6 text-right">Marks</th>
-                    <th className="py-3 px-6 text-center">Grade</th>
-                    <th className="py-3 px-6">Remarks</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
+              <>
+                <div className="lg:hidden divide-y divide-slate-200">
                   {childExamResults.map((r) => (
-                    <tr key={r.id}>
-                      <td className="py-3 px-6 font-semibold">{r.examTitle}</td>
-                      <td className="py-3 px-6">{r.subjectName}</td>
-                      <td className="py-3 px-6 text-right font-mono tabular-nums">
-                        {r.marksObtained}/{r.maxMarks}
-                      </td>
-                      <td className="py-3 px-6 text-center font-bold">{r.grade}</td>
-                      <td className="py-3 px-6 text-slate-600">{r.remarks}</td>
-                    </tr>
+                    <div key={r.id} className="p-4 space-y-1.5 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div>
+                          <div className="font-semibold text-slate-900">{r.examTitle}</div>
+                          <div className="text-slate-500">{r.subjectName}</div>
+                        </div>
+                        <div className="text-end font-mono shrink-0">
+                          <div className="font-bold text-slate-900">
+                            {r.marksObtained}/{r.maxMarks}
+                          </div>
+                          <div className="text-[11px] font-bold text-[#1E40AF]">{t('gradeLabel')} {r.grade}</div>
+                        </div>
+                      </div>
+                      {r.remarks && <div className="text-slate-600">{r.remarks}</div>}
+                    </div>
                   ))}
-                </tbody>
-              </table>
+                </div>
+                <div className="hidden lg:block overflow-x-auto">
+                  <table className="w-full text-start text-xs border-collapse">
+                    <thead className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                      <tr>
+                        <th className="py-3 px-6">{t('examCol')}</th>
+                        <th className="py-3 px-6">{t('subjectCol')}</th>
+                        <th className="py-3 px-6 text-end">{t('marksLabel')}</th>
+                        <th className="py-3 px-6 text-center">{t('gradeLabel')}</th>
+                        <th className="py-3 px-6">{t('remarks')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {childExamResults.map((r) => (
+                        <tr key={r.id}>
+                          <td className="py-3 px-6 font-semibold">{r.examTitle}</td>
+                          <td className="py-3 px-6">{r.subjectName}</td>
+                          <td className="py-3 px-6 text-end font-mono tabular-nums">
+                            {r.marksObtained}/{r.maxMarks}
+                          </td>
+                          <td className="py-3 px-6 text-center font-bold">{r.grade}</td>
+                          <td className="py-3 px-6 text-slate-600">{r.remarks}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </div>
 
+          {childOfficialAwards.length > 0 && (
+            <div className="bg-white border border-amber-300 rounded-xl p-6 space-y-3">
+              <h3 className="text-sm font-bold text-[#082B6B]">{t('officialAwardsHeading')}</h3>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {childOfficialAwards.map((aw) => (
+                  <div
+                    key={aw.id}
+                    className="p-4 border border-amber-300 bg-amber-50/40 rounded-xl flex items-center justify-between gap-3"
+                  >
+                    <div>
+                      <div className="text-xs font-mono text-amber-800">{aw.awardNumber}</div>
+                      <div className="text-sm font-bold text-slate-900">{aw.awardTitle}</div>
+                      <div className="text-xs text-slate-600">
+                        {aw.verifiedMetricSource}: <strong>{aw.verifiedMetricValue}</strong> · {aw.awardDate}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setPrintableDoc({ type: 'official_award', award: aw })}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0B4AA2] hover:bg-[#08367A] text-white rounded-lg cursor-pointer shrink-0"
+                    >
+                      <Award className="w-3.5 h-3.5" />
+                      <span>{t('awardPdfBtn')}</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {childCertificates.length > 0 && (
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
-              <h3 className="text-sm font-bold text-slate-900">Earned Certificates</h3>
+              <h3 className="text-sm font-bold text-slate-900">{t('earnedCertificatesHeading')}</h3>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {childCertificates.map((cert) => (
                   <div
@@ -2720,16 +3187,16 @@ export function ParentPortal({
                       <div className="text-xs font-mono text-amber-800">{cert.certificateNumber}</div>
                       <div className="text-sm font-bold text-slate-900">{cert.courseTitle}</div>
                       <div className="text-xs text-slate-600">
-                        Grade {cert.grade} · {cert.completionDate}
+                        {t('gradeLabel')} {cert.grade} · {cert.completionDate}
                       </div>
                     </div>
                     <button
                       type="button"
                       onClick={() => setPrintableDoc({ type: 'certificate', cert })}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#1E40AF] text-white rounded-lg cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#0B4AA2] hover:bg-[#08367A] text-white rounded-lg cursor-pointer"
                     >
                       <Award className="w-3.5 h-3.5" />
-                      <span>Print</span>
+                      <span>{t('downloadAwardPdf')}</span>
                     </button>
                   </div>
                 ))}
@@ -2745,9 +3212,9 @@ export function ParentPortal({
           <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
-                <h2 className="text-base font-bold text-slate-900">Comprehensive Teacher Academic Report</h2>
+                <h2 className="text-base font-bold text-slate-900">{t('comprehensiveTeacherReport')}</h2>
                 <p className="text-xs text-slate-500">
-                  Live aggregated report across attendance, Audio Sabak, homework, and exams
+                  {t('comprehensiveReportSubheading')}
                 </p>
               </div>
               <button
@@ -2757,30 +3224,30 @@ export function ParentPortal({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#1E40AF] text-white rounded-lg disabled:opacity-50 cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Download CSV Report</span>
+                <span>{t('downloadCsvReport')}</span>
               </button>
             </div>
 
             {selectedChild && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 text-xs">
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
-                  <div className="text-slate-500">Attendance Rate</div>
+                  <div className="text-slate-500">{t('attendanceRate')}</div>
                   <div className="text-xl font-bold font-mono text-[#1E40AF]">{attendancePct}%</div>
                 </div>
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
-                  <div className="text-slate-500">Approved Audio Sabaks</div>
+                  <div className="text-slate-500">{t('approvedAudioSabaks')}</div>
                   <div className="text-xl font-bold font-mono text-emerald-700">
                     {childAudioSubmissions.filter((a) => a.status === 'approved').length}
                   </div>
                 </div>
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
-                  <div className="text-slate-500">Graded Homework</div>
+                  <div className="text-slate-500">{t('gradedHomework')}</div>
                   <div className="text-xl font-bold font-mono text-slate-900">
                     {childHwSubmissions.filter((h) => h.status === 'reviewed').length}
                   </div>
                 </div>
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
-                  <div className="text-slate-500">Teacher Remarks</div>
+                  <div className="text-slate-500">{t('teacherRemarksTitle')}</div>
                   <div className="text-xl font-bold font-mono text-slate-900">{childRemarks.length}</div>
                 </div>
               </div>
@@ -2794,10 +3261,10 @@ export function ParentPortal({
           {renderChildSwitcherBanner()}
           <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-200">
-              <h2 className="text-base font-bold text-slate-900">Teacher Appreciation &amp; Warnings</h2>
+              <h2 className="text-base font-bold text-slate-900">{t('teacherAppreciationWarnings')}</h2>
             </div>
             {childRemarks.length === 0 ? (
-              <div className="p-8 text-xs text-slate-500">No remarks recorded yet.</div>
+              <div className="p-8 text-xs text-slate-500">{t('noRemarksYet')}</div>
             ) : (
               <div className="divide-y divide-slate-200">
                 {childRemarks.map((r) => (
@@ -2836,7 +3303,7 @@ export function ParentPortal({
                     onClick={() => setJoiningSession(null)}
                     className="px-3 py-1 bg-white/15 hover:bg-white/25 rounded-lg cursor-pointer"
                   >
-                    Close Zoom Stage
+                    {t('closeZoomStage')}
                   </button>
                 </div>
                 <ZoomLiveClassroom
@@ -2850,15 +3317,15 @@ export function ParentPortal({
             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               <div className="px-6 py-4 border-b border-slate-200">
                 <h2 className="text-base font-bold text-slate-900">
-                  Active &amp; Upcoming Live Zoom Class Schedule ({upcomingSessions.length})
+                  {t('activeUpcomingLiveClasses')} ({upcomingSessions.length})
                 </h2>
                 <p className="text-xs text-slate-500">
-                  Scheduled Zoom classes and weekly timetable for your child&apos;s batch
+                  {t('scheduledZoomTimetableDesc')}
                 </p>
               </div>
               {upcomingSessions.length === 0 && childTimetable.length === 0 ? (
                 <div className="p-8 text-xs text-slate-500">
-                  No upcoming classes scheduled yet.
+                  {t('noUpcomingScheduledYet')}
                 </div>
               ) : (
                 <div className="divide-y divide-slate-200">
@@ -2869,14 +3336,14 @@ export function ParentPortal({
                           {s.title} {s.subjectName ? `· ${s.subjectName}` : ''}
                         </div>
                         <div className="text-slate-600">
-                          {s.batchName} · {s.teacherName} · {s.scheduledDate} at {s.scheduledTime} ({s.durationMinutes}m)
+                          {s.batchName} · {s.teacherName} · {s.scheduledDate} · {s.scheduledTime} ({s.durationMinutes}m)
                         </div>
                         {s.instructions && (
-                          <div className="text-slate-500">Instructions: {s.instructions}</div>
+                          <div className="text-slate-500">{s.instructions}</div>
                         )}
                       </div>
                       <div className="flex flex-wrap items-center gap-3">
-                        <div className="text-right font-mono">
+                        <div className="text-end font-mono">
                           <div className={`uppercase font-bold ${s.status === 'live' ? 'text-red-700' : 'text-[#1E40AF]'}`}>
                             {s.status}
                           </div>
@@ -2888,23 +3355,23 @@ export function ParentPortal({
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#1E40AF] text-white font-semibold rounded-lg hover:bg-[#1D4ED8] cursor-pointer"
                         >
                           <Video className="w-3.5 h-3.5" />
-                          <span>{s.status === 'live' ? 'Join Live (Parent View)' : 'Open Zoom Stage'}</span>
+                          <span>{s.status === 'live' ? t('joinLiveParentView') : t('openZoomStage')}</span>
                         </button>
                       </div>
                     </div>
                   ))}
-                  {childTimetable.map((t) => (
-                    <div key={t.id} className="p-5 flex flex-wrap items-center justify-between gap-3 text-xs bg-slate-50/50">
+                  {childTimetable.map((tt) => (
+                    <div key={tt.id} className="p-5 flex flex-wrap items-center justify-between gap-3 text-xs bg-slate-50/50">
                       <div>
                         <div className="font-bold text-slate-900">
-                          {t.dayOfWeek} · {t.subjectName}
+                          {tt.dayOfWeek} · {tt.subjectName}
                         </div>
                         <div className="text-slate-600">
-                          {t.batchName} · {t.teacherName}
+                          {tt.batchName} · {tt.teacherName}
                         </div>
                       </div>
                       <div className="font-mono text-slate-700">
-                        {t.startTime} – {t.endTime}
+                        {tt.startTime} – {tt.endTime}
                       </div>
                     </div>
                   ))}
@@ -2916,10 +3383,10 @@ export function ParentPortal({
               <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-bold text-slate-900">
-                    Completed Class History &amp; Cloud Recordings ({completedSessions.length})
+                    {t('completedClassRecordings')} ({completedSessions.length})
                   </h3>
                   <p className="text-xs text-slate-500">
-                    Review finished Zoom classes and watch synced cloud recordings
+                    {t('completedClassRecordingsDesc')}
                   </p>
                 </div>
                 {recordingSyncNotice && (
@@ -2927,7 +3394,7 @@ export function ParentPortal({
                 )}
               </div>
               {completedSessions.length === 0 ? (
-                <div className="p-6 text-xs text-slate-500">No completed live classes recorded yet.</div>
+                <div className="p-6 text-xs text-slate-500">{t('noCompletedLiveYet')}</div>
               ) : (
                 <div className="divide-y divide-slate-200">
                   {completedSessions.map((s) => {
@@ -2945,8 +3412,8 @@ export function ParentPortal({
                             {s.batchName} · {s.teacherName} · {s.scheduledDate} {s.scheduledTime} ({s.completedDurationMinutes || s.durationMinutes}m)
                           </div>
                           <div className="font-mono text-[11px] text-slate-500">
-                            Recording: <strong className="uppercase text-slate-800">{recStatus}</strong>
-                            {selectedChild ? ` · Student Attended: ${childJoined ? 'Yes' : 'Not logged'}` : ''}
+                            <strong className="uppercase text-slate-800">{recStatus}</strong>
+                            {selectedChild ? ` · ${childJoined ? '✓' : '—'}` : ''}
                           </div>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
@@ -2957,7 +3424,7 @@ export function ParentPortal({
                               rel="noopener noreferrer"
                               className="px-3.5 py-2 bg-emerald-700 text-white font-semibold rounded-lg hover:bg-emerald-800"
                             >
-                              Watch Cloud Recording
+                              {t('watchCloudRecording')}
                             </a>
                           )}
                           {recFiles
@@ -3001,7 +3468,7 @@ export function ParentPortal({
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50 font-medium cursor-pointer disabled:opacity-50"
                           >
                             <RefreshCw className={`w-3.5 h-3.5 ${recordingSyncId === s.id ? 'animate-spin' : ''}`} />
-                            <span>{recordingSyncId === s.id ? 'Checking...' : 'Check Recording'}</span>
+                            <span>{recordingSyncId === s.id ? t('checkingRecording') : t('checkRecordingBtn')}</span>
                           </button>
                         </div>
                       </div>
@@ -3018,18 +3485,18 @@ export function ParentPortal({
         <div className="space-y-6">
           {renderChildSwitcherBanner()}
           <div className="bg-white border border-slate-200 rounded-xl p-5 flex flex-wrap items-center justify-between gap-3">
-            <h2 className="text-base font-bold text-slate-900">Recorded Lessons Library</h2>
+            <h2 className="text-base font-bold text-slate-900">{t('recordedLessonsLibraryTitle')}</h2>
             <input
               type="text"
               value={videoSearch}
               onChange={(e) => setVideoSearch(e.target.value)}
-              placeholder="Filter by chapter or title..."
+              placeholder={t('filterVideosPlaceholder')}
               className="px-3 py-2 text-xs border border-slate-200 rounded-lg w-64"
             />
           </div>
           {childRecordedLessons.length === 0 ? (
             <div className="bg-white border border-slate-200 rounded-xl p-8 text-xs text-slate-500">
-              No recorded video lessons published for this course yet.
+              {t('noRecordedVideosCourseYet')}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
@@ -3078,25 +3545,25 @@ export function ParentPortal({
 
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
               <div className="bg-white border border-slate-200 rounded-xl p-4">
-                <div className="text-xs text-slate-500">Total Invoiced</div>
+                <div className="text-xs text-slate-500">{t('totalInvoicedLabel')}</div>
                 <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-0.5">
                   ₹{scopedInvoiced.toLocaleString('en-IN')}
                 </div>
               </div>
               <div className="bg-white border border-slate-200 rounded-xl p-4">
-                <div className="text-xs text-slate-500">Total Paid</div>
+                <div className="text-xs text-slate-500">{t('totalPaidLabel')}</div>
                 <div className="text-xl font-bold font-mono tabular-nums text-emerald-700 mt-0.5">
                   ₹{scopedPaid.toLocaleString('en-IN')}
                 </div>
               </div>
               <div className="bg-white border border-slate-200 rounded-xl p-4">
-                <div className="text-xs text-slate-500">Outstanding Due</div>
+                <div className="text-xs text-slate-500">{t('outstandingDueLabel')}</div>
                 <div className="text-xl font-bold font-mono tabular-nums text-amber-700 mt-0.5">
                   ₹{scopedDue.toLocaleString('en-IN')}
                 </div>
               </div>
               <div className="bg-white border border-slate-200 rounded-xl p-4">
-                <div className="text-xs text-slate-500">Pending Invoices</div>
+                <div className="text-xs text-slate-500">{t('pendingInvoicesLabel')}</div>
                 <div className="text-xl font-bold font-mono tabular-nums text-[#1E40AF] mt-0.5">
                   {scopedPendingCount}
                 </div>
@@ -3107,10 +3574,10 @@ export function ParentPortal({
               <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <h2 className="text-base font-bold text-slate-900">
-                    Admission, Monthly, Books &amp; Additional Fee Invoices
+                    {t('feeInvoicesHeading')}
                   </h2>
                   <p className="text-xs text-slate-500">
-                    Pay via Dynamic UPI QR (exact amount locked) or Razorpay Checkout and download official PDF receipts
+                    {t('feeInvoicesDesc')}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -3125,38 +3592,54 @@ export function ParentPortal({
                             : 'bg-white text-slate-700 hover:bg-slate-50'
                         }`}
                       >
-                        Selected Child
+                        {t('selectedChildBtn')}
                       </button>
                       <button
                         type="button"
                         onClick={() => setFeeScopeFilter('all')}
-                        className={`px-3 py-1.5 font-medium cursor-pointer border-l border-slate-200 ${
+                        className={`px-3 py-1.5 font-medium cursor-pointer border-s border-slate-200 ${
                           feeScopeFilter === 'all'
                             ? 'bg-[#1E40AF] text-white'
                             : 'bg-white text-slate-700 hover:bg-slate-50'
                         }`}
                       >
-                        All Children ({feeRecords.length})
+                        {t('allChildrenBtn')} ({feeRecords.length})
                       </button>
                     </div>
                   )}
                   <div className="inline-flex flex-wrap border border-slate-200 rounded-lg overflow-hidden text-xs">
-                    {(['all', 'pending', 'overdue', 'paid', 'verified', 'rejected', 'refunded'] as const).map((statusOpt, idx) => (
-                      <button
-                        key={statusOpt}
-                        type="button"
-                        onClick={() => setFeeStatusFilter(statusOpt)}
-                        className={`px-3 py-1.5 font-medium capitalize cursor-pointer ${
-                          idx > 0 ? 'border-l border-slate-200 ' : ''
-                        }${
-                          feeStatusFilter === statusOpt
-                            ? 'bg-slate-900 text-white'
-                            : 'bg-white text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        {statusOpt}
-                      </button>
-                    ))}
+                    {(['all', 'pending', 'overdue', 'paid', 'verified', 'rejected', 'refunded'] as const).map((statusOpt, idx) => {
+                      const statusLabel =
+                        statusOpt === 'all'
+                          ? t('filterAll')
+                          : statusOpt === 'pending'
+                            ? t('feeStatusPending')
+                            : statusOpt === 'overdue'
+                              ? t('feeStatusOverdue')
+                              : statusOpt === 'paid'
+                                ? t('feeStatusPaid')
+                                : statusOpt === 'verified'
+                                  ? t('feeStatusVerified')
+                                  : statusOpt === 'rejected'
+                                    ? t('feeStatusRejected')
+                                    : t('feeStatusRefunded');
+                      return (
+                        <button
+                          key={statusOpt}
+                          type="button"
+                          onClick={() => setFeeStatusFilter(statusOpt)}
+                          className={`px-3 py-1.5 font-medium cursor-pointer ${
+                            idx > 0 ? 'border-s border-slate-200 ' : ''
+                          }${
+                            feeStatusFilter === statusOpt
+                              ? 'bg-slate-900 text-white'
+                              : 'bg-white text-slate-700 hover:bg-slate-50'
+                          }`}
+                        >
+                          {statusLabel}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -3164,132 +3647,194 @@ export function ParentPortal({
               {displayedFees.length === 0 ? (
                 <div className="p-8 text-xs text-slate-500">
                   {feeRecords.length === 0
-                    ? 'No fee invoices issued for your linked students yet.'
-                    : 'No fee invoices match the selected filter.'}
+                    ? t('noFeeInvoicesIssued')
+                    : t('noMatchingFeeInvoices')}
                 </div>
               ) : (
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs border-collapse">
-                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                      <tr>
-                        <th className="py-3 px-6">Student</th>
-                        <th className="py-3 px-6">Invoice &amp; Course</th>
-                        <th className="py-3 px-6">Charges Breakdown</th>
-                        <th className="py-3 px-6">Due Date</th>
-                        <th className="py-3 px-6 text-right">Total / Balance</th>
-                        <th className="py-3 px-6">Status</th>
-                        <th className="py-3 px-6 text-right">Action</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-200">
-                      {displayedFees.map((fee) => {
-                        const effectiveStatus = computeEffectiveFeeStatus(fee, feeSettings.gracePeriodDays);
-                        const balance = Math.max(0, fee.totalAmountInr - (fee.paidAmountInr || 0));
-                        const settled = isFeeSettledStatus(effectiveStatus);
-                        const statusStyles =
-                          effectiveStatus === 'verified'
-                            ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
-                            : effectiveStatus === 'paid'
-                              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                              : effectiveStatus === 'rejected' || effectiveStatus === 'overdue'
-                                ? 'bg-red-50 text-red-800 border-red-200'
-                                : effectiveStatus === 'refunded'
-                                  ? 'bg-slate-100 text-slate-700 border-slate-300'
-                                  : effectiveStatus === 'payment_initiated' || effectiveStatus === 'partial'
-                                    ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                    : 'bg-blue-50 text-blue-800 border-blue-200';
-                        return (
-                          <tr key={fee.id} className="hover:bg-slate-50/70">
-                            <td className="py-3.5 px-6 font-semibold text-slate-900">
-                              {fee.studentName}
-                            </td>
-                            <td className="py-3.5 px-6">
-                              <div className="font-semibold text-slate-900">
-                                {fee.billingMonth}{' '}
-                                <span className="uppercase text-[11px] font-medium text-slate-500">
-                                  ({fee.feeType})
-                                </span>
+                <>
+                  <div className="lg:hidden divide-y divide-slate-200">
+                    {displayedFees.map((fee) => {
+                      const effectiveStatus = computeEffectiveFeeStatus(fee, feeSettings.gracePeriodDays);
+                      const balance = Math.max(0, fee.totalAmountInr - (fee.paidAmountInr || 0));
+                      const settled = isFeeSettledStatus(effectiveStatus);
+                      return (
+                        <div key={fee.id} className="p-4 space-y-2.5 text-xs">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-bold text-slate-900">{fee.studentName}</div>
+                              <div className="text-slate-700">
+                                {fee.billingMonth} (<span className="uppercase">{fee.feeType}</span>)
                               </div>
                               <div className="text-[11px] text-slate-500">{fee.courseTitle}</div>
-                              {(fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId) && (
-                                <div className="text-[11px] font-mono text-slate-500 mt-0.5">
-                                  Txn: {fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId}
-                                </div>
-                              )}
-                              {(fee.rejectionReason || fee.refundReason) && (
-                                <div className="text-[11px] text-red-700 mt-0.5">
-                                  {fee.rejectionReason || fee.refundReason}
-                                </div>
-                              )}
-                            </td>
-                            <td className="py-3.5 px-6 text-[11px] text-slate-600 font-mono tabular-nums">
-                              <div>Base: ₹{fee.baseAmountInr.toLocaleString('en-IN')}</div>
-                              {(fee.booksFeeInr || 0) > 0 && (
-                                <div>Books: +₹{(fee.booksFeeInr || 0).toLocaleString('en-IN')}</div>
-                              )}
-                              {(fee.additionalFeeInr || 0) > 0 && (
-                                <div>
-                                  {fee.additionalFeeLabel || 'Addl'}: +₹{(fee.additionalFeeInr || 0).toLocaleString('en-IN')}
-                                </div>
-                              )}
-                              {(fee.discountInr || 0) > 0 && (
-                                <div className="text-emerald-700">
-                                  Disc: -₹{fee.discountInr.toLocaleString('en-IN')}
-                                </div>
-                              )}
-                              {(fee.lateFeeInr || 0) > 0 && (
-                                <div className="text-amber-700">
-                                  Late: +₹{fee.lateFeeInr.toLocaleString('en-IN')}
-                                </div>
-                              )}
-                            </td>
-                            <td className="py-3.5 px-6 font-mono text-slate-700">{fee.dueDate}</td>
-                            <td className="py-3.5 px-6 text-right font-mono tabular-nums">
-                              <div className="font-bold text-slate-900">
+                              <div className="text-[11px] font-mono text-slate-500">{t('dueLabel')} {fee.dueDate}</div>
+                            </div>
+                            <div className="text-end shrink-0">
+                              <div className="font-mono font-bold text-slate-900">
                                 ₹{fee.totalAmountInr.toLocaleString('en-IN')}
                               </div>
-                              <div className="text-[11px] text-slate-500">
-                                {settled
-                                  ? `Paid: ₹${(fee.paidAmountInr || 0).toLocaleString('en-IN')}`
-                                  : effectiveStatus === 'refunded'
-                                    ? 'Refunded'
-                                    : `Due: ₹${balance.toLocaleString('en-IN')}`}
+                              <div className="text-[11px] font-mono text-slate-500">
+                                {settled ? t('feeStatusPaid') : `${t('dueLabel')} ₹${balance.toLocaleString('en-IN')}`}
                               </div>
-                            </td>
-                            <td className="py-3.5 px-6">
-                              <span
-                                className={`inline-block px-2 py-0.5 text-[11px] font-semibold uppercase border rounded-md ${statusStyles}`}
-                              >
+                              <span className="inline-block mt-1 px-2 py-0.5 text-[10px] font-semibold uppercase border rounded bg-slate-50 border-slate-200 text-slate-800">
                                 {getFeeStatusLabel(effectiveStatus)}
                               </span>
-                            </td>
-                            <td className="py-3.5 px-6 text-right space-x-2 whitespace-nowrap">
-                              {!settled && effectiveStatus !== 'refunded' && balance > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => setPayingFee(fee)}
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#1E40AF] hover:bg-[#1D4ED8] text-white rounded-lg cursor-pointer"
+                            </div>
+                          </div>
+                          {(fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId) && (
+                            <div className="text-[11px] font-mono text-slate-500 break-all">
+                              Txn: {fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId}
+                            </div>
+                          )}
+                          <div className="flex flex-wrap gap-2 pt-1">
+                            {!settled && effectiveStatus !== 'refunded' && balance > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setPayingFee(fee)}
+                                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium bg-[#1E40AF] hover:bg-[#1D4ED8] text-white rounded-lg cursor-pointer"
+                              >
+                                <QrCode className="w-3.5 h-3.5" />
+                                <span>{effectiveStatus === 'rejected' ? t('retryPaymentBtn') : t('payQrBtn')}</span>
+                              </button>
+                            )}
+                            {(fee.paidAmountInr || 0) > 0 && effectiveStatus !== 'rejected' && (
+                              <button
+                                type="button"
+                                onClick={() => setPrintableDoc({ type: 'receipt', fee })}
+                                className="flex-1 px-3 py-2 text-xs font-medium border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                              >
+                                {t('downloadReceiptPdf')}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="hidden lg:block overflow-x-auto">
+                    <table className="w-full text-start text-xs border-collapse">
+                      <thead className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                        <tr>
+                          <th className="py-3 px-6">{t('studentCol')}</th>
+                          <th className="py-3 px-6">{t('invoiceCourseCol')}</th>
+                          <th className="py-3 px-6">{t('chargesBreakdownCol')}</th>
+                          <th className="py-3 px-6">{t('dueDateCol')}</th>
+                          <th className="py-3 px-6 text-end">{t('totalBalanceCol')}</th>
+                          <th className="py-3 px-6">{t('status')}</th>
+                          <th className="py-3 px-6 text-end">{t('actionCol')}</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-200">
+                        {displayedFees.map((fee) => {
+                          const effectiveStatus = computeEffectiveFeeStatus(fee, feeSettings.gracePeriodDays);
+                          const balance = Math.max(0, fee.totalAmountInr - (fee.paidAmountInr || 0));
+                          const settled = isFeeSettledStatus(effectiveStatus);
+                          const statusStyles =
+                            effectiveStatus === 'verified'
+                              ? 'bg-emerald-100 text-emerald-900 border-emerald-300'
+                              : effectiveStatus === 'paid'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : effectiveStatus === 'rejected' || effectiveStatus === 'overdue'
+                                  ? 'bg-red-50 text-red-800 border-red-200'
+                                  : effectiveStatus === 'refunded'
+                                    ? 'bg-slate-100 text-slate-700 border-slate-300'
+                                    : effectiveStatus === 'payment_initiated' || effectiveStatus === 'partial'
+                                      ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                      : 'bg-blue-50 text-blue-800 border-blue-200';
+                          return (
+                            <tr key={fee.id} className="hover:bg-slate-50/70">
+                              <td className="py-3.5 px-6 font-semibold text-slate-900">
+                                {fee.studentName}
+                              </td>
+                              <td className="py-3.5 px-6">
+                                <div className="font-semibold text-slate-900">
+                                  {fee.billingMonth}{' '}
+                                  <span className="uppercase text-[11px] font-medium text-slate-500">
+                                    ({fee.feeType})
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-slate-500">{fee.courseTitle}</div>
+                                {(fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId) && (
+                                  <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                                    Txn: {fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId}
+                                  </div>
+                                )}
+                                {(fee.rejectionReason || fee.refundReason) && (
+                                  <div className="text-[11px] text-red-700 mt-0.5">
+                                    {fee.rejectionReason || fee.refundReason}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3.5 px-6 text-[11px] text-slate-600 font-mono tabular-nums">
+                                <div>Base: ₹{fee.baseAmountInr.toLocaleString('en-IN')}</div>
+                                {(fee.booksFeeInr || 0) > 0 && (
+                                  <div>Books: +₹{(fee.booksFeeInr || 0).toLocaleString('en-IN')}</div>
+                                )}
+                                {(fee.additionalFeeInr || 0) > 0 && (
+                                  <div>
+                                    {fee.additionalFeeLabel || 'Addl'}: +₹{(fee.additionalFeeInr || 0).toLocaleString('en-IN')}
+                                  </div>
+                                )}
+                                {(fee.discountInr || 0) > 0 && (
+                                  <div className="text-emerald-700">
+                                    Disc: -₹{fee.discountInr.toLocaleString('en-IN')}
+                                  </div>
+                                )}
+                                {(fee.lateFeeInr || 0) > 0 && (
+                                  <div className="text-amber-700">
+                                    Late: +₹{fee.lateFeeInr.toLocaleString('en-IN')}
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3.5 px-6 font-mono text-slate-700">{fee.dueDate}</td>
+                              <td className="py-3.5 px-6 text-end font-mono tabular-nums">
+                                <div className="font-bold text-slate-900">
+                                  ₹{fee.totalAmountInr.toLocaleString('en-IN')}
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  {settled
+                                    ? `${t('feeStatusPaid')}: ₹${(fee.paidAmountInr || 0).toLocaleString('en-IN')}`
+                                    : effectiveStatus === 'refunded'
+                                      ? t('feeStatusRefunded')
+                                      : `${t('dueLabel')} ₹${balance.toLocaleString('en-IN')}`}
+                                </div>
+                              </td>
+                              <td className="py-3.5 px-6">
+                                <span
+                                  className={`inline-block px-2 py-0.5 text-[11px] font-semibold uppercase border rounded-md ${statusStyles}`}
                                 >
-                                  <QrCode className="w-3.5 h-3.5" />
-                                  <span>{effectiveStatus === 'rejected' ? 'Retry Payment' : 'Pay / QR'}</span>
-                                </button>
-                              )}
-                              {(fee.paidAmountInr || 0) > 0 && effectiveStatus !== 'rejected' && (
-                                <button
-                                  type="button"
-                                  onClick={() => setPrintableDoc({ type: 'receipt', fee })}
-                                  className="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
-                                >
-                                  Receipt PDF
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                                  {getFeeStatusLabel(effectiveStatus)}
+                                </span>
+                              </td>
+                              <td className="py-3.5 px-6 text-end whitespace-nowrap">
+                                <div className="inline-flex items-center gap-2">
+                                  {!settled && effectiveStatus !== 'refunded' && balance > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPayingFee(fee)}
+                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-[#1E40AF] hover:bg-[#1D4ED8] text-white rounded-lg cursor-pointer"
+                                    >
+                                      <QrCode className="w-3.5 h-3.5" />
+                                      <span>{effectiveStatus === 'rejected' ? t('retryPaymentBtn') : t('payQrBtn')}</span>
+                                    </button>
+                                  )}
+                                  {(fee.paidAmountInr || 0) > 0 && effectiveStatus !== 'rejected' && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setPrintableDoc({ type: 'receipt', fee })}
+                                      className="px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                                    >
+                                      {t('downloadReceiptPdf')}
+                                    </button>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               )}
             </div>
           </div>
@@ -3300,9 +3845,9 @@ export function ParentPortal({
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between">
             <div>
-              <h2 className="text-base font-bold text-slate-900">Completed Payment History</h2>
+              <h2 className="text-base font-bold text-slate-900">{t('completedPaymentHistoryTitle')}</h2>
               <p className="text-xs text-slate-500">
-                Verified online UPI QR / Razorpay transactions and Academy Office receipts
+                {t('completedPaymentHistoryDesc')}
               </p>
             </div>
             <button
@@ -3330,73 +3875,115 @@ export function ParentPortal({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Export CSV</span>
+              <span>{t('exportCsvBtn')}</span>
             </button>
           </div>
           {feeRecords.filter((f) => (f.paidAmountInr || 0) > 0).length === 0 ? (
-            <div className="p-8 text-xs text-slate-500">No payments completed yet.</div>
+            <div className="p-8 text-xs text-slate-500">{t('noPaymentsCompletedYet')}</div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
-                  <tr>
-                    <th className="py-3 px-6">Receipt #</th>
-                    <th className="py-3 px-6">Student</th>
-                    <th className="py-3 px-6">Billing Period</th>
-                    <th className="py-3 px-6">Payment Date</th>
-                    <th className="py-3 px-6">Method &amp; Txn ID</th>
-                    <th className="py-3 px-6 text-right">Amount Paid</th>
-                    <th className="py-3 px-6 text-right">Receipt</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200">
-                  {feeRecords
-                    .filter((f) => (f.paidAmountInr || 0) > 0)
-                    .map((fee) => {
-                      const paidMs = getDocTimestampMs(fee.paidAt || fee.verifiedAt || fee.updatedAt);
-                      const paidDateStr = paidMs ? new Date(paidMs).toLocaleDateString('en-IN') : fee.dueDate;
-                      const txnId = fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId || '';
-                      return (
-                        <tr key={fee.id} className="hover:bg-slate-50/70">
-                          <td className="py-3 px-6 font-mono font-semibold text-slate-900">
-                            {fee.receiptNumber || fee.id}
-                          </td>
-                          <td className="py-3 px-6 font-semibold">{fee.studentName}</td>
-                          <td className="py-3 px-6">
-                            <div>
-                              {fee.billingMonth}{' '}
-                              <span className="uppercase text-[10px] text-slate-500">({fee.feeType})</span>
+            <>
+              <div className="lg:hidden divide-y divide-slate-200">
+                {feeRecords
+                  .filter((f) => (f.paidAmountInr || 0) > 0)
+                  .map((fee) => {
+                    const paidMs = getDocTimestampMs(fee.paidAt || fee.verifiedAt || fee.updatedAt);
+                    const paidDateStr = paidMs ? new Date(paidMs).toLocaleDateString('en-IN') : fee.dueDate;
+                    const txnId = fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId || '';
+                    return (
+                      <div key={fee.id} className="p-4 space-y-2 text-xs">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="font-mono font-semibold text-slate-900 break-all">
+                              {fee.receiptNumber || fee.id}
                             </div>
-                            <div className="text-[11px] text-slate-500">{fee.courseTitle}</div>
-                          </td>
-                          <td className="py-3 px-6 font-mono text-slate-700">{paidDateStr}</td>
-                          <td className="py-3 px-6">
-                            <div className="uppercase font-medium text-slate-800">
-                              {fee.paymentMethod || 'razorpay'}{' '}
-                              · {getFeeStatusLabel(fee.status)}
+                            <div className="font-bold text-slate-800">{fee.studentName}</div>
+                            <div className="text-slate-600">
+                              {fee.billingMonth} ({fee.feeType}) · {paidDateStr}
                             </div>
-                            {txnId && (
-                              <div className="font-mono text-[11px] text-slate-500">{txnId}</div>
-                            )}
-                          </td>
-                          <td className="py-3 px-6 text-right font-mono font-bold tabular-nums text-emerald-700">
-                            ₹{fee.paidAmountInr.toLocaleString('en-IN')}
-                          </td>
-                          <td className="py-3 px-6 text-right">
-                            <button
-                              type="button"
-                              onClick={() => setPrintableDoc({ type: 'receipt', fee })}
-                              className="px-3 py-1.5 text-xs font-medium bg-[#1E40AF] hover:bg-[#1D4ED8] text-white rounded-lg cursor-pointer"
-                            >
-                              Download PDF
-                            </button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                </tbody>
-              </table>
-            </div>
+                          </div>
+                          <div className="text-end shrink-0">
+                            <div className="font-mono font-bold text-emerald-700">
+                              ₹{fee.paidAmountInr.toLocaleString('en-IN')}
+                            </div>
+                            <div className="text-[10px] uppercase font-medium text-slate-600">
+                              {getFeeStatusLabel(fee.status)}
+                            </div>
+                          </div>
+                        </div>
+                        {txnId && <div className="font-mono text-[11px] text-slate-500 break-all">{txnId}</div>}
+                        <button
+                          type="button"
+                          onClick={() => setPrintableDoc({ type: 'receipt', fee })}
+                          className="w-full px-3 py-2 text-xs font-medium bg-[#1E40AF] hover:bg-[#1D4ED8] text-white rounded-lg cursor-pointer"
+                        >
+                          {t('downloadPdf')}
+                        </button>
+                      </div>
+                    );
+                  })}
+              </div>
+              <div className="hidden lg:block overflow-x-auto">
+                <table className="w-full text-start text-xs border-collapse">
+                  <thead className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                      <th className="py-3 px-6">{t('receiptNumCol')}</th>
+                      <th className="py-3 px-6">{t('studentCol')}</th>
+                      <th className="py-3 px-6">{t('billingPeriodCol')}</th>
+                      <th className="py-3 px-6">{t('paymentDateCol')}</th>
+                      <th className="py-3 px-6">{t('methodTxnCol')}</th>
+                      <th className="py-3 px-6 text-end">{t('amountPaidCol')}</th>
+                      <th className="py-3 px-6 text-end">{t('receiptCol')}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200">
+                    {feeRecords
+                      .filter((f) => (f.paidAmountInr || 0) > 0)
+                      .map((fee) => {
+                        const paidMs = getDocTimestampMs(fee.paidAt || fee.verifiedAt || fee.updatedAt);
+                        const paidDateStr = paidMs ? new Date(paidMs).toLocaleDateString('en-IN') : fee.dueDate;
+                        const txnId = fee.transactionId || fee.upiTransactionRef || fee.razorpayPaymentId || '';
+                        return (
+                          <tr key={fee.id} className="hover:bg-slate-50/70">
+                            <td className="py-3 px-6 font-mono font-semibold text-slate-900">
+                              {fee.receiptNumber || fee.id}
+                            </td>
+                            <td className="py-3 px-6 font-semibold">{fee.studentName}</td>
+                            <td className="py-3 px-6">
+                              <div>
+                                {fee.billingMonth}{' '}
+                                <span className="uppercase text-[10px] text-slate-500">({fee.feeType})</span>
+                              </div>
+                              <div className="text-[11px] text-slate-500">{fee.courseTitle}</div>
+                            </td>
+                            <td className="py-3 px-6 font-mono text-slate-700">{paidDateStr}</td>
+                            <td className="py-3 px-6">
+                              <div className="uppercase font-medium text-slate-800">
+                                {fee.paymentMethod || 'razorpay'}{' '}
+                                · {getFeeStatusLabel(fee.status)}
+                              </div>
+                              {txnId && (
+                                <div className="font-mono text-[11px] text-slate-500">{txnId}</div>
+                              )}
+                            </td>
+                            <td className="py-3 px-6 text-end font-mono font-bold tabular-nums text-emerald-700">
+                              ₹{fee.paidAmountInr.toLocaleString('en-IN')}
+                            </td>
+                            <td className="py-3 px-6 text-end">
+                              <button
+                                type="button"
+                                onClick={() => setPrintableDoc({ type: 'receipt', fee })}
+                                className="px-3 py-1.5 text-xs font-medium bg-[#1E40AF] hover:bg-[#1D4ED8] text-white rounded-lg cursor-pointer"
+                              >
+                                {t('downloadPdf')}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
       )}
@@ -3409,7 +3996,7 @@ export function ParentPortal({
           />
           {announcements.length > 0 && (
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
-              <h3 className="text-sm font-bold text-slate-900">Academy Announcements</h3>
+              <h3 className="text-sm font-bold text-slate-900">{t('recentAnnouncements')}</h3>
               {announcements.map((a) => (
                 <div key={a.id} className="p-4 bg-slate-50 border border-slate-200 rounded-lg text-xs">
                   <div className="font-bold text-slate-900">{a.title}</div>
@@ -3422,22 +4009,34 @@ export function ParentPortal({
       )}
 
       {activeTab === 'contact-teacher' && (() => {
-        const ptThreads = tickets.filter((t) => t.category === 'parent_teacher_message');
+        const ptThreads = tickets.filter((tk) => tk.category === 'parent_teacher_message');
         const activeTeacherOpt =
-          childTeachers.find((t) => t.uid === msgRecipientUid) || childTeachers[0] || null;
+          childTeachers.find((tch) => tch.uid === msgRecipientUid) || childTeachers[0] || null;
 
         return (
           <div className="space-y-6">
             {renderChildSwitcherBanner()}
 
             {policy.allowParentMessagingTeachers ? (
-              <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-xs">
+              <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4 text-xs">
                 <div>
-                  <h2 className="text-base font-bold text-slate-900">Message Child&apos;s Ustadh / Ustadha</h2>
+                  <h2 className="text-base font-bold text-slate-900">{t('messageTeacherHeading')}</h2>
                   <p className="text-slate-500 mt-0.5">
-                    Send an inquiry, absence notice, or progress question directly to your child&apos;s assigned teacher.
+                    {t('messageTeacherSubheading')}
                   </p>
                 </div>
+
+                {selectedChildDeactivated && (
+                  <div className="p-3.5 bg-red-50 border-2 border-red-300 rounded-xl flex items-start gap-2.5 text-red-900">
+                    <Lock className="w-4 h-4 text-red-700 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-bold">{t('messagingDisabledLocked')}</div>
+                      <p className="text-red-800 mt-0.5 leading-relaxed">
+                        {t('accountDeactivatedDesc')}
+                      </p>
+                    </div>
+                  </div>
+                )}
 
                 {msgError && (
                   <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-red-800">{msgError}</div>
@@ -3451,29 +4050,35 @@ export function ParentPortal({
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
+                    if (selectedChildDeactivated) {
+                      setMsgError(t('messagingDisabledLocked'));
+                      return;
+                    }
                     setMsgError('');
                     setMsgFeedback('');
                     const recipient = activeTeacherOpt;
                     if (!recipient) {
-                      setMsgError('No teacher assigned to this child yet. Please use Academy Support instead.');
+                      setMsgError(t('noTeacherAssignedYet'));
                       return;
                     }
                     setSendingTeacherMsg(true);
                     try {
-                      await sendTeacherParentMessage({
+                      await sendSupportMessageWithAttachment({
                         sender: parent,
                         recipientUid: recipient.uid,
                         recipientName: recipient.name,
                         studentUid: selectedChild?.uid,
                         studentName: selectedChild?.displayName,
-                        batchId: childBatches[0]?.id,
                         subject: msgSubject.trim(),
+                        category: 'parent_teacher_message',
                         messageType: msgType,
                         message: msgBody.trim(),
+                        attachmentFile: msgAttachmentFile,
                       });
                       setMsgSubject('');
                       setMsgBody('');
-                      setMsgFeedback(`Message sent to ${recipient.name}.`);
+                      setMsgAttachmentFile(null);
+                      setMsgFeedback(`${t('messageSentSuccess')} (${recipient.name})`);
                     } catch (err) {
                       setMsgError(err instanceof Error ? err.message : 'Unable to send message.');
                     } finally {
@@ -3483,140 +4088,191 @@ export function ParentPortal({
                   className="grid grid-cols-1 md:grid-cols-2 gap-3"
                 >
                   <div>
-                    <label className="block font-medium text-slate-700 mb-1">Teacher Recipient</label>
+                    <label className="block font-medium text-slate-700 mb-1">{t('teacherRecipientLabel')}</label>
                     <select
                       value={activeTeacherOpt?.uid || ''}
+                      disabled={selectedChildDeactivated}
                       onChange={(e) => setMsgRecipientUid(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100 disabled:opacity-60"
                     >
                       {childTeachers.length === 0 ? (
-                        <option value="">No Teacher Assigned Yet</option>
+                        <option value="">{t('noTeacherAssignedYet')}</option>
                       ) : (
-                        childTeachers.map((t) => (
-                          <option key={t.uid} value={t.uid}>{t.name}</option>
+                        childTeachers.map((tch) => (
+                          <option key={tch.uid} value={tch.uid}>{tch.name}</option>
                         ))
                       )}
                     </select>
                   </div>
                   <div>
-                    <label className="block font-medium text-slate-700 mb-1">Message Category</label>
+                    <label className="block font-medium text-slate-700 mb-1">{t('messageCategoryLabel')}</label>
                     <select
                       value={msgType}
+                      disabled={selectedChildDeactivated}
                       onChange={(e) => setMsgType(e.target.value as ParentTeacherMessageType)}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white disabled:bg-slate-100 disabled:opacity-60"
                     >
-                      <option value="general">General Inquiry</option>
-                      <option value="absence_notice">Absence Notice</option>
-                      <option value="progress_update">Learning / Sabak Progress</option>
-                      <option value="schedule_note">Class Timing / Schedule</option>
+                      <option value="general">{t('catGeneralInquiry')}</option>
+                      <option value="absence_notice">{t('catAbsenceNotice')}</option>
+                      <option value="progress_report">{t('catLearningProgress')}</option>
                     </select>
                   </div>
                   <div className="md:col-span-2">
-                    <label className="block font-medium text-slate-700 mb-1">Subject</label>
+                    <label className="block font-medium text-slate-700 mb-1">{t('subjectFieldLabel')}</label>
                     <input
                       type="text"
                       required
-                      placeholder="e.g., Question regarding Tajweed homework or upcoming absence"
+                      disabled={selectedChildDeactivated}
+                      placeholder={t('writeSubjectPlaceholder')}
                       value={msgSubject}
                       onChange={(e) => setMsgSubject(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg disabled:bg-slate-100 disabled:opacity-60"
                     />
                   </div>
                   <div className="md:col-span-2">
-                    <label className="block font-medium text-slate-700 mb-1">Message</label>
+                    <label className="block font-medium text-slate-700 mb-1">{t('messageFieldLabel')}</label>
                     <textarea
                       rows={3}
                       required
-                      placeholder="Write your note for the Ustadh/Ustadha..."
+                      disabled={selectedChildDeactivated}
+                      placeholder={t('writeTeacherNotePlaceholder')}
                       value={msgBody}
                       onChange={(e) => setMsgBody(e.target.value)}
-                      className="w-full px-3 py-2 border border-slate-200 rounded-lg"
+                      className="w-full px-3 py-2 border border-slate-200 rounded-lg disabled:bg-slate-100 disabled:opacity-60"
                     />
                   </div>
-                  <div className="md:col-span-2">
+                  <div className="md:col-span-2 flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-200 rounded-lg bg-slate-50 hover:bg-slate-100 cursor-pointer text-slate-700">
+                      <Paperclip className="w-3.5 h-3.5" />
+                      <span>{msgAttachmentFile ? msgAttachmentFile.name : t('attachFile')}</span>
+                      <input
+                        type="file"
+                        disabled={selectedChildDeactivated}
+                        onChange={(e) => setMsgAttachmentFile(e.target.files?.[0] || null)}
+                        className="sr-only"
+                      />
+                    </label>
                     <button
                       type="submit"
-                      disabled={sendingTeacherMsg || childTeachers.length === 0}
-                      className="px-5 py-2.5 font-semibold bg-[#1E40AF] text-white rounded-lg hover:bg-[#1D4ED8] disabled:opacity-50 cursor-pointer"
+                      disabled={selectedChildDeactivated || sendingTeacherMsg || childTeachers.length === 0}
+                      className="inline-flex items-center gap-1.5 px-5 py-2.5 font-semibold bg-[#1E40AF] text-white rounded-lg hover:bg-[#1D4ED8] disabled:bg-slate-400 disabled:opacity-70 cursor-pointer disabled:cursor-not-allowed"
                     >
-                      {sendingTeacherMsg ? 'Sending...' : 'Send Message to Teacher'}
+                      {selectedChildDeactivated && <Lock className="w-3.5 h-3.5" />}
+                      <span>
+                        {selectedChildDeactivated
+                          ? t('messagingLockedBtn')
+                          : sendingTeacherMsg
+                            ? t('sending')
+                            : t('sendMessageToTeacherBtn')}
+                      </span>
                     </button>
                   </div>
                 </form>
               </div>
             ) : (
               <div className="bg-white border border-amber-200 rounded-xl p-6 text-xs text-amber-900">
-                Direct parent-to-teacher messaging is currently restricted by Academy Safeguarding Policy.
-                Please use the Academy Support tab to reach the Academic Office.
+                {t('messagingRestrictedPolicy')}
               </div>
             )}
 
             <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
               <div className="px-6 py-4 border-b border-slate-200">
                 <h3 className="text-sm font-bold text-slate-900">
-                  Teacher ↔ Parent Conversation Threads ({ptThreads.length})
+                  {t('conversationThreadsTitle')} ({ptThreads.length})
                 </h3>
                 <p className="text-xs text-slate-500">
-                  Real-time updates initiated by teachers and replies between home and classroom
+                  {t('conversationsDesc')}
                 </p>
               </div>
               {ptThreads.length === 0 ? (
-                <div className="p-8 text-xs text-slate-500">No teacher-parent conversations yet.</div>
+                <div className="p-8 text-xs text-slate-500">{t('noConversationsYet')}</div>
               ) : (
                 <div className="divide-y divide-slate-200">
-                  {ptThreads.map((t) => (
-                    <div key={t.id} className="p-5 space-y-3 text-xs">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div>
-                          <div className="font-bold text-slate-900 text-sm">{t.subject}</div>
-                          <div className="text-slate-500">
-                            From: <strong>{t.senderName}</strong> ({t.senderRole.replace(/_/g, ' ')})
-                            {t.recipientName ? ` → ${t.recipientName}` : ''}
-                            {t.studentName ? ` · Student: ${t.studentName}` : ''}
-                            {t.messageType ? ` · ${t.messageType.replace(/_/g, ' ')}` : ''}
+                  {ptThreads.map((thread) => {
+                    const threadChild = thread.studentUid
+                      ? childrenList.find((c) => c.uid === thread.studentUid) || null
+                      : selectedChild;
+                    const threadLocked = Boolean(
+                      (threadChild && isChildDeactivatedByAdmin(threadChild, null)) ||
+                        (selectedChildDeactivated && (!thread.studentUid || thread.studentUid === selectedChild?.uid))
+                    );
+                    return (
+                      <div key={thread.id} className="p-5 space-y-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <div className="font-bold text-slate-900 text-sm">{thread.subject}</div>
+                            <div className="text-slate-500">
+                              {t('fromLabel')} <strong>{thread.senderName}</strong> ({thread.senderRole.replace(/_/g, ' ')})
+                              {thread.recipientName ? ` → ${thread.recipientName}` : ''}
+                              {thread.studentName ? ` · ${t('studentCol')}: ${thread.studentName}` : ''}
+                              {thread.messageType ? ` · ${thread.messageType.replace(/_/g, ' ')}` : ''}
+                            </div>
                           </div>
+                          <span className="font-mono uppercase font-semibold text-[#1E40AF]">{thread.status}</span>
                         </div>
-                        <span className="font-mono uppercase font-semibold text-[#1E40AF]">{t.status}</span>
+                        <p className="text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3">
+                          {thread.message}
+                        </p>
+                        {thread.attachmentUrl && (
+                          <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 px-3 py-2 rounded-lg">
+                            <Paperclip className="w-3.5 h-3.5 text-[#1E40AF]" />
+                            <a
+                              href={thread.attachmentUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="font-semibold text-[#1E40AF] hover:underline"
+                            >
+                              {thread.attachmentName || t('viewAttachment')}
+                            </a>
+                          </div>
+                        )}
+                        {thread.replyText && (
+                          <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-emerald-950">
+                            <strong>{t('reply')}:</strong> {thread.replyText}
+                          </div>
+                        )}
+                        {thread.senderUid !== parent.uid && !thread.replyText && (
+                          threadLocked ? (
+                            <div className="flex items-center gap-2 p-2.5 bg-red-50 border border-red-200 rounded-lg text-red-800 text-[11px] font-medium">
+                              <Lock className="w-3.5 h-3.5 shrink-0" />
+                              <span>{t('repliesDisabledDeactivated')}</span>
+                            </div>
+                          ) : (
+                            <div className="flex flex-wrap gap-2">
+                              <input
+                                type="text"
+                                placeholder={t('writeReplyPlaceholder')}
+                                value={replyMap[thread.id] || ''}
+                                onChange={(e) => setReplyMap((prev) => ({ ...prev, [thread.id]: e.target.value }))}
+                                className="w-full sm:flex-1 sm:min-w-[200px] px-3 py-2 border border-slate-200 rounded-lg"
+                              />
+                              <button
+                                type="button"
+                                disabled={replyBusyId === thread.id}
+                                onClick={async () => {
+                                  const txt = (replyMap[thread.id] || '').trim();
+                                  if (!txt) return;
+                                  setReplyBusyId(thread.id);
+                                  setMsgError('');
+                                  try {
+                                    await replySupportThread({ ticket: thread, replier: parent, replyText: txt });
+                                    setReplyMap((prev) => ({ ...prev, [thread.id]: '' }));
+                                  } catch (err) {
+                                    setMsgError(err instanceof Error ? err.message : 'Unable to send reply.');
+                                  } finally {
+                                    setReplyBusyId(null);
+                                  }
+                                }}
+                                className="px-4 py-2 bg-[#1E40AF] text-white font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+                              >
+                                {t('reply')}
+                              </button>
+                            </div>
+                          )
+                        )}
                       </div>
-                      <p className="text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-3">
-                        {t.message}
-                      </p>
-                      {t.replyText && (
-                        <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-emerald-950">
-                          <strong>Reply:</strong> {t.replyText}
-                        </div>
-                      )}
-                      {t.senderUid !== parent.uid && !t.replyText && (
-                        <div className="flex gap-2">
-                          <input
-                            type="text"
-                            placeholder="Write reply to teacher..."
-                            value={replyMap[t.id] || ''}
-                            onChange={(e) => setReplyMap((prev) => ({ ...prev, [t.id]: e.target.value }))}
-                            className="flex-1 px-3 py-2 border border-slate-200 rounded-lg"
-                          />
-                          <button
-                            type="button"
-                            disabled={replyBusyId === t.id}
-                            onClick={async () => {
-                              const txt = (replyMap[t.id] || '').trim();
-                              if (!txt) return;
-                              setReplyBusyId(t.id);
-                              try {
-                                await replySupportThread({ ticket: t, replier: parent, replyText: txt });
-                                setReplyMap((prev) => ({ ...prev, [t.id]: '' }));
-                              } finally {
-                                setReplyBusyId(null);
-                              }
-                            }}
-                            className="px-4 py-2 bg-[#1E40AF] text-white font-semibold rounded-lg cursor-pointer disabled:opacity-50"
-                          >
-                            Reply
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -3626,9 +4282,9 @@ export function ParentPortal({
 
       {activeTab === 'support' && (
         <SupportDeskPanel
-          title="Academy Administration Support"
+          title={t('academySupportTitle')}
           defaultCategory="support"
-          tickets={tickets.filter((t) => t.category === 'support')}
+          tickets={tickets.filter((tk) => tk.category === 'support')}
           onSubmitTicket={handleSubmitTicket}
         />
       )}
@@ -3672,14 +4328,14 @@ export function ParentPortal({
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h2 className="text-base font-bold text-slate-900">Islamic Books &amp; Curriculum Library</h2>
-              <p className="text-xs text-slate-500">Read and print Qaida, Tajweed, Hadith, Duas, and Namaz study materials with your child</p>
+              <h2 className="text-base font-bold text-slate-900">{t('libraryTitle')}</h2>
+              <p className="text-xs text-slate-500">{t('librarySubheading')}</p>
             </div>
             <input
               type="search"
               value={libSearch}
               onChange={(e) => setLibSearch(e.target.value)}
-              placeholder="Search books..."
+              placeholder={t('searchBooksPlaceholder')}
               className="w-60 px-3 py-2 text-xs border border-slate-200 rounded-lg"
             />
           </div>
@@ -3705,7 +4361,7 @@ export function ParentPortal({
                       className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#1E40AF] text-white rounded-lg cursor-pointer font-medium"
                     >
                       <BookOpen className="w-3.5 h-3.5" />
-                      <span>Read / Print PDF</span>
+                      <span>{t('readPrintPdf')}</span>
                     </button>
                     {isSafeAcademyUrl(res.fileUrl) && (
                       <a
@@ -3715,7 +4371,7 @@ export function ParentPortal({
                         className="inline-flex items-center gap-1 px-3 py-1.5 border border-slate-200 rounded-lg hover:bg-slate-50"
                       >
                         <Download className="w-3.5 h-3.5" />
-                        <span>Download PDF</span>
+                        <span>{t('downloadPdf')}</span>
                       </a>
                     )}
                   </div>
@@ -3726,7 +4382,11 @@ export function ParentPortal({
       )}
 
       {printableDoc && (
-        <PrintableDocumentModal doc={printableDoc} onClose={() => setPrintableDoc(null)} />
+        <PrintableDocumentModal
+          doc={printableDoc}
+          branding={academyBranding}
+          onClose={() => setPrintableDoc(null)}
+        />
       )}
       {readingBook && (
         <BookReaderModal book={readingBook} onClose={() => setReadingBook(null)} />

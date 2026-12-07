@@ -1,6 +1,7 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import { User } from 'firebase/auth';
-import { Bell, CheckCircle2, KeyRound, Mail, MessageSquare, ShieldCheck } from 'lucide-react';
+import { Bell, CheckCircle2, Globe, KeyRound, Mail, MessageSquare, ShieldCheck } from 'lucide-react';
+import { LanguageSwitcherCompact, useLanguage } from '../i18n/LanguageContext';
 import {
   changeCurrentUserPassword,
   markAllNotificationsRead,
@@ -10,11 +11,13 @@ import {
   uploadAcademyFile,
 } from '../services/madrasaService';
 import {
+  APP_LANGUAGE_OPTIONS,
   LoginActivityEntry,
   MadrasaNotification,
   MadrasaUser,
   ROLE_LABELS,
   SupportMessage,
+  normalizeAppLanguageCode,
 } from '../types/madrasa';
 
 export function ProfileSettingsPanel({
@@ -28,12 +31,16 @@ export function ProfileSettingsPanel({
   loginActivity: LoginActivityEntry[];
   mode: 'profile' | 'settings';
 }) {
+  const { language, setLanguage, t } = useLanguage();
   const [displayName, setDisplayName] = useState(userProfile.displayName);
   const [arabicName, setArabicName] = useState(userProfile.arabicName || '');
   const [phone, setPhone] = useState(userProfile.phone || '');
   const [whatsapp, setWhatsapp] = useState(userProfile.whatsapp || '');
   const [address, setAddress] = useState(userProfile.address || '');
-  const [preferredLanguage, setPreferredLanguage] = useState(userProfile.preferredLanguage || 'English');
+  const [preferredLanguage, setPreferredLanguage] = useState(
+    userProfile.preferredLanguage || APP_LANGUAGE_OPTIONS.find((o) => o.code === language)?.englishLabel || 'English'
+  );
+  const [langSavedToast, setLangSavedToast] = useState('');
   const [saving, setSaving] = useState(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const [statusMsg, setStatusMsg] = useState('');
@@ -41,6 +48,13 @@ export function ProfileSettingsPanel({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [pwMsg, setPwMsg] = useState('');
+
+  useEffect(() => {
+    const matched = APP_LANGUAGE_OPTIONS.find((o) => o.code === language);
+    if (matched) {
+      setPreferredLanguage(matched.englishLabel);
+    }
+  }, [language]);
 
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
@@ -55,7 +69,9 @@ export function ProfileSettingsPanel({
         address,
         preferredLanguage,
       });
-      setStatusMsg('Profile saved to Cloud Firestore.');
+      const langCode = normalizeAppLanguageCode(preferredLanguage);
+      await setLanguage(langCode);
+      setStatusMsg(t('profileSavedMsg'));
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Unable to save profile.');
     } finally {
@@ -69,7 +85,7 @@ export function ProfileSettingsPanel({
     try {
       const uploaded = await uploadAcademyFile(`avatars/${userProfile.uid}`, file);
       await updateOwnUserProfile(userProfile.uid, { photoURL: uploaded.downloadUrl });
-      setStatusMsg('Profile photo updated.');
+      setStatusMsg(t('profilePhotoUpdatedMsg'));
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : 'Photo upload failed.');
     } finally {
@@ -84,7 +100,7 @@ export function ProfileSettingsPanel({
       await changeCurrentUserPassword(firebaseUser, currentPassword, newPassword);
       setCurrentPassword('');
       setNewPassword('');
-      setPwMsg('Password updated securely.');
+      setPwMsg(t('passwordUpdatedMsg'));
     } catch (err) {
       setPwMsg(err instanceof Error ? err.message : 'Unable to update password.');
     }
@@ -93,7 +109,7 @@ export function ProfileSettingsPanel({
   const handleResendVerification = async () => {
     try {
       await resendVerificationEmail(firebaseUser);
-      setPwMsg('Verification email sent to ' + firebaseUser.email);
+      setPwMsg(`${t('verificationSentMsg')} ${firebaseUser.email || ''}`);
     } catch (err) {
       setPwMsg(err instanceof Error ? err.message : 'Unable to send verification email.');
     }
@@ -102,23 +118,70 @@ export function ProfileSettingsPanel({
   if (mode === 'settings') {
     return (
       <div className="space-y-6">
-        <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="bg-white border border-slate-200/90 academy-card rounded-xl p-6 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 text-[#0B4AA2] flex items-center justify-center shrink-0">
+                <Globe className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-slate-900">{t('portalLanguageHeading')}</h2>
+                <p className="text-xs text-slate-500 mt-0.5">{t('portalLanguageDesc')}</p>
+              </div>
+            </div>
+            <LanguageSwitcherCompact variant="light" />
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
+            {APP_LANGUAGE_OPTIONS.map((opt) => {
+              const active = language === opt.code;
+              return (
+                <button
+                  key={opt.code}
+                  type="button"
+                  onClick={() => {
+                    void setLanguage(opt.code).then(() => {
+                      setLangSavedToast(t('languageSavedMsg'));
+                      setTimeout(() => setLangSavedToast(''), 2500);
+                    });
+                  }}
+                  className={`p-3 rounded-xl border text-start transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-[#0B4AA2] text-white border-[#082B6B] shadow-xs'
+                      : 'bg-slate-50 hover:bg-slate-100 text-slate-800 border-slate-200'
+                  }`}
+                >
+                  <div className="text-sm font-bold">{opt.nativeLabel}</div>
+                  <div className={`text-[11px] ${active ? 'text-blue-100' : 'text-slate-500'}`}>
+                    {opt.englishLabel} · {opt.dir.toUpperCase()}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+          {langSavedToast && (
+            <div className="inline-flex items-center gap-1.5 text-xs text-emerald-700 font-medium">
+              <CheckCircle2 className="w-4 h-4" />
+              <span>{langSavedToast}</span>
+            </div>
+          )}
+        </div>
+
+        <div className="bg-white border border-slate-200/90 academy-card rounded-xl p-6 space-y-4">
           <div className="flex items-center justify-between gap-4">
             <div>
-              <h2 className="text-base font-bold text-slate-900">Account Security &amp; Verification</h2>
-              <p className="text-xs text-slate-500">
-                Email verification status and password management
-              </p>
+              <h2 className="text-base font-bold text-slate-900">{t('accountSecurityHeading')}</h2>
+              <p className="text-xs text-slate-500">{t('accountSecuritySubheading')}</p>
             </div>
             <span className="text-xs font-medium text-slate-700">
-              {firebaseUser.emailVerified ? 'Email Verified' : 'Pending Verification'}
+              {firebaseUser.emailVerified ? t('emailVerified') : t('pendingVerification')}
             </span>
           </div>
 
           {!firebaseUser.emailVerified && (
             <div className="p-4 bg-amber-50 border border-amber-200 rounded-lg flex flex-wrap items-center justify-between gap-3">
               <div className="text-xs text-amber-900">
-                Verify your email address ({firebaseUser.email}) to unlock full academic permissions.
+                {t('verifyEmailBanner')} ({firebaseUser.email})
               </div>
               <button
                 type="button"
@@ -126,14 +189,14 @@ export function ProfileSettingsPanel({
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-amber-700 text-white rounded-lg hover:bg-amber-800 cursor-pointer"
               >
                 <Mail className="w-3.5 h-3.5" />
-                <span>Send Verification Email</span>
+                <span>{t('sendVerificationEmail')}</span>
               </button>
             </div>
           )}
 
           <form onSubmit={(e) => void handlePasswordChange(e)} className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Current Password</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">{t('currentPassword')}</label>
               <input
                 type="password"
                 value={currentPassword}
@@ -143,7 +206,7 @@ export function ProfileSettingsPanel({
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">New Password</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">{t('newPassword')}</label>
               <input
                 type="password"
                 value={newPassword}
@@ -159,7 +222,7 @@ export function ProfileSettingsPanel({
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#0F2547] text-white rounded-lg hover:bg-[#163668] cursor-pointer"
               >
                 <KeyRound className="w-3.5 h-3.5" />
-                <span>Change Password</span>
+                <span>{t('changePassword')}</span>
               </button>
             </div>
           </form>
@@ -168,10 +231,10 @@ export function ProfileSettingsPanel({
 
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-200">
-            <h3 className="text-sm font-bold text-slate-900">Recent Login Activity</h3>
+            <h3 className="text-sm font-bold text-slate-900">{t('recentLoginActivity')}</h3>
           </div>
           {loginActivity.length === 0 ? (
-            <div className="p-6 text-xs text-slate-500">No recent login entries recorded yet.</div>
+            <div className="p-6 text-xs text-slate-500">{t('noLoginActivityYet')}</div>
           ) : (
             <div className="divide-y divide-slate-200">
               {loginActivity.slice(0, 10).map((entry) => (
@@ -191,7 +254,7 @@ export function ProfileSettingsPanel({
   }
 
   return (
-    <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-6">
+    <div className="bg-white border border-slate-200/90 academy-card rounded-xl p-6 space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-200">
         <div className="flex items-center gap-4">
           <div className="w-16 h-16 rounded-xl bg-white border border-slate-200 overflow-hidden flex items-center justify-center shrink-0 p-1">
@@ -220,7 +283,7 @@ export function ProfileSettingsPanel({
         </div>
 
         <label className="px-3.5 py-2 text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-lg cursor-pointer">
-          {uploadingPhoto ? 'Uploading...' : 'Update Photo'}
+          {uploadingPhoto ? t('uploading') : t('updatePhoto')}
           <input
             type="file"
             accept="image/*"
@@ -232,7 +295,7 @@ export function ProfileSettingsPanel({
 
       <form onSubmit={(e) => void handleSaveProfile(e)} className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
+          <label className="block text-xs font-medium text-slate-700 mb-1">{t('fullNameLabel')}</label>
           <input
             type="text"
             value={displayName}
@@ -242,7 +305,7 @@ export function ProfileSettingsPanel({
           />
         </div>
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Arabic Name (الاسم بالعربية)</label>
+          <label className="block text-xs font-medium text-slate-700 mb-1">{t('arabicProfileNameLabel')}</label>
           <input
             type="text"
             value={arabicName}
@@ -251,7 +314,7 @@ export function ProfileSettingsPanel({
           />
         </div>
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Mobile Number</label>
+          <label className="block text-xs font-medium text-slate-700 mb-1">{t('mobileLabel')}</label>
           <input
             type="tel"
             value={phone}
@@ -260,7 +323,7 @@ export function ProfileSettingsPanel({
           />
         </div>
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">WhatsApp Number</label>
+          <label className="block text-xs font-medium text-slate-700 mb-1">{t('whatsappLabel')}</label>
           <input
             type="tel"
             value={whatsapp}
@@ -269,20 +332,25 @@ export function ProfileSettingsPanel({
           />
         </div>
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Preferred Language</label>
+          <label className="block text-xs font-medium text-slate-700 mb-1">{t('preferredLanguageLabel')}</label>
           <select
             value={preferredLanguage}
-            onChange={(e) => setPreferredLanguage(e.target.value)}
+            onChange={(e) => {
+              const val = e.target.value;
+              setPreferredLanguage(val);
+              void setLanguage(normalizeAppLanguageCode(val));
+            }}
             className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg bg-white"
           >
-            <option value="English">English</option>
-            <option value="Urdu">Urdu</option>
-            <option value="Arabic">Arabic</option>
-            <option value="Hindi">Hindi</option>
+            {APP_LANGUAGE_OPTIONS.map((opt) => (
+              <option key={opt.code} value={opt.englishLabel}>
+                {opt.nativeLabel} ({opt.englishLabel})
+              </option>
+            ))}
           </select>
         </div>
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Email Address</label>
+          <label className="block text-xs font-medium text-slate-700 mb-1">{t('emailAddressLabel')}</label>
           <input
             type="email"
             value={userProfile.email}
@@ -291,7 +359,7 @@ export function ProfileSettingsPanel({
           />
         </div>
         <div className="sm:col-span-2">
-          <label className="block text-xs font-medium text-slate-700 mb-1">Address</label>
+          <label className="block text-xs font-medium text-slate-700 mb-1">{t('addressLabel')}</label>
           <input
             type="text"
             value={address}
@@ -308,7 +376,7 @@ export function ProfileSettingsPanel({
           ) : (
             <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
               <ShieldCheck className="w-4 h-4" />
-              <span>Profile data is protected by Islamic Privacy Rules</span>
+              <span>{t('privacyProtectedNotice')}</span>
             </span>
           )}
           <button
@@ -316,7 +384,7 @@ export function ProfileSettingsPanel({
             disabled={saving}
             className="px-4 py-2 text-xs font-medium bg-[#0F2547] hover:bg-[#163668] text-white rounded-lg cursor-pointer"
           >
-            {saving ? 'Saving...' : 'Save Profile'}
+            {saving ? t('saving') : t('saveProfile')}
           </button>
         </div>
       </form>
@@ -331,21 +399,20 @@ export function NotificationsPanel({
   notifications: MadrasaNotification[];
   onOpenLinkTab?: (tabId: string) => void;
 }) {
+  const { t } = useLanguage();
   const [markingAll, setMarkingAll] = useState(false);
   const unreadCount = notifications.filter((n) => !n.isRead).length;
 
   return (
-    <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+    <div className="bg-white border border-slate-200/90 academy-card rounded-xl overflow-hidden">
       <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-bold text-slate-900">Notifications Center</h2>
-          <p className="text-xs text-slate-500">
-            Real-time academic, attendance, fee, and assessment alerts
-          </p>
+          <h2 className="text-base font-bold text-slate-900">{t('notificationsCenterTitle')}</h2>
+          <p className="text-xs text-slate-500">{t('notificationsCenterDesc')}</p>
         </div>
         <div className="flex items-center gap-3">
           <span className="text-xs font-mono tabular-nums text-slate-500">
-            {unreadCount} unread
+            {unreadCount} {t('unreadCountLabel')}
           </span>
           {unreadCount > 0 && (
             <button
@@ -363,7 +430,7 @@ export function NotificationsPanel({
               }}
               className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-300 hover:bg-slate-50 text-slate-800 rounded-lg cursor-pointer disabled:opacity-50"
             >
-              {markingAll ? 'Marking...' : 'Mark all as read'}
+              {markingAll ? t('marking') : t('markAllRead')}
             </button>
           )}
         </div>
@@ -372,10 +439,8 @@ export function NotificationsPanel({
       {notifications.length === 0 ? (
         <div className="p-10 text-center space-y-2">
           <Bell className="w-7 h-7 text-slate-300 mx-auto" />
-          <p className="text-sm font-medium text-slate-700">No notifications yet</p>
-          <p className="text-xs text-slate-500">
-            Updates on classes, homework, audio sabak, attendance, and fees appear here.
-          </p>
+          <p className="text-sm font-medium text-slate-700">{t('noNotificationsYet')}</p>
+          <p className="text-xs text-slate-500">{t('noNotificationsDesc')}</p>
         </div>
       ) : (
         <div className="divide-y divide-slate-200">
@@ -388,7 +453,7 @@ export function NotificationsPanel({
             >
               <div className="min-w-0">
                 <div className="text-xs text-slate-500 uppercase mb-0.5">
-                  {n.category} · {n.isRead ? 'Read' : 'Unread'}
+                  {n.category} · {n.isRead ? t('readStatus') : t('unreadStatus')}
                 </div>
                 <div className="text-sm font-semibold text-slate-900">{n.title}</div>
                 <p className="text-xs text-slate-600 mt-0.5">{n.message}</p>
@@ -405,7 +470,7 @@ export function NotificationsPanel({
                     }}
                     className="px-3 py-1.5 text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800 rounded-lg cursor-pointer"
                   >
-                    Open
+                    {t('open')}
                   </button>
                 )}
                 {!n.isRead && (
@@ -414,7 +479,7 @@ export function NotificationsPanel({
                     onClick={() => void markNotificationRead(n.id).catch(() => {})}
                     className="px-3 py-1.5 text-xs font-medium bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer"
                   >
-                    Mark Read
+                    {t('markRead')}
                   </button>
                 )}
               </div>
@@ -429,7 +494,7 @@ export function NotificationsPanel({
 export function SupportDeskPanel({
   tickets,
   onSubmitTicket,
-  title = 'Academy Support & Inquiries',
+  title,
   defaultCategory = 'support',
   recipientOptions,
 }: {
@@ -445,13 +510,28 @@ export function SupportDeskPanel({
   defaultCategory?: 'support' | 'parent_teacher_message';
   recipientOptions?: Array<{ uid: string; name: string }>;
 }) {
+  const { t } = useLanguage();
   const [subject, setSubject] = useState('');
   const [message, setMessage] = useState('');
   const [recipientUid, setRecipientUid] = useState(recipientOptions?.[0]?.uid || '');
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState('');
+  const [submitSuccess, setSubmitSuccess] = useState('');
+
+  useEffect(() => {
+    if (!recipientOptions || recipientOptions.length === 0) {
+      if (recipientUid) setRecipientUid('');
+      return;
+    }
+    if (!recipientOptions.some((r) => r.uid === recipientUid)) {
+      setRecipientUid(recipientOptions[0].uid);
+    }
+  }, [recipientOptions, recipientUid]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    setSubmitError('');
+    setSubmitSuccess('');
     setSubmitting(true);
     try {
       const rec = recipientOptions?.find((r) => r.uid === recipientUid);
@@ -463,6 +543,9 @@ export function SupportDeskPanel({
       });
       setSubject('');
       setMessage('');
+      setSubmitSuccess(t('messageSentSuccess'));
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : 'Unable to send message.');
     } finally {
       setSubmitting(false);
     }
@@ -470,12 +553,16 @@ export function SupportDeskPanel({
 
   return (
     <div className="space-y-6">
-      <div className="bg-white border border-slate-200 rounded-xl p-6">
-        <h2 className="text-base font-bold text-slate-900 mb-4">{title}</h2>
+      <div className="bg-white border border-slate-200/90 academy-card rounded-xl p-6">
+        <h2 className="text-base font-bold text-slate-900 mb-4">
+          {title || t('academySupportTitle')}
+        </h2>
         <form onSubmit={(e) => void handleSubmit(e)} className="space-y-4">
           {recipientOptions && recipientOptions.length > 0 && (
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Recipient</label>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                {t('recipientLabel')}
+              </label>
               <select
                 value={recipientUid}
                 onChange={(e) => setRecipientUid(e.target.value)}
@@ -490,56 +577,70 @@ export function SupportDeskPanel({
             </div>
           )}
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Subject</label>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              {t('subjectFieldLabel')}
+            </label>
             <input
               type="text"
               value={subject}
               onChange={(e) => setSubject(e.target.value)}
               required
-              placeholder="e.g., Schedule change or Tajweed guidance"
+              placeholder={t('subjectPlaceholder')}
               className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Message</label>
+            <label className="block text-xs font-medium text-slate-700 mb-1">
+              {t('messageFieldLabel')}
+            </label>
             <textarea
               value={message}
               onChange={(e) => setMessage(e.target.value)}
               required
               rows={3}
-              placeholder="Write your inquiry or message..."
+              placeholder={t('messagePlaceholder')}
               className="w-full px-3 py-2 text-xs border border-slate-200 rounded-lg"
             />
           </div>
+          {submitError && (
+            <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-800">
+              {submitError}
+            </div>
+          )}
+          {submitSuccess && (
+            <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800">
+              {submitSuccess}
+            </div>
+          )}
           <button
             type="submit"
             disabled={submitting}
-            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#0F2547] text-white rounded-lg hover:bg-[#163668] cursor-pointer"
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold bg-[#0B4AA2] text-white rounded-lg hover:bg-[#08367A] cursor-pointer disabled:opacity-60"
           >
             <MessageSquare className="w-3.5 h-3.5" />
-            <span>{submitting ? 'Sending...' : 'Send Message'}</span>
+            <span>{submitting ? t('sending') : t('sendMessageBtn')}</span>
           </button>
         </form>
       </div>
 
-      <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+      <div className="bg-white border border-slate-200/90 academy-card rounded-xl overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200">
-          <h3 className="text-sm font-bold text-slate-900">Message History</h3>
+          <h3 className="text-sm font-bold text-slate-900">{t('messageHistoryTitle')}</h3>
         </div>
         {tickets.length === 0 ? (
-          <div className="p-6 text-xs text-slate-500">No messages submitted yet.</div>
+          <div className="p-6 text-xs text-slate-500">{t('noMessagesSubmittedYet')}</div>
         ) : (
           <div className="divide-y divide-slate-200">
-            {tickets.map((t) => (
-              <div key={t.id} className="p-5 space-y-2 text-xs">
+            {tickets.map((ticket) => (
+              <div key={ticket.id} className="p-5 space-y-2 text-xs">
                 <div className="flex items-center justify-between gap-3">
-                  <span className="font-bold text-slate-900">{t.subject}</span>
-                  <span className="uppercase font-mono text-slate-600">{t.status}</span>
+                  <span className="font-bold text-slate-900">{ticket.subject}</span>
+                  <span className="uppercase font-mono text-slate-600">{ticket.status}</span>
                 </div>
-                <p className="text-slate-700">{t.message}</p>
-                {t.replyText && (
+                <p className="text-slate-700">{ticket.message}</p>
+                {ticket.replyText && (
                   <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 text-emerald-900">
-                    <strong>Response:</strong> {t.replyText}
+                    <strong>{t('responseLabel')}</strong> {ticket.replyText}
                   </div>
                 )}
               </div>

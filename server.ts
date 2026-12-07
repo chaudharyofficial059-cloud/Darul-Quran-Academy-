@@ -809,10 +809,14 @@ async function startServer() {
       res.status(400).json({ error: 'Unsupported file extension.' });
       return;
     }
+    const forceDownload = String(req.query.download || '') === '1';
     const targetPath = path.resolve(uploadsRootDir, fileId);
     if (targetPath.startsWith(uploadsRootDir + path.sep) && fs.existsSync(targetPath)) {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Type', mime);
+      if (forceDownload) {
+        res.setHeader('Content-Disposition', `attachment; filename="${fileId}"`);
+      }
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.sendFile(targetPath);
       return;
@@ -822,6 +826,9 @@ async function startServer() {
     if (fromFirestore) {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Type', fromFirestore.mimeType || mime);
+      if (forceDownload) {
+        res.setHeader('Content-Disposition', `attachment; filename="${fileId}"`);
+      }
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.send(fromFirestore.buffer);
       return;
@@ -835,6 +842,38 @@ async function startServer() {
       return;
     }
     res.status(404).json({ error: 'Uploaded file not found.' });
+  });
+
+  app.delete('/api/uploads/:fileId', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const fileId = String(req.params.fileId || '');
+      if (!/^[a-zA-Z0-9_-]{8,120}\.[a-z0-9]{2,5}$/.test(fileId)) {
+        res.status(400).json({ error: 'Invalid upload file identifier.' });
+        return;
+      }
+      const caller = req.authUser!;
+      const idToken = req.idToken!;
+      const admin = await isCallerAdmin(caller, idToken);
+      if (!admin) {
+        const docId = fileId.replace(/\./g, '_');
+        const snap = await firestoreGetDoc(`uploaded_files/${encodeURIComponent(docId)}`, idToken);
+        const ownerUid = String(snap.data?.uploaderUid || '');
+        if (!snap.exists || ownerUid !== caller.uid) {
+          res.status(403).json({ error: 'Only Admin or the file owner can permanently delete this file.' });
+          return;
+        }
+      }
+
+      const targetPath = path.resolve(uploadsRootDir, fileId);
+      let deletedDiskCache = false;
+      if (targetPath.startsWith(uploadsRootDir + path.sep) && fs.existsSync(targetPath)) {
+        fs.unlinkSync(targetPath);
+        deletedDiskCache = true;
+      }
+      res.status(200).json({ ok: true, deletedDiskCache });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to delete file cache.' });
+    }
   });
 
   app.post(
@@ -966,9 +1005,17 @@ async function startServer() {
     const zoomS2SId = Boolean(s2s.clientId);
     const zoomS2SSecret = Boolean(s2s.clientSecret);
     const zoomWebhook = Boolean(process.env.ZOOM_WEBHOOK_SECRET_TOKEN?.trim());
-    const razorpayKey = Boolean(process.env.RAZORPAY_KEY_ID?.trim());
-    const razorpaySecret = Boolean(process.env.RAZORPAY_KEY_SECRET?.trim());
+    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
+    const razorpaySecretVal = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
+    const razorpayKey = Boolean(razorpayKeyId);
+    const razorpaySecret = Boolean(razorpaySecretVal);
     const razorpayWebhook = Boolean(process.env.RAZORPAY_WEBHOOK_SECRET?.trim());
+    const razorpayMode: 'live' | 'test' | 'none' = razorpayKeyId.startsWith('rzp_live_')
+      ? 'live'
+      : razorpayKeyId.startsWith('rzp_test_')
+        ? 'test'
+        : 'none';
+    const razorpayKeyPrefix = razorpayKeyId ? `${razorpayKeyId.slice(0, 12)}••••` : '';
 
     const missingZoomSdkVars: string[] = [];
     if (!zoomKey) missingZoomSdkVars.push('ZOOM_SDK_KEY');
@@ -999,11 +1046,70 @@ async function startServer() {
       razorpayConfigured: razorpayKey && razorpaySecret,
       razorpayKeyPresent: razorpayKey,
       razorpaySecretPresent: razorpaySecret,
+      razorpayMode,
+      razorpayKeyPrefix,
       missingRazorpayVars,
       razorpayWebhookConfigured: razorpayWebhook,
       runtimeMode: process.env.K_SERVICE ? 'cloud-run' : 'express',
       uid: req.authUser?.uid || null,
     });
+  });
+
+  // 1b. Admin-Only Live Razorpay Credential Verification Test
+  app.post('/api/razorpay/test-connection', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const user = req.authUser!;
+    const idToken = req.idToken!;
+    if (!(await isCallerAdmin(user, idToken))) {
+      res.status(403).json({ error: 'Only Admin can test Razorpay credentials.' });
+      return;
+    }
+    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
+    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
+    if (!razorpayKeyId || !razorpayKeySecret) {
+      res.status(412).json({
+        ok: false,
+        mode: 'none',
+        error: 'RAZORPAY_KEY_ID or RAZORPAY_KEY_SECRET is missing in server Secrets.',
+      });
+      return;
+    }
+    const mode: 'live' | 'test' | 'none' = razorpayKeyId.startsWith('rzp_live_')
+      ? 'live'
+      : razorpayKeyId.startsWith('rzp_test_')
+        ? 'test'
+        : 'none';
+    try {
+      const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
+      const testRes = await fetch('https://api.razorpay.com/v1/orders?count=1', {
+        headers: { Authorization: `Basic ${authHeader}` },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!testRes.ok) {
+        const errTxt = await testRes.text().catch(() => '');
+        res.status(502).json({
+          ok: false,
+          mode,
+          keyPrefix: `${razorpayKeyId.slice(0, 12)}••••`,
+          httpStatus: testRes.status,
+          error: `Razorpay rejected credentials (HTTP ${testRes.status}): ${errTxt.slice(0, 180)}`,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        mode,
+        keyPrefix: `${razorpayKeyId.slice(0, 12)}••••`,
+        httpStatus: testRes.status,
+        message: `Razorpay ${mode.toUpperCase()} API verified & active (HTTP ${testRes.status}).`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        mode,
+        keyPrefix: `${razorpayKeyId.slice(0, 12)}••••`,
+        error: err instanceof Error ? err.message : 'Unable to reach Razorpay API.',
+      });
+    }
   });
 
   // 2a. Zoom Server-to-Server OAuth Meeting Creation (Whiteboard, Screen Share, Chat & Cloud Recording enabled)
@@ -1982,11 +2088,31 @@ async function startServer() {
     }
 
     const order = (await orderRes.json()) as { id: string; amount: number; currency: string };
+    const mode: 'live' | 'test' | 'none' = razorpayKeyId.startsWith('rzp_live_')
+      ? 'live'
+      : razorpayKeyId.startsWith('rzp_test_')
+        ? 'test'
+        : 'none';
+
+    // Record active razorpayOrderId in Firestore so status checks & Cloud Functions stay linked
+    await firestorePatchDoc(
+      `fee_records/${encodeURIComponent(feeId)}`,
+      idToken,
+      {
+        status: { stringValue: 'payment_initiated' },
+        paymentMethod: { stringValue: 'razorpay' },
+        razorpayOrderId: { stringValue: order.id },
+      },
+      ['status', 'paymentMethod', 'razorpayOrderId'],
+      ['updatedAt']
+    ).catch(() => {});
+
     res.json({
       orderId: order.id,
       amount: order.amount,
       currency: order.currency,
       keyId: razorpayKeyId,
+      mode,
       description: `${String(fee.courseTitle || 'Quran Course')} — ${String(fee.billingMonth || '')} (${String(
         fee.studentName || 'Student'
       )})`,
@@ -2093,11 +2219,25 @@ async function startServer() {
       return;
     }
 
-    const receiptNumber = `DQA-RCPT-${Date.now().toString().slice(-6)}`;
+    const receiptNumber = String(fee.receiptNumber || `DQA-RCPT-${Date.now().toString().slice(-6)}`);
+    const mode: 'live' | 'test' | 'none' = razorpayKeyId.startsWith('rzp_live_')
+      ? 'live'
+      : razorpayKeyId.startsWith('rzp_test_')
+        ? 'test'
+        : 'none';
 
-    // Attempt Firestore settlement if caller is Admin (non-admin requires deployed Cloud Function verifyRazorpayFeePayment)
+    razorpayWebhookCache.set(feeId, {
+      feeId,
+      paymentId: razorpayPaymentId,
+      orderId: razorpayOrderId,
+      amountPaise: Number(payObj.amount || expectedDuePaise),
+      status: String(payObj.status || 'captured'),
+      capturedAtIso: new Date().toISOString(),
+    });
+
+    // Attempt full Firestore settlement if caller is Admin
     let serverSettled = false;
-    if (await isCallerAdmin(user, idToken)) {
+    if (callerIsAdmin) {
       const patchRes = await firestorePatchDoc(
         `fee_records/${encodeURIComponent(feeId)}`,
         idToken,
@@ -2133,6 +2273,23 @@ async function startServer() {
           ['updatedAt']
         ).catch(() => {});
       }
+    } else {
+      // Persist server-verified Razorpay order & payment ID onto the fee record within parent/student rule bounds
+      await firestorePatchDoc(
+        `fee_records/${encodeURIComponent(feeId)}`,
+        idToken,
+        {
+          status: { stringValue: 'payment_initiated' },
+          paymentMethod: { stringValue: 'razorpay' },
+          razorpayOrderId: { stringValue: razorpayOrderId },
+          upiTransactionRef: { stringValue: razorpayPaymentId },
+          notes: {
+            stringValue: `Razorpay Verified (${razorpayPaymentId}) · Ref #${receiptNumber} — Ready for Admin Sync`,
+          },
+        },
+        ['status', 'paymentMethod', 'razorpayOrderId', 'upiTransactionRef', 'notes'],
+        ['updatedAt']
+      ).catch(() => {});
     }
 
     res.json({
@@ -2140,6 +2297,7 @@ async function startServer() {
       feeId,
       receiptNumber,
       transactionId: razorpayPaymentId,
+      mode,
       serverSettled,
     });
   });
@@ -2214,9 +2372,10 @@ async function startServer() {
 
     let razorpayQrId = typeof fee.razorpayQrId === 'string' ? fee.razorpayQrId : '';
     let razorpayQrImageUrl = '';
+    const razorpayQrEnabled = settingsSnap.data?.razorpayQrEnabled !== false;
     const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
     const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
-    if (razorpayKeyId && razorpayKeySecret && !razorpayQrId) {
+    if (razorpayQrEnabled && razorpayKeyId && razorpayKeySecret && !razorpayQrId) {
       try {
         const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
         const closeBy = Math.floor(Date.now() / 1000) + 24 * 60 * 60;
@@ -2402,6 +2561,11 @@ async function startServer() {
     const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
     const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
     const qrId = typeof fee.razorpayQrId === 'string' ? fee.razorpayQrId : '';
+    const orderId = typeof fee.razorpayOrderId === 'string' ? fee.razorpayOrderId : '';
+    const candidatePayId = typeof fee.upiTransactionRef === 'string' && /^pay_[a-zA-Z0-9]+$/.test(fee.upiTransactionRef.trim())
+      ? fee.upiTransactionRef.trim()
+      : '';
+
     if (!verifiedPaymentId && qrId && razorpayKeyId && razorpayKeySecret) {
       try {
         const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
@@ -2428,6 +2592,68 @@ async function startServer() {
         }
       } catch {
         // Ignore transient Razorpay fetch issues
+      }
+    }
+
+    if (!verifiedPaymentId && orderId && razorpayKeyId && razorpayKeySecret) {
+      try {
+        const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
+        const orderPayRes = await fetch(
+          `https://api.razorpay.com/v1/orders/${encodeURIComponent(orderId)}/payments`,
+          {
+            headers: { Authorization: `Basic ${authHeader}` },
+            signal: AbortSignal.timeout(12000),
+          }
+        );
+        if (orderPayRes.ok) {
+          const orderPayJson = (await orderPayRes.json()) as {
+            items?: Array<{ id?: string; amount?: number; status?: string; currency?: string }>;
+          };
+          const captured = (orderPayJson.items || []).find(
+            (p) =>
+              ['captured', 'authorized'].includes(String(p.status || '')) &&
+              (!p.currency || p.currency === 'INR') &&
+              Number(p.amount || 0) >= expectedDuePaise
+          );
+          if (captured?.id) {
+            verifiedPaymentId = captured.id;
+          }
+        }
+      } catch {
+        // Ignore transient Razorpay order lookup issues
+      }
+    }
+
+    if (!verifiedPaymentId && candidatePayId && razorpayKeyId && razorpayKeySecret) {
+      try {
+        const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
+        const payRes = await fetch(
+          `https://api.razorpay.com/v1/payments/${encodeURIComponent(candidatePayId)}`,
+          {
+            headers: { Authorization: `Basic ${authHeader}` },
+            signal: AbortSignal.timeout(12000),
+          }
+        );
+        if (payRes.ok) {
+          const payObj = (await payRes.json()) as {
+            id?: string;
+            amount?: number;
+            status?: string;
+            currency?: string;
+            notes?: { feeId?: string };
+          };
+          if (
+            payObj.id &&
+            ['captured', 'authorized'].includes(String(payObj.status || '')) &&
+            (!payObj.currency || payObj.currency === 'INR') &&
+            (!payObj.notes?.feeId || payObj.notes.feeId === feeId) &&
+            Number(payObj.amount || 0) >= expectedDuePaise
+          ) {
+            verifiedPaymentId = payObj.id;
+          }
+        }
+      } catch {
+        // Ignore transient Razorpay payment lookup issues
       }
     }
 
@@ -2596,6 +2822,57 @@ async function startServer() {
     });
   });
 
+  // Isolated Student-Only Login Deletion Endpoint (Admin-only; never touches Parent or sibling Auth accounts)
+  app.post('/api/admin/students/:uid/delete-login', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const targetUid = String(req.params.uid || '').trim();
+      if (!SAFE_ID_REGEX.test(targetUid)) {
+        res.status(400).json({ error: 'Invalid student UID.' });
+        return;
+      }
+      const caller = req.authUser!;
+      const idToken = req.idToken!;
+      const callerIsAdmin = await isCallerAdmin(caller, idToken);
+      if (!callerIsAdmin) {
+        res.status(403).json({ error: 'Only Admin can permanently delete a student login.' });
+        return;
+      }
+      if (targetUid === caller.uid) {
+        res.status(400).json({ error: 'Cannot delete the currently signed-in admin account.' });
+        return;
+      }
+
+      const userSnap = await firestoreGetDoc(`users/${encodeURIComponent(targetUid)}`, idToken);
+      if (userSnap.exists) {
+        const role = String(userSnap.data?.role || '');
+        if (role !== 'male_student' && role !== 'female_student') {
+          res.status(403).json({
+            error: 'Isolated student deletion blocked: target is not a student account. Parent, sibling, and staff accounts cannot be deleted here.',
+          });
+          return;
+        }
+      }
+
+      try {
+        await adminAuth.deleteUser(targetUid);
+        res.status(200).json({ ok: true, authDeleted: true });
+      } catch (authErr) {
+        const code = (authErr as { code?: string })?.code || '';
+        if (code === 'auth/user-not-found') {
+          res.status(200).json({ ok: true, authDeleted: false, notFound: true });
+          return;
+        }
+        res.status(200).json({
+          ok: true,
+          authDeleted: false,
+          warning: authErr instanceof Error ? authErr.message : 'Firebase Auth deletion skipped due to project IAM scope.',
+        });
+      }
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete student login.' });
+    }
+  });
+
   app.get('/healthz', (_req: Request, res: Response) => {
     res.status(200).json({ ok: true });
   });
@@ -2686,6 +2963,20 @@ async function startServer() {
     return out;
   };
 
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (
+      req.path === '/' ||
+      req.path.endsWith('.html') ||
+      req.path === '/sw.js' ||
+      req.path === '/dev-sw.js' ||
+      req.path === '/registerSW.js' ||
+      /^\/workbox-.*\.js$/.test(req.path)
+    ) {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    }
+    next();
+  });
+
   if (!isProdRuntime) {
     if (process.env.DISABLE_HMR === undefined) {
       process.env.DISABLE_HMR = 'true';
@@ -2731,7 +3022,11 @@ async function startServer() {
         const indexHtmlPath = path.resolve(appRootDir, 'index.html');
         const rawHtml = fs.readFileSync(indexHtmlPath, 'utf8');
         const transformedHtml = await vite.transformIndexHtml(req.originalUrl, rawHtml);
-        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(applyParentHtmlOverrides(transformedHtml));
+        res
+          .status(200)
+          .setHeader('Cache-Control', 'no-store, no-cache, must-revalidate')
+          .setHeader('Content-Type', 'text/html; charset=utf-8')
+          .send(applyParentHtmlOverrides(transformedHtml));
       } catch {
         next();
       }
@@ -2740,7 +3035,21 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir));
+      app.use(
+        express.static(distDir, {
+          setHeaders: (res, filePath) => {
+            const base = path.basename(filePath);
+            if (
+              base === 'index.html' ||
+              base === 'sw.js' ||
+              base === 'registerSW.js' ||
+              /^workbox-.*\.js$/.test(base)
+            ) {
+              res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            }
+          },
+        })
+      );
     }
     app.get(['/parent', '/parent/*'], (_req: Request, res: Response) => {
       if (!fs.existsSync(distIndex)) {
@@ -2749,7 +3058,11 @@ async function startServer() {
       }
       try {
         const rawHtml = fs.readFileSync(distIndex, 'utf8');
-        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(applyParentHtmlOverrides(rawHtml));
+        res
+          .status(200)
+          .setHeader('Cache-Control', 'no-store, no-cache, must-revalidate')
+          .setHeader('Content-Type', 'text/html; charset=utf-8')
+          .send(applyParentHtmlOverrides(rawHtml));
       } catch {
         res.sendFile(distIndex);
       }
@@ -2763,6 +3076,7 @@ async function startServer() {
         res.status(503).send('Application build artifacts (dist/index.html) are not available yet.');
         return;
       }
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(distIndex);
     });
   }

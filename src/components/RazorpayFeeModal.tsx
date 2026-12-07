@@ -160,6 +160,29 @@ export function RazorpayFeeModal({
 
   useEffect(() => {
     void loadDynamicQr();
+    let cancelled = false;
+    void (async () => {
+      try {
+        const idToken = await auth.currentUser?.getIdToken();
+        if (!idToken) return;
+        const res = await fetch('/api/integrations/status', {
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          razorpayConfigured?: boolean;
+          razorpayMode?: 'live' | 'test' | 'none';
+        };
+        if (!cancelled && json.razorpayConfigured && json.razorpayMode && json.razorpayMode !== 'none') {
+          setPaymentMode(json.razorpayMode);
+        }
+      } catch {
+        // ignore status check error
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [loadDynamicQr]);
 
   const handleCheckQrStatus = async () => {
@@ -597,8 +620,12 @@ export function RazorpayFeeModal({
                       </>
                     ) : (
                       <>
-                        {detailMessage ||
-                          'Payment succeeded on Razorpay, but automatic ledger settlement did not complete yet. Click "Sync Ledger Status" or share Transaction ID with Academy Office.'}
+                        {detailMessage || (
+                          <>
+                            Payment verified with Razorpay (Transaction ID:{' '}
+                            <span className="font-mono font-bold">{verifiedInfo.paymentId}</span>). Your reference has been saved to this invoice — click &quot;Sync Ledger Status&quot; or ask Academy Office to finalize the receipt.
+                          </>
+                        )}
                       </>
                     )}
                   </p>

@@ -31,6 +31,35 @@ export type PortalType = 'student' | 'teacher' | 'parent' | 'admin';
 export type GenderType = 'male' | 'female';
 export type ApprovalStatus = 'approved' | 'pending' | 'deactivated';
 
+export type AppLanguageCode = 'en' | 'ur' | 'ar' | 'hi';
+
+export interface AppLanguageOption {
+  code: AppLanguageCode;
+  englishLabel: string;
+  nativeLabel: string;
+  dir: 'ltr' | 'rtl';
+}
+
+export const APP_LANGUAGE_OPTIONS: AppLanguageOption[] = [
+  { code: 'en', englishLabel: 'English', nativeLabel: 'English', dir: 'ltr' },
+  { code: 'ur', englishLabel: 'Urdu', nativeLabel: 'اردو', dir: 'rtl' },
+  { code: 'ar', englishLabel: 'Arabic', nativeLabel: 'العربية', dir: 'rtl' },
+  { code: 'hi', englishLabel: 'Hindi', nativeLabel: 'हिन्दी', dir: 'ltr' },
+];
+
+export function isRtlLanguage(code: AppLanguageCode): boolean {
+  return code === 'ur' || code === 'ar';
+}
+
+export function normalizeAppLanguageCode(raw?: string | null): AppLanguageCode {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (!clean) return 'en';
+  if (clean === 'ur' || clean.includes('urdu') || clean.includes('اردو')) return 'ur';
+  if (clean === 'ar' || clean.includes('arab') || clean.includes('عرب')) return 'ar';
+  if (clean === 'hi' || clean.includes('hind') || clean.includes('हिन्द')) return 'hi';
+  return 'en';
+}
+
 export const ROLE_LABELS: Record<UserRole, string> = {
   super_admin: 'Super Admin',
   admin: 'Admin',
@@ -61,6 +90,19 @@ export function parsePortalRoute(pathname: string): PortalType | null {
   return null;
 }
 
+export function isPrivacyPolicyPath(pathname: string): boolean {
+  const normalized = pathname.replace(/\/+$/, '').toLowerCase();
+  return normalized === '/privacy-policy' || normalized === '/privacy';
+}
+
+export function parseLegalPolicyPath(pathname: string): 'privacy' | 'terms' | 'refund' | null {
+  const normalized = pathname.replace(/\/+$/, '').toLowerCase();
+  if (normalized === '/privacy-policy' || normalized === '/privacy') return 'privacy';
+  if (normalized === '/terms' || normalized === '/terms-and-conditions') return 'terms';
+  if (normalized === '/refund-policy' || normalized === '/cancellation-policy') return 'refund';
+  return null;
+}
+
 export interface AdminPermissions {
   manageAdmissions: boolean;
   manageUsers: boolean;
@@ -84,6 +126,8 @@ export interface MadrasaUser {
   role: UserRole;
   approvalStatus: ApprovalStatus;
   isActive: boolean;
+  disabled?: boolean;
+  status?: 'active' | 'deactivated';
   photoURL?: string;
   linkedStudentIds?: string[];
   linkedParentUids?: string[];
@@ -98,6 +142,8 @@ export interface MadrasaUser {
   activatedAt?: unknown;
   admissionId?: string;
   admissionFeeId?: string;
+  signatureUrl?: string;
+  signatureStoragePath?: string;
   isDemo?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -142,11 +188,38 @@ export interface AdmissionApplication {
   admissionFeeStatus?: 'pending' | 'payment_initiated' | 'paid' | 'verified' | 'waived';
   admissionFeeId?: string;
   studentActivated?: boolean;
+  studentIsActive?: boolean;
+  studentDisabled?: boolean;
+  studentAccountStatus?: 'active' | 'deactivated';
   activatedAt?: unknown;
   submittedByUid?: string;
   isDemo?: boolean;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export function isStudentAccountDeactivated(
+  record?:
+    | {
+        isActive?: boolean;
+        disabled?: boolean;
+        status?: string;
+        approvalStatus?: string;
+        studentIsActive?: boolean;
+        studentDisabled?: boolean;
+        studentAccountStatus?: string;
+      }
+    | null
+): boolean {
+  if (!record) return false;
+  if (record.isActive === false) return true;
+  if (record.disabled === true) return true;
+  if (record.status === 'deactivated') return true;
+  if (record.approvalStatus === 'deactivated') return true;
+  if (record.studentIsActive === false) return true;
+  if (record.studentDisabled === true) return true;
+  if (record.studentAccountStatus === 'deactivated') return true;
+  return false;
 }
 
 export interface AdmissionTracking {
@@ -207,9 +280,13 @@ export interface MadrasaSubject {
   courseTitle: string;
   name: string;
   arabicName: string;
+  bookName?: string;
+  defaultTotalMarks?: number;
+  defaultPassingMarks?: number;
   totalLessons: number;
   description: string;
   createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export interface MadrasaBatch {
@@ -288,6 +365,7 @@ export interface MadrasaLiveSession {
   recordingStatus?: 'none' | 'processing' | 'completed' | 'no_cloud_recording';
   recordingUrl?: string;
   recordingAudioUrl?: string;
+  recordingStoragePath?: string;
   recordingFiles?: ZoomRecordingFile[];
   recordingSource?: 'browser_recorder' | 'zoom_cloud' | 'manual_upload';
   recordingSizeBytes?: number;
@@ -337,6 +415,7 @@ export interface AudioLesson {
   audioUrl: string;
   storagePath: string;
   durationSeconds: number;
+  durationLabel?: string;
   createdAt?: unknown;
 }
 
@@ -366,6 +445,7 @@ export interface RecordedLesson {
   id: string;
   courseId: string;
   courseTitle: string;
+  batchId?: string;
   chapterName: string;
   title: string;
   description: string;
@@ -374,6 +454,7 @@ export interface RecordedLesson {
   videoUrl: string;
   storagePath?: string;
   durationMinutes: number;
+  durationLabel?: string;
   isPublished: boolean;
   createdAt?: unknown;
 }
@@ -694,11 +775,17 @@ export interface CertificateRecord {
   certificateNumber: string;
   studentUid: string;
   studentName: string;
+  linkedParentUids?: string[];
   courseId: string;
   courseTitle: string;
   completionDate: string;
   grade: string;
   issuedByUid: string;
+  teacherUid?: string;
+  teacherName?: string;
+  teacherSignatureUrl?: string;
+  principalSignatureUrl?: string;
+  academySealUrl?: string;
   status: 'active' | 'revoked';
   createdAt?: unknown;
 }
@@ -728,6 +815,9 @@ export interface SupportMessage {
   messageType?: ParentTeacherMessageType;
   message: string;
   replyText?: string;
+  attachmentUrl?: string;
+  attachmentName?: string;
+  attachmentStoragePath?: string;
   status: 'open' | 'replied' | 'closed';
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -1093,4 +1183,330 @@ export const INITIAL_LIBRARY_RESOURCES: Omit<LibraryResource, 'createdAt' | 'upl
     ],
   },
 ];
+
+// ---------------- MARKSHEETS, GRADES, SIGNATURES, SEAL, AWARDS & ARCHIVE ----------------
+
+export interface AcademyBrandingSettings {
+  principalSignatureUrl: string;
+  principalSignatureStoragePath?: string;
+  principalNameTitle: string;
+  academySealUrl: string;
+  academySealStoragePath?: string;
+  updatedByUid?: string;
+  updatedAt?: unknown;
+}
+
+export const DEFAULT_ACADEMY_BRANDING: AcademyBrandingSettings = {
+  principalSignatureUrl: '',
+  principalSignatureStoragePath: '',
+  principalNameTitle: 'Principal / Academy Registrar',
+  academySealUrl: '',
+  academySealStoragePath: '',
+};
+
+export interface GradeRule {
+  id: string;
+  gradeName: string;
+  minPercentage: number;
+  maxPercentage: number;
+  description: string;
+  isPassing: boolean;
+}
+
+export interface GradeConfiguration {
+  rules: GradeRule[];
+  overallPassingPercentage: number;
+  updatedByUid?: string;
+  updatedAt?: unknown;
+}
+
+export const DEFAULT_GRADE_CONFIGURATION: GradeConfiguration = {
+  overallPassingPercentage: 40,
+  rules: [
+    { id: 'grade-aplus', gradeName: 'A+', minPercentage: 90, maxPercentage: 100, description: 'Mumtaz (Distinction)', isPassing: true },
+    { id: 'grade-a', gradeName: 'A', minPercentage: 80, maxPercentage: 89, description: 'Jayyid Jiddan (Excellent)', isPassing: true },
+    { id: 'grade-b', gradeName: 'B', minPercentage: 70, maxPercentage: 79, description: 'Jayyid (Very Good)', isPassing: true },
+    { id: 'grade-c', gradeName: 'C', minPercentage: 60, maxPercentage: 69, description: 'Maqbool (Good)', isPassing: true },
+    { id: 'grade-d', gradeName: 'D', minPercentage: 40, maxPercentage: 59, description: 'Pass', isPassing: true },
+    { id: 'grade-f', gradeName: 'F', minPercentage: 0, maxPercentage: 39, description: 'Needs Improvement (Fail)', isPassing: false },
+  ],
+};
+
+export interface MarksheetSubjectEntry {
+  id: string;
+  subjectName: string;
+  bookName: string;
+  examinationName: string;
+  totalMarks: number;
+  passingMarks: number;
+  obtainedMarks: number;
+  percentage: number;
+  grade: string;
+  passed: boolean;
+  teacherRemarks: string;
+}
+
+export interface OfficialMarksheet {
+  id: string;
+  marksheetNumber: string;
+  studentUid: string;
+  studentName: string;
+  studentCode?: string;
+  parentUid?: string;
+  linkedParentUids?: string[];
+  courseId: string;
+  courseTitle: string;
+  batchId?: string;
+  batchName?: string;
+  examinationName: string;
+  academicSession: string;
+  issueDate: string;
+  subjects: MarksheetSubjectEntry[];
+  overallTotalMarks: number;
+  overallObtainedMarks: number;
+  overallPercentage: number;
+  overallGrade: string;
+  overallPassed: boolean;
+  teacherUid?: string;
+  teacherName?: string;
+  teacherSignatureUrl?: string;
+  principalSignatureUrl?: string;
+  academySealUrl?: string;
+  overallRemarks?: string;
+  status: 'draft' | 'published';
+  createdByUid: string;
+  createdByName?: string;
+  publishedByUid?: string;
+  publishedAt?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+function resolveGradeRuleForPercentage(
+  percentage: number,
+  gradeConfig: GradeConfiguration
+): GradeRule | undefined {
+  const rules = [...(gradeConfig?.rules || DEFAULT_GRADE_CONFIGURATION.rules)].sort(
+    (a, b) => Number(b.minPercentage) - Number(a.minPercentage)
+  );
+  const exact = rules.find(
+    (r) => percentage >= Number(r.minPercentage) && percentage <= Number(r.maxPercentage)
+  );
+  if (exact) return exact;
+  const rounded = Math.round(percentage);
+  const roundedMatch = rules.find(
+    (r) => rounded >= Number(r.minPercentage) && rounded <= Number(r.maxPercentage)
+  );
+  if (roundedMatch) return roundedMatch;
+  return rules.find((r) => rounded >= Number(r.minPercentage)) || rules[rules.length - 1];
+}
+
+export function computeMarksheetSubjectRow(
+  input: {
+    id: string;
+    subjectName: string;
+    bookName: string;
+    examinationName: string;
+    totalMarks: number;
+    passingMarks: number;
+    obtainedMarks: number;
+    teacherRemarks: string;
+  },
+  gradeConfig: GradeConfiguration
+): MarksheetSubjectEntry {
+  const totalMarks = Number(input.totalMarks);
+  const passingMarks = Number(input.passingMarks);
+  const obtainedMarks = Number(input.obtainedMarks);
+
+  if (!Number.isFinite(totalMarks) || totalMarks <= 0) {
+    throw new Error(`Total marks must be greater than zero for ${input.subjectName || 'subject'}.`);
+  }
+  if (!Number.isFinite(obtainedMarks) || obtainedMarks < 0) {
+    throw new Error(`Obtained marks cannot be negative for ${input.subjectName || 'subject'}.`);
+  }
+  if (obtainedMarks > totalMarks) {
+    throw new Error(
+      `Invalid marks for ${input.subjectName || 'subject'}: Obtained marks (${obtainedMarks}) cannot exceed Total marks (${totalMarks}).`
+    );
+  }
+  if (!Number.isFinite(passingMarks) || passingMarks < 0 || passingMarks > totalMarks) {
+    throw new Error(`Passing marks must be between 0 and ${totalMarks} for ${input.subjectName || 'subject'}.`);
+  }
+
+  const percentage = Math.round((obtainedMarks / totalMarks) * 1000) / 10;
+  const matchedRule = resolveGradeRuleForPercentage(percentage, gradeConfig);
+  const grade = matchedRule?.gradeName || '—';
+  const passed = obtainedMarks >= passingMarks && (matchedRule ? matchedRule.isPassing : percentage >= (gradeConfig?.overallPassingPercentage ?? 40));
+
+  return {
+    id: input.id,
+    subjectName: input.subjectName.trim(),
+    bookName: input.bookName.trim(),
+    examinationName: input.examinationName.trim(),
+    totalMarks,
+    passingMarks,
+    obtainedMarks,
+    percentage,
+    grade,
+    passed,
+    teacherRemarks: input.teacherRemarks.trim(),
+  };
+}
+
+export function recalculateMarksheetTotals(
+  rows: MarksheetSubjectEntry[],
+  gradeConfig: GradeConfiguration
+): {
+  recalculatedSubjects: MarksheetSubjectEntry[];
+  overallTotalMarks: number;
+  overallObtainedMarks: number;
+  overallPercentage: number;
+  overallGrade: string;
+  overallPassed: boolean;
+} {
+  const recalculatedSubjects = (rows || []).map((r) =>
+    computeMarksheetSubjectRow(
+      {
+        id: r.id,
+        subjectName: r.subjectName,
+        bookName: r.bookName,
+        examinationName: r.examinationName,
+        totalMarks: r.totalMarks,
+        passingMarks: r.passingMarks,
+        obtainedMarks: r.obtainedMarks,
+        teacherRemarks: r.teacherRemarks,
+      },
+      gradeConfig
+    )
+  );
+
+  const overallTotalMarks = recalculatedSubjects.reduce((sum, r) => sum + r.totalMarks, 0);
+  const overallObtainedMarks = recalculatedSubjects.reduce((sum, r) => sum + r.obtainedMarks, 0);
+
+  if (recalculatedSubjects.length === 0 || overallTotalMarks <= 0) {
+    return {
+      recalculatedSubjects,
+      overallTotalMarks: 0,
+      overallObtainedMarks: 0,
+      overallPercentage: 0,
+      overallGrade: '—',
+      overallPassed: false,
+    };
+  }
+
+  const overallPercentage = Math.round((overallObtainedMarks / overallTotalMarks) * 1000) / 10;
+  const overallRule = resolveGradeRuleForPercentage(overallPercentage, gradeConfig);
+  const minPassPct = Number(gradeConfig?.overallPassingPercentage ?? 40);
+  const overallPassed =
+    overallPercentage >= minPassPct &&
+    (overallRule ? overallRule.isPassing : true) &&
+    recalculatedSubjects.every((r) => r.passed);
+
+  return {
+    recalculatedSubjects,
+    overallTotalMarks,
+    overallObtainedMarks,
+    overallPercentage,
+    overallGrade: overallRule?.gradeName || '—',
+    overallPassed,
+  };
+}
+
+export type VerifiedAwardCategory =
+  | 'tajweed_excellence'
+  | 'regular_attendance'
+  | 'approved_audio_sabaks'
+  | 'homework_completion'
+  | 'outstanding_performance'
+  | 'course_achievement';
+
+export interface OfficialAward {
+  id: string;
+  awardNumber: string;
+  studentUid: string;
+  studentName: string;
+  studentCode?: string;
+  parentUid?: string;
+  linkedParentUids?: string[];
+  courseId?: string;
+  courseTitle?: string;
+  category: VerifiedAwardCategory;
+  awardTitle: string;
+  description: string;
+  achievementCriteria: string;
+  verifiedMetricValue: string;
+  verifiedMetricSource: string;
+  awardDate: string;
+  teacherUid?: string;
+  teacherName?: string;
+  teacherSignatureUrl?: string;
+  principalSignatureUrl?: string;
+  academySealUrl?: string;
+  status: 'draft' | 'published';
+  issuedByUid: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export type StudentAccountArchiveStatus =
+  | 'Active'
+  | 'Locked'
+  | 'Completed'
+  | 'Withdrawn'
+  | 'Archived'
+  | 'Login Account Deleted';
+
+export interface StudentArchiveRecord {
+  id: string;
+  studentUid: string;
+  studentName: string;
+  studentCode?: string;
+  studentEmail: string;
+  parentUid?: string;
+  parentName?: string;
+  courseId?: string;
+  courseTitle?: string;
+  batchName?: string;
+  accountStatus: StudentAccountArchiveStatus;
+  attendanceSummary: {
+    present: number;
+    absent: number;
+    late: number;
+    total: number;
+    percentage: number;
+  };
+  feeReceipts: Array<{
+    id: string;
+    receiptNumber?: string;
+    billingMonth: string;
+    totalAmountInr: number;
+    paidAmountInr: number;
+    status: string;
+  }>;
+  marksheetsSummary: Array<{
+    id: string;
+    marksheetNumber: string;
+    examinationName: string;
+    overallPercentage: number;
+    overallGrade: string;
+    status: string;
+  }>;
+  awardsSummary: Array<{
+    id: string;
+    awardNumber: string;
+    awardTitle: string;
+    verifiedMetricValue: string;
+  }>;
+  certificatesSummary: Array<{
+    id: string;
+    certificateNumber: string;
+    courseTitle: string;
+    grade: string;
+  }>;
+  archivedByUid?: string;
+  loginDeletedAt?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
 

@@ -13,9 +13,7 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         devOptions: {
-          enabled: true,
-          type: 'module',
-          navigateFallbackAllowlist: [/^\/$/, /^\/parent/, /^\/admin/, /^\/teacher/, /^\/student/],
+          enabled: false,
         },
         includeAssets: [
           'icon.svg',
@@ -60,11 +58,21 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          skipWaiting: true,
+          clientsClaim: true,
+          cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
-          navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/vendor\//, /^\/zoom-stage\.html$/],
+          globPatterns: ['**/*.{js,css,svg,png,ico,woff2}'],
+          navigateFallback: null,
           runtimeCaching: [
+            {
+              urlPattern: ({request}) => request.mode === 'navigate',
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'pages-cache',
+                networkTimeoutSeconds: 3,
+              },
+            },
             {
               urlPattern: ({url}) =>
                 url.pathname.startsWith('/api/') || url.pathname.startsWith('/vendor/'),

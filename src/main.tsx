@@ -18,7 +18,42 @@ if (typeof document !== 'undefined') {
   }
 }
 
-// Register PWA Service Worker with automatic background update
-registerSW({ immediate: true });
+// Register PWA Service Worker only in production; clean up any stale dev SW in dev mode
+if (import.meta.env.PROD) {
+  const updateSW = registerSW({
+    immediate: true,
+    onNeedRefresh() {
+      void updateSW(true);
+    },
+    onRegisteredSW(_swUrl, registration) {
+      if (!registration) return;
+      void registration.update();
+      window.addEventListener('focus', () => {
+        void registration.update();
+      });
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible') {
+          void registration.update();
+        }
+      });
+    },
+  });
+
+  if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+    let reloadingForSwUpdate = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!reloadingForSwUpdate) {
+        reloadingForSwUpdate = true;
+        window.location.reload();
+      }
+    });
+  }
+} else if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+  void navigator.serviceWorker.getRegistrations().then((regs) => {
+    for (const reg of regs) {
+      void reg.unregister();
+    }
+  });
+}
 
 createRoot(document.getElementById('root')!).render(<App />);
