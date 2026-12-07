@@ -1,2 +1,4 @@
--keep class com.google.androidbrowserhelper.** { *; }
--keep class androidx.browser.** { *; }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.darulquranacademy.parent.MainActivity$AndroidDownloader { *; }

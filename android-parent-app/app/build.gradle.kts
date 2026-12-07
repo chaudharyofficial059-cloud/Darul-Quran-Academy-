@@ -21,8 +21,8 @@ android {
         applicationId = "com.darulquranacademy.parent"
         minSdk = 23
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.1.1"
+        versionCode = 4
+        versionName = "1.2.0"
 
         resValue("string", "app_name", "Darul Quran")
         resValue("string", "launch_url", parentPortalUrl)
@@ -84,6 +84,4 @@ android {
 }
 
 dependencies {
-    implementation("com.google.androidbrowserhelper:androidbrowserhelper:2.5.0")
-    implementation("androidx.browser:browser:1.8.0")
 }

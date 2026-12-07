@@ -202,7 +202,12 @@ export function PublicAcademyView({
       setPendingPortalHint(null);
       consumePendingAuthPortalTarget();
       const rawMsg = err instanceof Error ? err.message : 'Google Sign-In failed.';
-      const cleanMsg = rawMsg.replace(/^(ADMIN_PORTAL_UNAUTHORIZED|STUDENT_PORTAL_LOCKED):\s*/i, '');
+      const isWebViewOAuthErr =
+        /disallowed_useragent|popup|webview/i.test(rawMsg) ||
+        (typeof navigator !== 'undefined' && /;\s*wv\)|DqaNativeApp/i.test(navigator.userAgent));
+      const cleanMsg = isWebViewOAuthErr
+        ? 'Google popup sign-in is blocked inside mobile app view. Please sign in using your Email & Password above (or reset/register with Email).'
+        : rawMsg.replace(/^(ADMIN_PORTAL_UNAUTHORIZED|STUDENT_PORTAL_LOCKED):\s*/i, '');
       if (rawMsg.includes('ADMIN_PORTAL_UNAUTHORIZED') || rawMsg.includes('STUDENT_PORTAL_LOCKED')) {
         setLastPortalAuthError({ portal: targetPortal, message: cleanMsg });
         await signOutUser().catch(() => {});

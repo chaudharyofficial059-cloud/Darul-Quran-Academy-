@@ -13,6 +13,12 @@
     font-family: var(--font-sans);
     scroll-behavior: smooth;
     overflow-x: hidden;
+    overscroll-behavior: none;
+    overscroll-behavior-x: none;
+    overscroll-behavior-y: none;
+    touch-action: pan-y;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
     max-width: 100%;
   }
 
@@ -112,6 +118,15 @@
   .print-only-container,
   .print-only-container * {
     visibility: visible !important;
+  }
+  html,
+  body,
+  #root,
+  .dqa-app-shell,
+  .dqa-app-scroll {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
   }
   .print-only-container {
     position: fixed !important;

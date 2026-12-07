@@ -228,9 +228,9 @@ export function PortalShell({
   );
 
   return (
-    <div dir={dir} className={`min-h-screen w-full overflow-x-hidden flex ${theme.shellBg}`}>
+    <div dir={dir} className={`dqa-app-shell h-[100dvh] w-full overflow-hidden flex ${theme.shellBg}`}>
       {/* Desktop Sidebar */}
-      <aside className="hidden lg:block w-64 shrink-0 sticky top-0 h-screen no-print">
+      <aside className="hidden lg:block w-64 shrink-0 h-[100dvh] no-print">
         {sidebarContent}
       </aside>
 
@@ -246,9 +246,9 @@ export function PortalShell({
       )}
 
       {/* Right Column: Top Header + Curved Light Canvas */}
-      <div className="flex-1 min-w-0 w-full flex flex-col">
+      <div className="flex-1 min-w-0 min-h-0 w-full flex flex-col">
         {/* Top Dark Academy Header Bar */}
-        <header className="sticky top-0 z-30 px-3.5 sm:px-7 h-16 sm:h-[72px] flex items-center justify-between gap-2 sm:gap-4 text-white no-print">
+        <header className="shrink-0 z-30 px-3.5 sm:px-7 h-16 sm:h-[72px] flex items-center justify-between gap-2 sm:gap-4 text-white no-print">
           <div className="flex items-center gap-2.5 sm:gap-4 min-w-0">
             <button
               type="button"
@@ -359,12 +359,12 @@ export function PortalShell({
         </header>
 
         {/* Mobile compact language bar */}
-        <div className="md:hidden px-3.5 pb-2 flex justify-end no-print">
+        <div className="md:hidden shrink-0 px-3.5 pb-2 flex justify-end no-print">
           <LanguageSwitcherCompact variant="dark" />
         </div>
 
         {/* Curved Gold-Trimmed Light Canvas */}
-        <div className="flex-1 min-w-0 w-full bg-[#F4F7FC] rounded-t-[24px] lg:rounded-ss-[32px] lg:rounded-se-none border-t-2 lg:border-s-2 border-[#E3B857]/80 shadow-[inset_0_2px_10px_rgba(15,23,42,0.04)] flex flex-col overflow-x-hidden">
+        <div className="dqa-app-scroll flex-1 min-w-0 min-h-0 w-full bg-[#F4F7FC] rounded-t-[24px] lg:rounded-ss-[32px] lg:rounded-se-none border-t-2 lg:border-s-2 border-[#E3B857]/80 shadow-[inset_0_2px_10px_rgba(15,23,42,0.04)] flex flex-col overflow-y-auto overflow-x-hidden overscroll-y-contain">
           {portalSwitcher && (
             <div className="bg-slate-900 text-white border-b border-amber-500/30 px-4 sm:px-7 py-2.5 flex flex-wrap items-center justify-between gap-2.5 no-print">
               <div className="flex flex-wrap items-center gap-2">
