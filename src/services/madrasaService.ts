@@ -1273,13 +1273,14 @@ const UPLOAD_MIME_TO_EXT: Record<string, string> = {
   'video/webm': '.webm',
   'video/mp4': '.mp4',
   'video/quicktime': '.mov',
+  'application/vnd.android.package-archive': '.apk',
 };
 
 function resolveUploadExtension(fileName: string, mimeType: string): string {
   const cleanMime = (mimeType || '').split(';')[0].trim().toLowerCase();
   const match = fileName.toLowerCase().match(/\.[a-z0-9]{2,5}$/);
   const extFromName = match ? match[0] : '';
-  const validExts = new Set(Object.values(UPLOAD_MIME_TO_EXT).concat(['.jpeg']));
+  const validExts = new Set(Object.values(UPLOAD_MIME_TO_EXT).concat(['.jpeg', '.apk', '.aab']));
   if (extFromName && validExts.has(extFromName)) return extFromName;
   if (UPLOAD_MIME_TO_EXT[cleanMime]) return UPLOAD_MIME_TO_EXT[cleanMime];
   if (cleanMime.startsWith('image/')) return '.jpg';
@@ -5572,7 +5573,36 @@ export async function saveAcademyBranding(input: {
   if (input.updates.academySealStoragePath !== undefined) {
     cleanUpdates.academySealStoragePath = input.updates.academySealStoragePath;
   }
+  if (input.updates.androidApkUrl !== undefined) {
+    cleanUpdates.androidApkUrl = clampStr(input.updates.androidApkUrl, 1200);
+  }
+  if (input.updates.androidAabUrl !== undefined) {
+    cleanUpdates.androidAabUrl = clampStr(input.updates.androidAabUrl, 1200);
+  }
   await setDoc(doc(db, 'system_settings', 'academy_branding'), cleanUpdates, { merge: true });
+}
+
+export async function uploadAndroidReleasePackage(input: {
+  admin: MadrasaUser;
+  kind: 'apk' | 'aab';
+  file: File;
+}): Promise<{ url: string; storagePath: string }> {
+  if (input.admin.role !== 'admin' && input.admin.role !== 'super_admin') {
+    throw new Error('Only Admin can upload Android release packages.');
+  }
+  const expectedExt = input.kind === 'apk' ? '.apk' : '.aab';
+  if (!input.file.name.toLowerCase().endsWith(expectedExt)) {
+    throw new Error(`Please select a valid ${expectedExt.toUpperCase()} file.`);
+  }
+  const up = await uploadAcademyFile('academy/app_releases', input.file);
+  await saveAcademyBranding({
+    admin: input.admin,
+    updates:
+      input.kind === 'apk'
+        ? { androidApkUrl: up.downloadUrl }
+        : { androidAabUrl: up.downloadUrl },
+  });
+  return { url: up.downloadUrl, storagePath: up.storagePath };
 }
 
 export async function uploadBrandingAsset(input: {

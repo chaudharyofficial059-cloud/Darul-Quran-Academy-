@@ -4,12 +4,14 @@ import {
   Award,
   CheckCircle2,
   Copy,
+  Download,
   ExternalLink,
   FileCheck,
   Lock,
   Menu,
   Search,
   ShieldCheck,
+  Smartphone,
   UserPlus,
   Users,
   X,
@@ -27,16 +29,19 @@ import {
   setPendingPortalHint,
   signInUserWithEmail,
   submitAdmissionApplication,
+  subscribeAcademyBranding,
   subscribeFeeSettings,
   uploadAcademyFile,
   verifyCertificatePublic,
 } from '../services/madrasaService';
 import {
+  AcademyBrandingSettings,
   AcademyFeeSettings,
   AdmissionApplication,
   AdmissionTracking,
   BOOTSTRAP_ADMIN_EMAIL,
   CertificateRecord,
+  DEFAULT_ACADEMY_BRANDING,
   DEFAULT_FEE_SETTINGS,
   GenderType,
   INITIAL_MADRASA_COURSES,
@@ -68,12 +73,22 @@ export function PublicAcademyView({
   const { t, dir } = useLanguage();
   const displayCourses = courses.length > 0 ? courses : INITIAL_MADRASA_COURSES;
   const [feeSettings, setFeeSettings] = useState<AcademyFeeSettings>(DEFAULT_FEE_SETTINGS);
+  const [academyBranding, setAcademyBranding] = useState<AcademyBrandingSettings>(DEFAULT_ACADEMY_BRANDING);
   const [publicMenuOpen, setPublicMenuOpen] = useState(false);
 
   useEffect(() => {
-    const unsub = subscribeFeeSettings(setFeeSettings);
-    return () => unsub();
+    const unsubFees = subscribeFeeSettings(setFeeSettings);
+    const unsubBrand = subscribeAcademyBranding(setAcademyBranding);
+    return () => {
+      unsubFees();
+      unsubBrand();
+    };
   }, []);
+
+  const configuredApkUrl = String(academyBranding.androidApkUrl || '').trim();
+  const androidApkDownloadUrl = /^https:\/\//i.test(configuredApkUrl)
+    ? configuredApkUrl
+    : '/downloads/darul-quran-parent-release.apk';
 
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [selectedPortal, setSelectedPortal] = useState<PortalType>(dedicatedPortal || 'parent');
@@ -726,6 +741,27 @@ export function PublicAcademyView({
                 <p className="text-xs text-white/85 leading-relaxed">{meta.subtitle}</p>
               </div>
               {renderAuthCardBody(true)}
+              {isParentDedicated && (
+                <div className="px-6 py-4 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                      <Smartphone className="w-3.5 h-3.5 text-[#0B4AA2]" />
+                      <span>Darul Quran Android App (.apk)</span>
+                    </div>
+                    <div className="text-[11px] text-slate-600">
+                      Install as an Android application on your phone.
+                    </div>
+                  </div>
+                  <a
+                    href={androidApkDownloadUrl}
+                    download="darul-quran-parent-release.apk"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-[#0B4AA2] hover:bg-[#082B6B] text-white rounded-lg shadow-xs shrink-0"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download App (.apk)</span>
+                  </a>
+                </div>
+              )}
             </div>
           </div>
         </main>
@@ -925,7 +961,7 @@ export function PublicAcademyView({
                   {policy.academySubtitle}
                 </p>
 
-                <div className="flex flex-wrap items-center gap-4 pt-2">
+                <div className="flex flex-wrap items-center gap-3 pt-2">
                   <a
                     href="#admissions"
                     className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-[#059669] hover:bg-[#047857] border border-emerald-300/35 rounded-lg transition-colors whitespace-nowrap shrink-0 shadow-md"
@@ -941,6 +977,14 @@ export function PublicAcademyView({
                     <Lock className="w-4 h-4" />
                     <span>{t('parentPortalLoginTitle')}</span>
                   </button>
+                  <a
+                    href={androidApkDownloadUrl}
+                    download="darul-quran-parent-release.apk"
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-slate-950 bg-[#F6D58E] hover:bg-amber-300 border border-amber-200 rounded-lg transition-colors whitespace-nowrap shrink-0 shadow-md"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>Download Android App (.apk)</span>
+                  </a>
                 </div>
               </div>
 
@@ -1033,6 +1077,28 @@ export function PublicAcademyView({
                       className="px-4 py-2 text-xs font-medium bg-white/15 hover:bg-white/25 text-white rounded-lg cursor-pointer"
                     >
                       Register
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <a
+                      href={androidApkDownloadUrl}
+                      download="darul-quran-parent-release.apk"
+                      className="inline-flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-bold bg-[#F6D58E] hover:bg-amber-300 text-slate-950 rounded-lg shadow-xs"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Download Parent App (.apk)</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => copyUrl('/downloads/darul-quran-parent-release.apk')}
+                      className="inline-flex items-center justify-center gap-1.5 py-2 px-3 text-[11px] font-medium text-blue-100 bg-white/10 hover:bg-white/20 rounded-lg cursor-pointer"
+                    >
+                      <Copy className="w-3 h-3" />
+                      <span>
+                        {copiedPortalUrl === '/downloads/darul-quran-parent-release.apk'
+                          ? 'Copied App (.apk) Link!'
+                          : 'Copy Direct App (.apk) Link'}
+                      </span>
                     </button>
                   </div>
                   <button

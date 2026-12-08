@@ -117,12 +117,14 @@ import {
   subscribeOfficialAwards,
   subscribeOfficialMarksheets,
   subscribeStudentArchive,
+  saveAcademyBranding,
   syncApprovedAdmissionsToUsers,
   syncOverdueFeeStatuses,
   syncZoomSessionRecordings,
   toggleSessionRecordingPublished,
   transferStudentBatch,
   uploadAcademyFile,
+  uploadAndroidReleasePackage,
   uploadSessionRecordingBlob,
 } from '../../services/madrasaService';
 import {
@@ -276,6 +278,10 @@ export function AdminPortal({
   const [studentArchive, setStudentArchive] = useState<StudentArchiveRecord[]>([]);
   const [gradeConfig, setGradeConfig] = useState<GradeConfiguration>(DEFAULT_GRADE_CONFIGURATION);
   const [academyBranding, setAcademyBranding] = useState<AcademyBrandingSettings>(DEFAULT_ACADEMY_BRANDING);
+  const [androidApkUrlDraft, setAndroidApkUrlDraft] = useState('');
+  const [androidAabUrlDraft, setAndroidAabUrlDraft] = useState('');
+  const [savingAndroidLinks, setSavingAndroidLinks] = useState(false);
+  const [uploadingAndroidKind, setUploadingAndroidKind] = useState<'apk' | 'aab' | null>(null);
 
   const [printableDoc, setPrintableDoc] = useState<PrintableDocPayload | null>(null);
   const [readingBook, setReadingBook] = useState<LibraryResource | null>(null);
@@ -634,7 +640,11 @@ export function AdminPortal({
       subscribeOfficialAwards({ isAdmin: true }, setOfficialAwards),
       subscribeStudentArchive(setStudentArchive),
       subscribeGradeConfiguration(setGradeConfig),
-      subscribeAcademyBranding(setAcademyBranding),
+      subscribeAcademyBranding((branding) => {
+        setAcademyBranding(branding);
+        setAndroidApkUrlDraft(branding.androidApkUrl || '');
+        setAndroidAabUrlDraft(branding.androidAabUrl || '');
+      }),
       subscribeFeeSettings((settings) => {
         setFeeSettings(settings);
         setFeeSettingsDraft(settings);
@@ -6799,11 +6809,102 @@ export function AdminPortal({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-2">
-                  <div className="font-bold text-slate-900">1. Release Builds</div>
+                <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                  <div className="font-bold text-slate-900">1. Release Builds &amp; Direct APK Hosting</div>
                   <p className="text-slate-600 leading-relaxed">
-                    Google Play Console requires the <strong>.aab</strong> bundle under Production / Testing tracks. Use the <strong>.apk</strong> for direct Android phone testing. After updating Android icons or TWA config, run <code className="font-mono">android-parent-app/scripts/build-release.sh</code> with your backed-up <code className="font-mono">.jks</code> keystore to refresh both signed files.
+                    Upload the new signed <strong>.apk</strong> (e.g. the 465 KB file from GitHub Releases) OR paste your GitHub Release direct APK URL below. Once saved, clicking <strong>Copy Direct APK Link</strong> or the Home Page download button immediately downloads the latest app with the new Darul Quran logo.
                   </p>
+
+                  <div className="flex flex-wrap gap-2">
+                    <label className="inline-flex items-center gap-1.5 px-3 py-2 font-semibold bg-emerald-700 hover:bg-emerald-800 text-white rounded-lg cursor-pointer">
+                      <Download className="w-3.5 h-3.5 rotate-180" />
+                      <span>{uploadingAndroidKind === 'apk' ? 'Uploading .apk...' : 'Upload New .apk File'}</span>
+                      <input
+                        type="file"
+                        accept=".apk,application/vnd.android.package-archive"
+                        disabled={uploadingAndroidKind !== null}
+                        className="hidden"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setUploadingAndroidKind('apk');
+                          try {
+                            await uploadAndroidReleasePackage({ admin, kind: 'apk', file });
+                            notifyToast('New Android .apk uploaded and linked to Direct Download!');
+                          } catch (err) {
+                            notifyToast(err instanceof Error ? err.message : 'Unable to upload .apk file.');
+                          } finally {
+                            setUploadingAndroidKind(null);
+                          }
+                        }}
+                      />
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 px-3 py-2 font-semibold border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 rounded-lg cursor-pointer">
+                      <Download className="w-3.5 h-3.5 rotate-180" />
+                      <span>{uploadingAndroidKind === 'aab' ? 'Uploading .aab...' : 'Upload .aab Bundle'}</span>
+                      <input
+                        type="file"
+                        accept=".aab"
+                        disabled={uploadingAndroidKind !== null}
+                        className="hidden"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setUploadingAndroidKind('aab');
+                          try {
+                            await uploadAndroidReleasePackage({ admin, kind: 'aab', file });
+                            notifyToast('Play Store .aab bundle uploaded!');
+                          } catch (err) {
+                            notifyToast(err instanceof Error ? err.message : 'Unable to upload .aab file.');
+                          } finally {
+                            setUploadingAndroidKind(null);
+                          }
+                        }}
+                      />
+                    </label>
+                  </div>
+
+                  <div className="space-y-2 pt-1">
+                    <label className="block text-[11px] font-semibold text-slate-700">
+                      Direct .apk Download URL (GitHub Release URL or Uploaded Path)
+                    </label>
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        type="url"
+                        value={androidApkUrlDraft}
+                        onChange={(e) => setAndroidApkUrlDraft(e.target.value)}
+                        placeholder="https://github.com/<username>/<repo>/releases/download/parent-app-latest/darul-quran-parent-release.apk"
+                        className="flex-1 min-w-[220px] px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs text-slate-900"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingAndroidLinks}
+                        onClick={async () => {
+                          setSavingAndroidLinks(true);
+                          try {
+                            await saveAcademyBranding({
+                              admin,
+                              updates: {
+                                androidApkUrl: androidApkUrlDraft.trim(),
+                                androidAabUrl: androidAabUrlDraft.trim(),
+                              },
+                            });
+                            notifyToast('Saved Direct Android App Download URL.');
+                          } catch (err) {
+                            notifyToast(err instanceof Error ? err.message : 'Failed to save app link.');
+                          } finally {
+                            setSavingAndroidLinks(false);
+                          }
+                        }}
+                        className="px-3.5 py-1.5 font-semibold bg-[#4C1D95] hover:bg-[#3B0764] text-white rounded-lg cursor-pointer disabled:opacity-50"
+                      >
+                        {savingAndroidLinks ? 'Saving...' : 'Save App Link'}
+                      </button>
+                    </div>
+                  </div>
+
                   <div className="flex flex-wrap gap-2 pt-1">
                     <a
                       href="/downloads/darul-quran-parent-release.aab"

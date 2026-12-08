@@ -712,6 +712,8 @@ async function startServer() {
     '.webm': 'audio/webm',
     '.mp4': 'video/mp4',
     '.mov': 'video/quicktime',
+    '.apk': 'application/vnd.android.package-archive',
+    '.aab': 'application/octet-stream',
   };
 
   const MIME_TO_EXT: Record<string, string> = {
@@ -738,6 +740,7 @@ async function startServer() {
     'video/webm': '.webm',
     'video/mp4': '.mp4',
     'video/quicktime': '.mov',
+    'application/vnd.android.package-archive': '.apk',
   };
 
   const resolveUploadedFileFromFirestore = async (
@@ -809,13 +812,19 @@ async function startServer() {
       res.status(400).json({ error: 'Unsupported file extension.' });
       return;
     }
-    const forceDownload = String(req.query.download || '') === '1';
+    const forceDownload = String(req.query.download || '') === '1' || ext === '.apk' || ext === '.aab';
+    const downloadFileName =
+      ext === '.apk'
+        ? 'darul-quran-parent-release.apk'
+        : ext === '.aab'
+          ? 'darul-quran-parent-release.aab'
+          : fileId;
     const targetPath = path.resolve(uploadsRootDir, fileId);
     if (targetPath.startsWith(uploadsRootDir + path.sep) && fs.existsSync(targetPath)) {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Type', mime);
       if (forceDownload) {
-        res.setHeader('Content-Disposition', `attachment; filename="${fileId}"`);
+        res.setHeader('Content-Disposition', `attachment; filename="${downloadFileName}"`);
       }
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.sendFile(targetPath);
@@ -827,7 +836,7 @@ async function startServer() {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Type', fromFirestore.mimeType || mime);
       if (forceDownload) {
-        res.setHeader('Content-Disposition', `attachment; filename="${fileId}"`);
+        res.setHeader('Content-Disposition', `attachment; filename="${downloadFileName}"`);
       }
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
       res.send(fromFirestore.buffer);
@@ -2928,6 +2937,94 @@ async function startServer() {
     process.env.NODE_ENV === 'production' ||
     (process.env.npm_lifecycle_event === 'start' && fs.existsSync(distIndex)) ||
     (!isDevProcess && fs.existsSync(distIndex));
+
+  app.get('/downloads/:fileName', async (req: Request, res: Response) => {
+    const safeName = path.basename(String(req.params.fileName || '')).replace(/[^a-zA-Z0-9._-]/g, '');
+    if (!safeName) {
+      res.status(404).send('Download file not found.');
+      return;
+    }
+    const localCandidates = [
+      path.resolve(appRootDir, 'public', 'downloads', safeName),
+      path.resolve(appRootDir, 'dist', 'downloads', safeName),
+    ];
+    const existingPath = localCandidates.find((p) => fs.existsSync(p));
+    if (existingPath) {
+      if (safeName.endsWith('.apk')) {
+        res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      } else if (safeName.endsWith('.aab')) {
+        res.setHeader('Content-Type', 'application/octet-stream');
+      }
+      res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.sendFile(existingPath);
+      return;
+    }
+
+    let configuredUrl = '';
+    try {
+      const apiKeyParam = firebaseConfig.apiKey ? `?key=${encodeURIComponent(firebaseConfig.apiKey)}` : '';
+      const brandingUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        firebaseConfig.projectId
+      )}/databases/${encodeURIComponent(FIRESTORE_DB_ID)}/documents/system_settings/academy_branding${apiKeyParam}`;
+      const brandingRes = await fetch(brandingUrl, { signal: AbortSignal.timeout(8000) });
+      if (brandingRes.ok) {
+        const brandingJson = (await brandingRes.json()) as {
+          fields?: Record<string, Record<string, unknown>>;
+        };
+        const fields = brandingJson.fields || {};
+        if (safeName.endsWith('.apk')) {
+          configuredUrl = String(parseFirestoreValue(fields.androidApkUrl) || '').trim();
+        } else if (safeName.endsWith('.aab')) {
+          configuredUrl = String(parseFirestoreValue(fields.androidAabUrl) || '').trim();
+        }
+      }
+    } catch {
+      // ignore Firestore lookup errors and fall back to env vars
+    }
+
+    if (!configuredUrl) {
+      configuredUrl = safeName.endsWith('.apk')
+        ? process.env.DQA_APK_DOWNLOAD_URL?.trim() || ''
+        : safeName.endsWith('.aab')
+          ? process.env.DQA_AAB_DOWNLOAD_URL?.trim() || ''
+          : '';
+    }
+
+    if (configuredUrl.startsWith('/api/uploads/')) {
+      const uploadedId = path.basename(configuredUrl.split('?')[0]);
+      if (/^[a-zA-Z0-9_-]{8,120}\.[a-z0-9]{2,5}$/.test(uploadedId)) {
+        const cachedDiskPath = path.resolve(uploadsRootDir, uploadedId);
+        const contentType = safeName.endsWith('.apk')
+          ? 'application/vnd.android.package-archive'
+          : 'application/octet-stream';
+        if (cachedDiskPath.startsWith(uploadsRootDir + path.sep) && fs.existsSync(cachedDiskPath)) {
+          res.setHeader('Content-Type', contentType);
+          res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.sendFile(cachedDiskPath);
+          return;
+        }
+        const fromFirestore = await resolveUploadedFileFromFirestore(uploadedId);
+        if (fromFirestore) {
+          res.setHeader('Content-Type', contentType);
+          res.setHeader('Content-Disposition', `attachment; filename="${safeName}"`);
+          res.setHeader('X-Content-Type-Options', 'nosniff');
+          res.send(fromFirestore.buffer);
+          return;
+        }
+      }
+    }
+
+    if (configuredUrl && /^https:\/\//i.test(configuredUrl)) {
+      res.redirect(302, configuredUrl);
+      return;
+    }
+
+    res
+      .status(404)
+      .send('Android APK is not uploaded yet. Upload the latest .apk or save your GitHub Release link in Admin Portal -> Settings.');
+  });
 
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.path.endsWith('.webmanifest')) {

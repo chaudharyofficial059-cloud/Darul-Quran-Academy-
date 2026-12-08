@@ -6,7 +6,7 @@ on:
       parent_portal_url:
         description: 'Public HTTPS URL for Parent Portal'
         required: true
-        default: 'https://ais-pre-uyarka2uzviyqp6os5ej7z-942884842749.asia-northeast1.run.app/parent'
+        default: 'https://aarambh-live.ai.studio/parent'
         type: string
 
 permissions:

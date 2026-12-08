@@ -1192,6 +1192,8 @@ export interface AcademyBrandingSettings {
   principalNameTitle: string;
   academySealUrl: string;
   academySealStoragePath?: string;
+  androidApkUrl?: string;
+  androidAabUrl?: string;
   updatedByUid?: string;
   updatedAt?: unknown;
 }
@@ -1202,6 +1204,8 @@ export const DEFAULT_ACADEMY_BRANDING: AcademyBrandingSettings = {
   principalNameTitle: 'Principal / Academy Registrar',
   academySealUrl: '',
   academySealStoragePath: '',
+  androidApkUrl: '',
+  androidAabUrl: '',
 };
 
 export interface GradeRule {
