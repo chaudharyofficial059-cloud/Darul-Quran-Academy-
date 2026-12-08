@@ -1,7 +1,11 @@
 node_modules
 dist
-android-parent-app/.gradle
-android-parent-app/**/build
+dev-dist
+.aistudio
+.git
+.github
+android-parent-app
+functions
 .academy-uploads
 .academy-sms-schedule.json
 .env*
@@ -9,3 +13,6 @@ android-parent-app/**/build
 *.jks
 *.keystore
 *.log
+*.md
+firestore.rules.test.ts
+eslint.config.js

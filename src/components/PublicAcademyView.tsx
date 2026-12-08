@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FileCheck,
   Lock,
+  Menu,
   Search,
   ShieldCheck,
   UserPlus,
@@ -45,9 +46,9 @@ import {
   getPortalForRole,
 } from '../types/madrasa';
 import { PrintableDocumentModal, PrintableDocPayload } from './PrintableDocumentModal';
-import { LanguageSwitcherCompact, useLanguage } from '../i18n/LanguageContext';
+import { LanguageDropdownButton, LanguageSidebarButton, useLanguage } from '../i18n/LanguageContext';
 
-const HERO_IMAGE = '/assets/aistudio/file_00000000e50481fa8bc5ddfc882cbc32_15553bc2.png';
+const HERO_IMAGE = '/images/academy-hero.jpg';
 
 interface PublicAcademyViewProps {
   courses: MadrasaCourse[];
@@ -67,6 +68,7 @@ export function PublicAcademyView({
   const { t, dir } = useLanguage();
   const displayCourses = courses.length > 0 ? courses : INITIAL_MADRASA_COURSES;
   const [feeSettings, setFeeSettings] = useState<AcademyFeeSettings>(DEFAULT_FEE_SETTINGS);
+  const [publicMenuOpen, setPublicMenuOpen] = useState(false);
 
   useEffect(() => {
     const unsub = subscribeFeeSettings(setFeeSettings);
@@ -675,7 +677,7 @@ export function PublicAcademyView({
             <span>{t('backToHome')}</span>
           </button>
           <div className="flex flex-wrap items-center gap-2">
-            <LanguageSwitcherCompact variant="dark" />
+            <LanguageDropdownButton />
             <span className="px-2.5 py-1 rounded-md border border-amber-300/30 bg-white/10 text-[11px] font-mono text-amber-200">
               {t('roleLockedAccess')} · /{dedicatedPortal}
             </span>
@@ -775,17 +777,27 @@ export function PublicAcademyView({
     <div dir={dir} className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       {/* 3-Zone Top Header */}
       <header className="sticky top-0 z-40 bg-[#082B6B]/95 backdrop-blur-sm text-white border-b border-amber-400/35 shadow-sm">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-6">
-          <a href="#top" className="flex items-center gap-2.5 whitespace-nowrap shrink-0">
-            <img
-              src="/darul-quran-logo.png"
-              alt="Darul Quran Academy"
-              className="w-10 h-8 rounded-lg bg-white p-0.5 object-contain border border-amber-300/60 shrink-0 shadow-xs"
-            />
-            <span className="font-display text-sm sm:text-base font-bold tracking-wide text-white">
-              DARUL QURAN ACADEMY
-            </span>
-          </a>
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3 sm:gap-6">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              onClick={() => setPublicMenuOpen(true)}
+              className="lg:hidden p-2 -ms-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white cursor-pointer shrink-0"
+              aria-label="Open menu"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <a href="#top" className="flex items-center gap-2.5 whitespace-nowrap shrink-0 min-w-0">
+              <img
+                src="/darul-quran-logo.png"
+                alt="Darul Quran Academy"
+                className="w-10 h-8 rounded-lg bg-white p-0.5 object-contain border border-amber-300/60 shrink-0 shadow-xs"
+              />
+              <span className="font-display text-sm sm:text-base font-bold tracking-wide text-white truncate">
+                DARUL QURAN ACADEMY
+              </span>
+            </a>
+          </div>
 
           <nav className="hidden lg:flex items-center gap-6 text-xs font-medium text-blue-100">
             <a href="#portals" className="hover:text-amber-300 transition-colors whitespace-nowrap shrink-0">
@@ -803,7 +815,9 @@ export function PublicAcademyView({
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
-            <LanguageSwitcherCompact variant="dark" />
+            <div className="hidden lg:block">
+              <LanguageDropdownButton />
+            </div>
             <button
               type="button"
               onClick={() => openPortalAuth('parent', 'signin')}
@@ -814,6 +828,71 @@ export function PublicAcademyView({
           </div>
         </div>
       </header>
+
+      {/* Public 3-Line Mobile Sidebar Menu */}
+      {publicMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div className="w-72 h-full bg-gradient-to-b from-[#04183B] via-[#08285E] to-[#0B3980] text-white shadow-2xl flex flex-col">
+            <div className="px-4 py-4 border-b border-white/10 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <img
+                  src="/darul-quran-logo.png"
+                  alt="Darul Quran Academy"
+                  className="w-9 h-9 rounded-lg bg-white p-0.5 object-contain shrink-0"
+                />
+                <span className="text-xs font-extrabold tracking-wider uppercase truncate">
+                  DARUL QURAN ACADEMY
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPublicMenuOpen(false)}
+                className="p-1.5 text-white/75 hover:text-white cursor-pointer"
+                aria-label="Close menu"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1.5">
+              <a
+                href="#portals"
+                onClick={() => setPublicMenuOpen(false)}
+                className="block px-3.5 py-2.5 rounded-xl text-xs font-medium text-blue-100 hover:bg-white/10 hover:text-white"
+              >
+                {t('parentPortalOption')}
+              </a>
+              <a
+                href="#programs"
+                onClick={() => setPublicMenuOpen(false)}
+                className="block px-3.5 py-2.5 rounded-xl text-xs font-medium text-blue-100 hover:bg-white/10 hover:text-white"
+              >
+                {t('enrolledProgram')}
+              </a>
+              <a
+                href="#admissions"
+                onClick={() => setPublicMenuOpen(false)}
+                className="block px-3.5 py-2.5 rounded-xl text-xs font-medium text-blue-100 hover:bg-white/10 hover:text-white"
+              >
+                {t('applyChildAdmissionBtn')}
+              </a>
+              <a
+                href="#verify"
+                onClick={() => setPublicMenuOpen(false)}
+                className="block px-3.5 py-2.5 rounded-xl text-xs font-medium text-blue-100 hover:bg-white/10 hover:text-white"
+              >
+                {t('trackBtn')} &amp; {t('verifyBtn')}
+              </a>
+              <div className="pt-2">
+                <LanguageSidebarButton onSelect={() => setPublicMenuOpen(false)} />
+              </div>
+            </nav>
+          </div>
+          <div
+            className="flex-1 bg-slate-950/65 backdrop-blur-xs"
+            onClick={() => setPublicMenuOpen(false)}
+          />
+        </div>
+      )}
 
       <main id="top" className="flex-1">
         {/* Hero Split */}

@@ -1,6 +1,6 @@
 import { ReactNode, createContext, useContext, useState } from 'react';
 import { Bell, ChevronDown, LogOut, Menu, ShieldCheck, X } from 'lucide-react';
-import { LanguageSwitcherCompact, useLanguage } from '../i18n/LanguageContext';
+import { LanguageSidebarButton, useLanguage } from '../i18n/LanguageContext';
 import { MadrasaNotification, MadrasaUser, PortalType, ROLE_LABELS } from '../types/madrasa';
 import { SidebarMosqueSilhouette } from './PortalArtwork';
 
@@ -199,6 +199,7 @@ export function PortalShell({
             </ul>
           </div>
         ))}
+        <LanguageSidebarButton onSelect={() => setMobileMenuOpen(false)} />
       </nav>
 
       {/* Bottom Mosque Silhouette + Sign Out */}
@@ -278,11 +279,8 @@ export function PortalShell({
             </div>
           </div>
 
-          {/* Header Actions: Language Switcher + Notification Bell + Welcome Pill */}
+          {/* Header Actions: Notification Bell + Welcome Pill */}
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-            <div className="hidden md:block">
-              <LanguageSwitcherCompact variant="dark" />
-            </div>
             {unreadCount > 0 && onMarkAllRead && (
               <button
                 type="button"
@@ -357,11 +355,6 @@ export function PortalShell({
             </button>
           </div>
         </header>
-
-        {/* Mobile compact language bar */}
-        <div className="md:hidden shrink-0 px-3.5 pb-2 flex justify-end no-print">
-          <LanguageSwitcherCompact variant="dark" />
-        </div>
 
         {/* Curved Gold-Trimmed Light Canvas */}
         <div className="dqa-app-scroll flex-1 min-w-0 min-h-0 w-full bg-[#F4F7FC] rounded-t-[24px] lg:rounded-ss-[32px] lg:rounded-se-none border-t-2 lg:border-s-2 border-[#E3B857]/80 shadow-[inset_0_2px_10px_rgba(15,23,42,0.04)] flex flex-col overflow-y-auto overflow-x-hidden overscroll-y-contain">

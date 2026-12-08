@@ -4,7 +4,11 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>DARUL QURAN ACADEMY — Zoom Classroom</title>
-    <link rel="stylesheet" href="/vendor/zoom/esm/zoom-meetingsdk.css" />
+    <link
+      rel="stylesheet"
+      href="https://source.zoom.us/6.10.5/esm/zoom-meetingsdk.css"
+      onerror="this.onerror=null;this.href='https://unpkg.com/@zoom/meetingsdk@6.10.5/dist/esm/zoom-meetingsdk.css';"
+    />
     <style>
       html,
       body {
@@ -87,7 +91,8 @@
             })
             .then(function () {
               return loadScriptSequential([
-                '/vendor/zoom/zoom-meeting-embedded-6.10.5.min.js',
+                'https://source.zoom.us/zoom-meeting-embedded-6.10.5.min.js',
+                'https://unpkg.com/@zoom/meetingsdk@6.10.5/dist/zoom-meeting-embedded-6.10.5.min.js',
               ]);
             })
             .then(function () {

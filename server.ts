@@ -2917,11 +2917,6 @@ async function startServer() {
     res.status(200).json(entries);
   });
 
-  const zoomDistDir = path.resolve(appRootDir, 'node_modules/@zoom/meetingsdk/dist');
-  if (fs.existsSync(zoomDistDir)) {
-    app.use('/vendor/zoom', express.static(zoomDistDir, { maxAge: '1d' }));
-  }
-
   const distDir = path.resolve(appRootDir, 'dist');
   const distIndex = path.join(distDir, 'index.html');
   const isAiStudioDevKService = Boolean(process.env.K_SERVICE?.startsWith('ais-dev-'));
@@ -2938,9 +2933,15 @@ async function startServer() {
     if (req.path.endsWith('.webmanifest')) {
       res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
     } else if (req.path.endsWith('.apk')) {
+      const fileName = path.basename(req.path).replace(/[^a-zA-Z0-9._-]/g, '') || 'darul-quran-parent-release.apk';
       res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
     } else if (req.path.endsWith('.aab')) {
+      const fileName = path.basename(req.path).replace(/[^a-zA-Z0-9._-]/g, '') || 'darul-quran-parent-release.aab';
       res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
     }
     next();
   });

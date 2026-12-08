@@ -6821,6 +6821,20 @@ export function AdminPortal({
                       <Download className="w-3.5 h-3.5" />
                       <span>Download .apk</span>
                     </a>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const url = `${window.location.origin}/downloads/darul-quran-parent-release.apk`;
+                        void navigator.clipboard.writeText(url).then(
+                          () => notifyToast(`Copied Direct APK Link: ${url}`),
+                          () => notifyToast(`Direct APK Link: ${url}`)
+                        );
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 font-semibold bg-[#0B4AA2] hover:bg-[#082B6B] text-white rounded-lg cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Copy Direct APK Link</span>
+                    </button>
                   </div>
                 </div>
 

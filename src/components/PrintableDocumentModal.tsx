@@ -46,8 +46,7 @@ const ROYAL_BLUE = '#0B4AA2';
 const DEEP_BLUE = '#082B6B';
 const EMERALD = '#059669';
 const GOLD = '#C59B27';
-const DEFAULT_PRINCIPAL_SIGNATURE =
-  '/assets/aistudio/file_0000000074f08207b58f45f10e5684c9_ef3042ff.png';
+const DEFAULT_PRINCIPAL_SIGNATURE = '/images/principal-signature.png';
 
 const FEE_TYPE_LABELS: Record<string, string> = {
   admission: 'Admission',
