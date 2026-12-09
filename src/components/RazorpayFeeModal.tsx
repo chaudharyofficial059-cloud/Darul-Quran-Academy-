@@ -70,13 +70,38 @@ function loadRazorpayScript(): Promise<boolean> {
       resolve(true);
       return;
     }
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://checkout.razorpay.com/v1/checkout.js"]'
+    );
+    if (existing) {
+      if (existing.dataset.rzpFailed === '1') {
+        existing.remove();
+      } else {
+        const onLoad = () => resolve(Boolean(window.Razorpay));
+        const onErr = () => resolve(false);
+        existing.addEventListener('load', onLoad, { once: true });
+        existing.addEventListener('error', onErr, { once: true });
+        setTimeout(() => resolve(Boolean(window.Razorpay)), 6000);
+        return;
+      }
+    }
     const script = document.createElement('script');
     script.src = 'https://checkout.razorpay.com/v1/checkout.js';
     script.async = true;
-    script.onload = () => resolve(true);
-    script.onerror = () => resolve(false);
+    script.onload = () => resolve(Boolean(window.Razorpay));
+    script.onerror = () => {
+      script.dataset.rzpFailed = '1';
+      resolve(false);
+    };
     document.body.appendChild(script);
   });
+}
+
+function sanitizePrefillPhone(raw?: string): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 10) return digits;
+  if (digits.length >= 11 && digits.length <= 15) return `+${digits}`;
+  return '';
 }
 
 export function RazorpayFeeModal({
@@ -160,6 +185,7 @@ export function RazorpayFeeModal({
 
   useEffect(() => {
     void loadDynamicQr();
+    void loadRazorpayScript();
     let cancelled = false;
     void (async () => {
       try {
@@ -278,10 +304,11 @@ export function RazorpayFeeModal({
   };
 
   const createOrderFromServerOrFunction = async (): Promise<CreateFeeOrderResponse> => {
-    const idToken = await auth.currentUser?.getIdToken();
+    let idToken = await auth.currentUser?.getIdToken();
     if (idToken) {
+      let shouldFallbackToFunction = false;
       try {
-        const apiRes = await fetch('/api/razorpay/order', {
+        let apiRes = await fetch('/api/razorpay/order', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${idToken}`,
@@ -289,7 +316,20 @@ export function RazorpayFeeModal({
           },
           body: JSON.stringify({ feeId: fee.id }),
         });
-        const json = (await apiRes.json().catch(() => ({}))) as Partial<CreateFeeOrderResponse> & {
+        if (apiRes.status === 401 && auth.currentUser) {
+          idToken = await auth.currentUser.getIdToken(true);
+          apiRes = await fetch('/api/razorpay/order', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ feeId: fee.id }),
+          });
+        }
+        const contentType = apiRes.headers.get('content-type') || '';
+        const isJson = contentType.includes('application/json');
+        const json = (isJson ? await apiRes.json().catch(() => ({})) : {}) as Partial<CreateFeeOrderResponse> & {
           error?: string;
           code?: string;
           alreadyPaid?: boolean;
@@ -311,21 +351,18 @@ export function RazorpayFeeModal({
             description: json.description || `${fee.courseTitle} — ${fee.billingMonth}`,
           };
         }
-        if (apiRes.status === 400 || apiRes.status === 401 || apiRes.status === 403 || apiRes.status === 409) {
-          throw new Error(json.error || 'Unable to initiate payment for this invoice.');
-        }
         if (apiRes.status === 412 || json.code === 'failed-precondition') {
           throw new Error(json.error || 'INTEGRATION_NOT_CONFIGURED: Razorpay secrets missing on server.');
         }
+        if (apiRes.status === 404 && !isJson) {
+          shouldFallbackToFunction = true;
+        } else if (json.error) {
+          throw new Error(json.error);
+        } else {
+          throw new Error(`Unable to initiate payment order (HTTP ${apiRes.status}).`);
+        }
       } catch (apiErr) {
-        const msg = apiErr instanceof Error ? apiErr.message : '';
-        if (
-          msg.includes('not authorized') ||
-          msg.includes('already') ||
-          msg.includes('Payable balance') ||
-          msg.includes('payable balance') ||
-          msg.includes('INTEGRATION_NOT_CONFIGURED')
-        ) {
+        if (!shouldFallbackToFunction && apiErr instanceof Error && !apiErr.message.toLowerCase().includes('failed to fetch')) {
           throw apiErr;
         }
       }
@@ -356,7 +393,7 @@ export function RazorpayFeeModal({
     serverSettled: boolean;
     settlementWarning?: string;
   }> => {
-    const idToken = await auth.currentUser?.getIdToken();
+    let idToken = await auth.currentUser?.getIdToken();
     let serverVerifiedResult: {
       verified: boolean;
       receiptNumber: string;
@@ -366,7 +403,7 @@ export function RazorpayFeeModal({
 
     if (idToken) {
       try {
-        const apiRes = await fetch('/api/razorpay/verify', {
+        let apiRes = await fetch('/api/razorpay/verify', {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${idToken}`,
@@ -374,16 +411,26 @@ export function RazorpayFeeModal({
           },
           body: JSON.stringify(payload),
         });
-        const json = (await apiRes.json().catch(() => ({}))) as {
+        if (apiRes.status === 401 && auth.currentUser) {
+          idToken = await auth.currentUser.getIdToken(true);
+          apiRes = await fetch('/api/razorpay/verify', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(payload),
+          });
+        }
+        const contentType = apiRes.headers.get('content-type') || '';
+        const isJson = contentType.includes('application/json');
+        const json = (isJson ? await apiRes.json().catch(() => ({})) : {}) as {
           verified?: boolean;
           receiptNumber?: string;
           serverSettled?: boolean;
           settlementWarning?: string;
           error?: string;
         };
-        if (apiRes.status === 400 || apiRes.status === 403 || apiRes.status === 409) {
-          throw new Error(json.error || 'Payment verification rejected by server.');
-        }
         if (apiRes.ok && json.verified && json.receiptNumber) {
           serverVerifiedResult = {
             verified: true,
@@ -394,10 +441,12 @@ export function RazorpayFeeModal({
           if (serverVerifiedResult.serverSettled) {
             return serverVerifiedResult;
           }
+        } else if (apiRes.status !== 404 || isJson) {
+          throw new Error(json.error || `Payment verification failed (HTTP ${apiRes.status}).`);
         }
       } catch (srvErr) {
         const msg = srvErr instanceof Error ? srvErr.message : '';
-        if (msg.includes('rejected') || msg.includes('signature') || msg.includes('captured') || msg.includes('order')) {
+        if (msg && !msg.toLowerCase().includes('failed to fetch')) {
           throw srvErr;
         }
       }
@@ -442,9 +491,10 @@ export function RazorpayFeeModal({
 
       const loaded = await loadRazorpayScript();
       if (!loaded || !window.Razorpay) {
-        throw new Error('Unable to load Razorpay Checkout script.');
+        throw new Error('Unable to load Razorpay Checkout script. Please check internet access and retry.');
       }
 
+      const cleanPhone = sanitizePrefillPhone(payer.phone);
       const rzp = new window.Razorpay({
         key: keyId,
         amount,
@@ -453,9 +503,9 @@ export function RazorpayFeeModal({
         description,
         order_id: orderId,
         prefill: {
-          name: payer.displayName,
-          email: payer.email,
-          contact: payer.phone || '',
+          name: payer.displayName || 'Parent / Student',
+          email: payer.email || '',
+          ...(cleanPhone ? { contact: cleanPhone } : {}),
         },
         notes: {
           feeId: fee.id,
@@ -862,7 +912,7 @@ export function RazorpayFeeModal({
                   <p className="text-slate-700 leading-relaxed">
                     Use the Dynamic UPI QR code above and submit your UTR reference for Admin verification, or configure{' '}
                     <code className="font-mono">RAZORPAY_KEY_ID</code> &amp;{' '}
-                    <code className="font-mono">RAZORPAY_KEY_SECRET</code> in server environment Secrets.
+                    <code className="font-mono">RAZORPAY_KEY_SECRET</code> in server environment Secrets (and click Publish if you updated Secrets for the live site).
                   </p>
                   <p className="font-mono text-[11px] text-amber-900 break-words">{detailMessage}</p>
                 </div>

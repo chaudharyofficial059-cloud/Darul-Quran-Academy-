@@ -125,8 +125,12 @@ public class MainActivity extends Activity {
         window.setNavigationBarColor(getResources().getColor(R.color.navigationColor, getTheme()));
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     private void configureWebView(WebView target) {
+        configureWebView(target, false);
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private void configureWebView(WebView target, boolean isPopupWindow) {
         WebSettings settings = target.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -194,13 +198,13 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 if (request == null || request.getUrl() == null) return false;
-                return handleUrlNavigation(request.getUrl().toString());
+                return handleUrlNavigation(view, request.getUrl().toString(), isPopupWindow);
             }
 
             @SuppressWarnings("deprecation")
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
-                return handleUrlNavigation(url);
+                return handleUrlNavigation(view, url, isPopupWindow);
             }
         });
 
@@ -259,7 +263,7 @@ public class MainActivity extends Activity {
         view.evaluateJavascript(js, null);
     }
 
-    private boolean handleUrlNavigation(String url) {
+    private boolean handleUrlNavigation(WebView targetView, String url, boolean isPopupWindow) {
         if (url == null || url.isEmpty()) return false;
         String lower = url.toLowerCase(Locale.ROOT);
 
@@ -267,14 +271,15 @@ public class MainActivity extends Activity {
             try {
                 Intent intent = Intent.parseUri(url, Intent.URI_INTENT_SCHEME);
                 if (intent != null) {
-                    if (intent.resolveActivity(getPackageManager()) != null) {
+                    try {
                         startActivity(intent);
                         return true;
-                    }
-                    String fallbackUrl = intent.getStringExtra("browser_fallback_url");
-                    if (fallbackUrl != null && !fallbackUrl.isEmpty()) {
-                        webView.loadUrl(fallbackUrl);
-                        return true;
+                    } catch (ActivityNotFoundException ignored) {
+                        String fallbackUrl = intent.getStringExtra("browser_fallback_url");
+                        if (fallbackUrl != null && !fallbackUrl.isEmpty()) {
+                            targetView.loadUrl(fallbackUrl);
+                            return true;
+                        }
                     }
                 }
             } catch (Exception ignored) {
@@ -288,7 +293,7 @@ public class MainActivity extends Activity {
                 Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
                 startActivity(intent);
             } catch (ActivityNotFoundException e) {
-                Toast.makeText(this, "No app installed to handle this action.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "No UPI or payment app installed to handle this action.", Toast.LENGTH_SHORT).show();
             }
             return true;
         }
@@ -306,13 +311,20 @@ public class MainActivity extends Activity {
             return true;
         }
 
+        // Keep Razorpay 3DS / bank verification popups inside the checkout popup WebView
+        if (isPopupWindow) {
+            return false;
+        }
+
         // Keep academy portal, Firebase, and Razorpay flows seamlessly inside the app
         boolean isInternalHost = (allowedHost != null && !allowedHost.isEmpty() && host.equalsIgnoreCase(allowedHost))
                 || host.endsWith(".ai.studio")
                 || host.endsWith(".run.app")
                 || host.endsWith(".web.app")
                 || host.endsWith(".firebaseapp.com")
+                || host.equals("razorpay.com")
                 || host.endsWith(".razorpay.com")
+                || host.endsWith(".razorpay.in")
                 || host.endsWith(".googleapis.com")
                 || host.endsWith(".gstatic.com")
                 || host.equals("accounts.google.com");
@@ -371,7 +383,7 @@ public class MainActivity extends Activity {
         topBar.addView(closeBtn);
 
         popupWebView = new WebView(this);
-        configureWebView(popupWebView);
+        configureWebView(popupWebView, true);
         LinearLayout.LayoutParams wvParams = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,

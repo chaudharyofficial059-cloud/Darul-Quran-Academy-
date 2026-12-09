@@ -8,6 +8,7 @@ import process from 'node:process';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { type DecodedIdToken, getAuth } from 'firebase-admin/auth';
+import { FieldValue, getFirestore } from 'firebase-admin/firestore';
 import QRCode from 'qrcode';
 
 interface FirebaseAppletConfig {
@@ -169,6 +170,92 @@ interface RazorpayWebhookCaptureEntry {
 }
 
 const razorpayWebhookCache = new Map<string, RazorpayWebhookCaptureEntry>();
+
+function stripSurroundingQuotes(val?: string): string {
+  const trimmed = String(val || '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function getRazorpayCredentials(): {
+  keyId: string;
+  keySecret: string;
+  mode: 'live' | 'test' | 'none';
+} {
+  const keyId = stripSurroundingQuotes(
+    process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID || process.env.RAZORPAY_KEY
+  );
+  const keySecret = stripSurroundingQuotes(
+    process.env.RAZORPAY_KEY_SECRET || process.env.RAZORPAY_SECRET
+  );
+  const mode: 'live' | 'test' | 'none' = keyId.startsWith('rzp_live_')
+    ? 'live'
+    : keyId.startsWith('rzp_test_')
+      ? 'test'
+      : 'none';
+  return { keyId, keySecret, mode };
+}
+
+function extractRazorpayErrorMessage(rawText: string, fallbackStatus: number): string {
+  try {
+    const parsed = JSON.parse(rawText) as {
+      error?: { description?: string; reason?: string; code?: string };
+    };
+    const desc = parsed?.error?.description || parsed?.error?.reason || parsed?.error?.code;
+    if (desc) return String(desc);
+  } catch {
+    // Non-JSON response
+  }
+  return rawText.trim().slice(0, 220) || `HTTP ${fallbackStatus}`;
+}
+
+async function tryAdminSettleFeeRecord(params: {
+  feeId: string;
+  totalAmountInr: number;
+  paymentMethod: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId: string;
+  receiptNumber: string;
+  admissionId?: string;
+  feeType?: string;
+}): Promise<boolean> {
+  try {
+    const adminDb = getFirestore(adminApp, FIRESTORE_DB_ID);
+    await adminDb.doc(`fee_records/${params.feeId}`).update({
+      paidAmountInr: params.totalAmountInr,
+      status: 'paid',
+      paymentMethod: params.paymentMethod,
+      ...(params.razorpayOrderId ? { razorpayOrderId: params.razorpayOrderId } : {}),
+      razorpayPaymentId: params.razorpayPaymentId,
+      transactionId: params.razorpayPaymentId,
+      receiptNumber: params.receiptNumber,
+      paidAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    });
+    if (
+      params.feeType === 'admission' &&
+      params.admissionId &&
+      SAFE_ID_REGEX.test(params.admissionId)
+    ) {
+      await adminDb
+        .doc(`admissions/${params.admissionId}`)
+        .update({
+          admissionFeeStatus: 'paid',
+          updatedAt: FieldValue.serverTimestamp(),
+        })
+        .catch(() => {});
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function isCallerAdmin(user: DecodedIdToken, idToken: string): Promise<boolean> {
   if (user.email_verified && user.email?.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
@@ -1014,16 +1101,11 @@ async function startServer() {
     const zoomS2SId = Boolean(s2s.clientId);
     const zoomS2SSecret = Boolean(s2s.clientSecret);
     const zoomWebhook = Boolean(process.env.ZOOM_WEBHOOK_SECRET_TOKEN?.trim());
-    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
-    const razorpaySecretVal = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
+    const { keyId: razorpayKeyId, keySecret: razorpaySecretVal, mode: razorpayMode } =
+      getRazorpayCredentials();
     const razorpayKey = Boolean(razorpayKeyId);
     const razorpaySecret = Boolean(razorpaySecretVal);
-    const razorpayWebhook = Boolean(process.env.RAZORPAY_WEBHOOK_SECRET?.trim());
-    const razorpayMode: 'live' | 'test' | 'none' = razorpayKeyId.startsWith('rzp_live_')
-      ? 'live'
-      : razorpayKeyId.startsWith('rzp_test_')
-        ? 'test'
-        : 'none';
+    const razorpayWebhook = Boolean(stripSurroundingQuotes(process.env.RAZORPAY_WEBHOOK_SECRET));
     const razorpayKeyPrefix = razorpayKeyId ? `${razorpayKeyId.slice(0, 12)}••••` : '';
 
     const missingZoomSdkVars: string[] = [];
@@ -1072,8 +1154,7 @@ async function startServer() {
       res.status(403).json({ error: 'Only Admin can test Razorpay credentials.' });
       return;
     }
-    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim() || '';
-    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim() || '';
+    const { keyId: razorpayKeyId, keySecret: razorpayKeySecret, mode } = getRazorpayCredentials();
     if (!razorpayKeyId || !razorpayKeySecret) {
       res.status(412).json({
         ok: false,
@@ -1082,34 +1163,58 @@ async function startServer() {
       });
       return;
     }
-    const mode: 'live' | 'test' | 'none' = razorpayKeyId.startsWith('rzp_live_')
-      ? 'live'
-      : razorpayKeyId.startsWith('rzp_test_')
-        ? 'test'
-        : 'none';
+    if (mode === 'none') {
+      res.status(400).json({
+        ok: false,
+        mode: 'none',
+        keyPrefix: `${razorpayKeyId.slice(0, 12)}••••`,
+        error: 'Invalid RAZORPAY_KEY_ID format. Expected key starting with rzp_live_ or rzp_test_.',
+      });
+      return;
+    }
     try {
       const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
-      const testRes = await fetch('https://api.razorpay.com/v1/orders?count=1', {
-        headers: { Authorization: `Basic ${authHeader}` },
-        signal: AbortSignal.timeout(12000),
-      });
+      const [testRes, methodsRes] = await Promise.all([
+        fetch('https://api.razorpay.com/v1/orders?count=1', {
+          headers: { Authorization: `Basic ${authHeader}` },
+          signal: AbortSignal.timeout(12000),
+        }),
+        fetch(`https://api.razorpay.com/v1/methods?key_id=${encodeURIComponent(razorpayKeyId)}`, {
+          signal: AbortSignal.timeout(12000),
+        }).catch(() => null),
+      ]);
       if (!testRes.ok) {
         const errTxt = await testRes.text().catch(() => '');
+        const cleanErr = extractRazorpayErrorMessage(errTxt, testRes.status);
         res.status(502).json({
           ok: false,
           mode,
           keyPrefix: `${razorpayKeyId.slice(0, 12)}••••`,
           httpStatus: testRes.status,
-          error: `Razorpay rejected credentials (HTTP ${testRes.status}): ${errTxt.slice(0, 180)}`,
+          error: `Razorpay rejected credentials (HTTP ${testRes.status}): ${cleanErr}`,
         });
         return;
+      }
+      const methodsList: string[] = [];
+      if (methodsRes && methodsRes.ok) {
+        const mJson = (await methodsRes.json().catch(() => ({}))) as {
+          upi?: boolean;
+          card?: boolean;
+          netbanking?: Record<string, unknown>;
+        };
+        if (mJson.upi) methodsList.push('UPI');
+        if (mJson.card) methodsList.push('Cards');
+        if (mJson.netbanking && Object.keys(mJson.netbanking).length > 0) methodsList.push('Netbanking');
       }
       res.json({
         ok: true,
         mode,
         keyPrefix: `${razorpayKeyId.slice(0, 12)}••••`,
         httpStatus: testRes.status,
-        message: `Razorpay ${mode.toUpperCase()} API verified & active (HTTP ${testRes.status}).`,
+        methods: methodsList,
+        message: `Razorpay ${mode.toUpperCase()} API verified & active (HTTP ${testRes.status})${
+          methodsList.length > 0 ? ` · Enabled: ${methodsList.join(', ')}` : ''
+        }.`,
       });
     } catch (err) {
       res.status(502).json({
@@ -2017,8 +2122,7 @@ async function startServer() {
 
   // 3. Razorpay Fee Order Creation
   app.post('/api/razorpay/order', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
-    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    const { keyId: razorpayKeyId, keySecret: razorpayKeySecret, mode } = getRazorpayCredentials();
     if (!razorpayKeyId || !razorpayKeySecret) {
       res.status(412).json({
         code: 'failed-precondition',
@@ -2069,69 +2173,111 @@ async function startServer() {
       res.status(400).json({ error: 'No payable balance remains on this invoice.' });
       return;
     }
-
-    const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
-    const orderRes = await fetch('https://api.razorpay.com/v1/orders', {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${authHeader}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        amount: Math.round(dueInr * 100),
-        currency: 'INR',
-        receipt: `DQA_${feeId.slice(0, 32)}`,
-        notes: {
-          feeId,
-          studentUid: String(fee.studentUid || ''),
-          payerUid: user.uid,
-        },
-      }),
-      signal: AbortSignal.timeout(15000),
-    });
-
-    if (!orderRes.ok) {
-      const errText = await orderRes.text();
-      res.status(502).json({ error: `Razorpay order creation failed: ${errText}` });
+    const amountPaise = Math.round(dueInr * 100);
+    if (amountPaise < 100) {
+      res.status(400).json({ error: 'Razorpay requires a minimum payable amount of ₹1.00.' });
       return;
     }
 
-    const order = (await orderRes.json()) as { id: string; amount: number; currency: string };
-    const mode: 'live' | 'test' | 'none' = razorpayKeyId.startsWith('rzp_live_')
-      ? 'live'
-      : razorpayKeyId.startsWith('rzp_test_')
-        ? 'test'
-        : 'none';
+    try {
+      const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
+      const orderRes = await fetch('https://api.razorpay.com/v1/orders', {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${authHeader}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          amount: amountPaise,
+          currency: 'INR',
+          receipt: `DQA_${feeId.slice(0, 32)}`,
+          notes: {
+            feeId: feeId.slice(0, 200),
+            studentUid: String(fee.studentUid || '').slice(0, 200),
+            payerUid: user.uid.slice(0, 200),
+          },
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
 
-    // Record active razorpayOrderId in Firestore so status checks & Cloud Functions stay linked
+      if (!orderRes.ok) {
+        const errText = await orderRes.text().catch(() => '');
+        const cleanErr = extractRazorpayErrorMessage(errText, orderRes.status);
+        res.status(502).json({ error: `Razorpay order creation failed (${orderRes.status}): ${cleanErr}` });
+        return;
+      }
+
+      const order = (await orderRes.json()) as { id: string; amount: number; currency: string };
+
+      // Record active razorpayOrderId in Firestore so status checks & Cloud Functions stay linked
+      await firestorePatchDoc(
+        `fee_records/${encodeURIComponent(feeId)}`,
+        idToken,
+        {
+          status: { stringValue: 'payment_initiated' },
+          paymentMethod: { stringValue: 'razorpay' },
+          razorpayOrderId: { stringValue: order.id },
+        },
+        ['status', 'paymentMethod', 'razorpayOrderId'],
+        ['updatedAt']
+      ).catch(() => {});
+
+      res.json({
+        orderId: order.id,
+        amount: order.amount,
+        currency: order.currency,
+        keyId: razorpayKeyId,
+        mode,
+        description: `${String(fee.courseTitle || 'Quran Course')} — ${String(fee.billingMonth || '')} (${String(
+          fee.studentName || 'Student'
+        )})`,
+      });
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? `Razorpay API error: ${err.message}` : 'Unable to reach Razorpay API.',
+      });
+    }
+  });
+
+  // 3b. Razorpay Checkout Failure Audit Logging
+  app.post('/api/razorpay/failure', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    const body = (req.body || {}) as {
+      feeId?: string;
+      razorpayOrderId?: string;
+      razorpayPaymentId?: string;
+      code?: string;
+      description?: string;
+      reason?: string;
+    };
+    const feeId = String(body.feeId || '').trim();
+    if (!feeId || !SAFE_ID_REGEX.test(feeId)) {
+      res.status(400).json({ error: 'Valid feeId is required.' });
+      return;
+    }
+    const idToken = req.idToken!;
+    const summary = String(body.description || body.reason || body.code || 'Payment declined or cancelled').slice(0, 180);
     await firestorePatchDoc(
       `fee_records/${encodeURIComponent(feeId)}`,
       idToken,
       {
         status: { stringValue: 'payment_initiated' },
         paymentMethod: { stringValue: 'razorpay' },
-        razorpayOrderId: { stringValue: order.id },
+        ...(body.razorpayOrderId && SAFE_ID_REGEX.test(body.razorpayOrderId)
+          ? { razorpayOrderId: { stringValue: body.razorpayOrderId } }
+          : {}),
+        notes: { stringValue: `Last Razorpay attempt failed: ${summary}`.slice(0, 300) },
       },
-      ['status', 'paymentMethod', 'razorpayOrderId'],
+      body.razorpayOrderId && SAFE_ID_REGEX.test(body.razorpayOrderId)
+        ? ['status', 'paymentMethod', 'razorpayOrderId', 'notes']
+        : ['status', 'paymentMethod', 'notes'],
       ['updatedAt']
     ).catch(() => {});
-
-    res.json({
-      orderId: order.id,
-      amount: order.amount,
-      currency: order.currency,
-      keyId: razorpayKeyId,
-      mode,
-      description: `${String(fee.courseTitle || 'Quran Course')} — ${String(fee.billingMonth || '')} (${String(
-        fee.studentName || 'Student'
-      )})`,
-    });
+    res.json({ recorded: true });
   });
 
   // 4. Razorpay Signature & Payment Status Verification
   app.post('/api/razorpay/verify', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
-    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
-    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    const { keyId: razorpayKeyId, keySecret: razorpayKeySecret, mode } = getRazorpayCredentials();
     if (!razorpayKeyId || !razorpayKeySecret) {
       res.status(412).json({
         code: 'failed-precondition',
@@ -2228,23 +2374,41 @@ async function startServer() {
       return;
     }
 
+    // Auto-capture if Razorpay account returned 'authorized' instead of auto-captured
+    let finalPayStatus = String(payObj.status || 'captured');
+    if (finalPayStatus === 'authorized') {
+      const capRes = await fetch(
+        `https://api.razorpay.com/v1/payments/${encodeURIComponent(razorpayPaymentId)}/capture`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Basic ${authHeader}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            amount: Number(payObj.amount || expectedDuePaise),
+            currency: payObj.currency || 'INR',
+          }),
+          signal: AbortSignal.timeout(15000),
+        }
+      ).catch(() => null);
+      if (capRes && capRes.ok) {
+        finalPayStatus = 'captured';
+      }
+    }
+
     const receiptNumber = String(fee.receiptNumber || `DQA-RCPT-${Date.now().toString().slice(-6)}`);
-    const mode: 'live' | 'test' | 'none' = razorpayKeyId.startsWith('rzp_live_')
-      ? 'live'
-      : razorpayKeyId.startsWith('rzp_test_')
-        ? 'test'
-        : 'none';
 
     razorpayWebhookCache.set(feeId, {
       feeId,
       paymentId: razorpayPaymentId,
       orderId: razorpayOrderId,
       amountPaise: Number(payObj.amount || expectedDuePaise),
-      status: String(payObj.status || 'captured'),
+      status: finalPayStatus,
       capturedAtIso: new Date().toISOString(),
     });
 
-    // Attempt full Firestore settlement if caller is Admin
+    // Attempt full Firestore settlement (using Admin token if Admin, else Admin SDK if IAM available)
     let serverSettled = false;
     if (callerIsAdmin) {
       const patchRes = await firestorePatchDoc(
@@ -2282,7 +2446,22 @@ async function startServer() {
           ['updatedAt']
         ).catch(() => {});
       }
-    } else {
+    }
+
+    if (!serverSettled) {
+      serverSettled = await tryAdminSettleFeeRecord({
+        feeId,
+        totalAmountInr: Number(fee.totalAmountInr || 0),
+        paymentMethod: 'razorpay',
+        razorpayOrderId,
+        razorpayPaymentId,
+        receiptNumber,
+        admissionId: typeof fee.admissionId === 'string' ? fee.admissionId : undefined,
+        feeType: typeof fee.feeType === 'string' ? fee.feeType : undefined,
+      });
+    }
+
+    if (!serverSettled) {
       // Persist server-verified Razorpay order & payment ID onto the fee record within parent/student rule bounds
       await firestorePatchDoc(
         `fee_records/${encodeURIComponent(feeId)}`,
@@ -2382,8 +2561,7 @@ async function startServer() {
     let razorpayQrId = typeof fee.razorpayQrId === 'string' ? fee.razorpayQrId : '';
     let razorpayQrImageUrl = '';
     const razorpayQrEnabled = settingsSnap.data?.razorpayQrEnabled !== false;
-    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
-    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    const { keyId: razorpayKeyId, keySecret: razorpayKeySecret } = getRazorpayCredentials();
     if (razorpayQrEnabled && razorpayKeyId && razorpayKeySecret && !razorpayQrId) {
       try {
         const authHeader = Buffer.from(`${razorpayKeyId}:${razorpayKeySecret}`).toString('base64');
@@ -2567,8 +2745,7 @@ async function startServer() {
       verifiedPaymentId = cached.paymentId;
     }
 
-    const razorpayKeyId = process.env.RAZORPAY_KEY_ID?.trim();
-    const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET?.trim();
+    const { keyId: razorpayKeyId, keySecret: razorpayKeySecret } = getRazorpayCredentials();
     const qrId = typeof fee.razorpayQrId === 'string' ? fee.razorpayQrId : '';
     const orderId = typeof fee.razorpayOrderId === 'string' ? fee.razorpayOrderId : '';
     const candidatePayId = typeof fee.upiTransactionRef === 'string' && /^pay_[a-zA-Z0-9]+$/.test(fee.upiTransactionRef.trim())
@@ -2707,6 +2884,18 @@ async function startServer() {
             ['admissionFeeStatus', 'updatedAt']
           ).catch(() => {});
         }
+      }
+      if (!serverSettled) {
+        serverSettled = await tryAdminSettleFeeRecord({
+          feeId,
+          totalAmountInr: Number(fee.totalAmountInr || 0),
+          paymentMethod: qrId ? 'razorpay_qr' : 'razorpay',
+          razorpayOrderId: orderId || undefined,
+          razorpayPaymentId: verifiedPaymentId,
+          receiptNumber,
+          admissionId: typeof fee.admissionId === 'string' ? fee.admissionId : undefined,
+          feeType: typeof fee.feeType === 'string' ? fee.feeType : undefined,
+        });
       }
       res.json({
         feeId,
